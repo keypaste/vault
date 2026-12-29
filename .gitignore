@@ -1,0 +1,14 @@
+/target/
+/bin/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.review
+*.pending
+*.vault
+!/example/Shop.vault
+!/vectors/valid.vault
+!/vectors/duplicate.vault
+!/vectors/required.vault
+!/vectors/missing-blob.vault
+!/vectors/damaged.vault

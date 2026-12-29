@@ -1,0 +1,19 @@
+[package]
+name = "vault"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Experimental v1 vault format and standalone command for synthetic data"
+repository = "https://github.com/keypaste/vault"
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+libc = "0.2"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[profile.release]
+codegen-units = 1
