@@ -6,7 +6,7 @@ One file contains records, typed fields, retained revisions, attachments, projec
 
 ## Integrate the engine
 
-The default branch is `main`. Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. For a reproducible build, pin the reviewed revision in the host project. The library targets Unix and links the system installation of libsodium. The checked configuration is Apple Silicon macOS, Rust 1.99.1 and Homebrew libsodium 1.0.22 under `/opt/homebrew/lib`.
+Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. Pin the reviewed revision in the host project for reproducible builds.
 
 ```toml
 [dependencies]
@@ -22,15 +22,36 @@ The [integration test](tests/host.rs) calls the public API as an external Rust c
 | File bytes, identity rules and required validation | [v1 specification](FORMAT.md) |
 | Authentication of file contents, record edits, binding resolution and verified writes | [Rust library](src/lib.rs) |
 | Coordinating saves in a trusted local directory and reopening a reviewed backup | [Local recovery](docs/recovery.md) |
-| Password entry, user identity, permissions, recipient selection, secret delivery, project execution, audit policy and sync | Integrating application |
+| Combining two edited copies with a shared base and identifying conflicts | [Offline merge](docs/sync.md) |
+| Password entry, user identity, permissions, recipient selection, secret delivery, project execution, audit policy, transport and conflict decisions | Integrating application |
 
 An unlocked `Vault` gives the host access to the full snapshot. Keep it inside trusted code. Treat names and field contents as data. A binding describes a relationship and confers no permission. The package exposes a Rust API. A host using another language supplies its own binding and controls object lifetime and memory ownership.
+
+## Desktop build
+
+Use stable Rust with Cargo, a native linker and [libsodium](https://doc.libsodium.org/installation). The same v1 files work across the desktop builds. The host supplies the native library for its target architecture.
+
+| Target | Setup |
+|---|---|
+| macOS | Install libsodium through Homebrew. The build also searches `/opt/homebrew/lib` on macOS. |
+| Linux | Install the development package for libsodium, such as `libsodium-dev` on Ubuntu. |
+| Windows x64 with MSVC | Install the Visual C++ build tools and [vcpkg](https://vcpkg.io/en/package/libsodium.html). Run `vcpkg install libsodium:x64-windows` in classic mode and use the PowerShell settings below. |
+
+For Windows, set `VCPKG_ROOT` to your vcpkg installation. These settings tell the linker where to find `libsodium.lib` and the loader where to find `libsodium.dll` for the current shell.
+
+```powershell
+$root = Join-Path $env:VCPKG_ROOT 'installed/x64-windows'
+$env:SODIUM_LIB_DIR = Join-Path $root 'lib'
+$env:PATH = "$(Join-Path $root 'bin');$env:PATH"
+```
+
+For a custom installation, set `SODIUM_LIB_DIR` to the directory containing the native link library. The host must also make its trusted runtime library available. See [filesystem requirements](docs/recovery.md#filesystem-requirements) before choosing where to store files.
 
 ## Open, edit and save
 
 1. Use `Vault::new()` for an empty in-memory snapshot or `Vault::open(path, password)` for an authenticated file. The caller supplies exact nonempty password bytes.
 2. Inspect metadata with `vault.inspect()` and retain the reviewed record's `Target`. Use current IDs for edits. Read values and bytes only when the application has authorized it.
-3. Call `vault.save_as(path, password)` with a fresh destination. The engine checks the full encoded size, encrypts with a fresh salt and nonce, synchronizes the temporary file, compares the bytes and authenticates the read-back before linking the new name.
+3. Call `vault.save_as(path, password)` with a fresh destination. The engine checks the full encoded size, encrypts with a fresh salt and nonce, synchronizes the temporary file, compares the bytes and authenticates the read-back before publishing the new file.
 4. For an existing file shared by cooperating local editors, use `LocalVault::open` before making changes. Edit its draft and call `commit` with a fresh backup path. Follow the [recovery guide](docs/recovery.md) if a save is refused or its outcome is uncertain.
 5. Call `lock()` or drop the unlocked object. The host remains responsible for any copies of plaintext.
 
@@ -45,6 +66,7 @@ The 8 MiB plaintext limit includes JSON overhead, history and encoded attachment
 | Resolve project variables | [`lookup` or `binding_index`](docs/index.md) | Use a direct lookup for occasional queries. Build an optional in-memory index for repeated reads of one snapshot. |
 | Examine an older version | [`historical`](docs/history.md) | Reads a selected revision and its attachments without restoring it. |
 | Make room at the 256-revision history limit | [`review_prune`](docs/history.md) | Shows the exact versions and attachment bytes affected. Only `apply()` removes them. Dropping the review cancels the change. |
+| Combine offline edits | [`sync::merge`](docs/sync.md) | Returns a separate draft or explicit conflicts. Concurrent edits to the same record can require review. The three inputs stay intact. |
 
 These operations leave the v1 format unchanged. A successful edit still needs a verified save. The host chooses when to save and which versions to keep.
 
@@ -56,18 +78,21 @@ These operations leave the v1 format unchanged. A successful edit still needs a 
 
 ## Verify
 
-With the installed toolchain, libsodium and locked dependencies already in the Cargo cache, run these checks from the repository root. On a new machine, fetch the locked dependencies once with `cargo fetch --locked`.
+Run these checks from the repository root after [desktop setup](#desktop-build). On a new machine, fetch the locked dependencies once with `cargo fetch --locked`. Windows filesystem tests require permission to create symbolic links.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --frozen --release --all-targets -- -D warnings
 cargo test --frozen --release -- --test-threads=1
 cargo build --frozen --release --lib
+cargo run --frozen --release --example merge
 ```
 
 The suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
 
-Run `cargo bench --frozen --bench lookup` to compare direct and indexed reads. Include construction time and additional memory when deciding whether to build an index.
+The [merge example](examples/merge.rs) combines separate development and production edits, reopens the result and checks a competing edit. [Desktop checks](.github/workflows/desktop.yml) run the public vectors, recovery tests and example on Linux and Windows for the test branch.
+
+Run `cargo bench --frozen --bench lookup` to compare direct and indexed reads. Include construction time and additional memory when deciding whether to build an index. For end-to-end reads and edits, see the [KeePassXC comparison](docs/performance.md).
 
 ## License
 

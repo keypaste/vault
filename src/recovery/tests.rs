@@ -1,7 +1,10 @@
 use super::*;
 use crate::shop::PASSWORD;
-use std::fs::TryLockError;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::fs::{self, TryLockError};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, symlink};
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as symlink;
 use std::process::{self, Command};
 use std::sync::Barrier;
 
@@ -15,7 +18,7 @@ impl Fixture {
     fn new() -> Result<Self> {
         let vault = Vault::new()?;
         let root = std::env::temp_dir().join(format!("vault-recovery-{}", vault.id()));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        crate::platform::create_test_dir(&root);
         let fixture = Self {
             current: root.join("current"),
             backup: root.join("backup"),
@@ -87,9 +90,14 @@ fn repeated_saves_retain_distinct_copies_and_recovery_pins_the_reviewed_bytes() 
     assert_eq!(fs::read(&output).unwrap(), first);
     assert_eq!(fs::read(&f.current).unwrap(), current);
     for path in [&f.current, &f.backup, &second_backup, &output] {
-        let meta = fs::metadata(path).unwrap();
-        assert_eq!(meta.mode() & 0o777, 0o600);
-        assert_eq!(meta.nlink(), 1);
+        #[cfg(unix)]
+        {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(meta.nlink(), 1);
+        }
+        #[cfg(windows)]
+        single_file(path)?;
     }
     Ok(())
 }
@@ -101,6 +109,7 @@ fn rejects_password_and_vault_switches_aliases_and_unrelated_directories() -> Re
     let mut editor = f.open()?;
     let alias = f.root.join("alias");
     symlink(&f.current, &alias).unwrap();
+    assert!(Vault::open(&alias, PASSWORD).is_err());
     assert_eq!(
         LocalVault::open(&alias, PASSWORD).err(),
         Some("unsafe_file")
@@ -157,7 +166,13 @@ fn late_backup_collision_and_damaged_stage_never_replace_the_original() -> Resul
     assert_eq!(damaged, Err(STALE));
     assert_eq!(fs::read(&f.current).unwrap(), initial);
     assert_eq!(fs::read(&f.backup).unwrap(), initial);
+    #[cfg(unix)]
     assert_eq!(fs::read_dir(&f.root).unwrap().count(), 2);
+    #[cfg(windows)]
+    {
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 3);
+        assert_eq!(fs::metadata(f.root.join(".vault.lock")).unwrap().len(), 0);
+    }
     Ok(())
 }
 
@@ -252,7 +267,7 @@ fn interrupted_commits() -> Result<()> {
         assert_eq!(output.status.code(), Some(code), "{output:?}");
     };
     if let Ok(point) = std::env::var(POINT) {
-        let root = std::env::current_dir().unwrap();
+        let root = fs::canonicalize(".").unwrap();
         let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
         let id = root
             .file_name()
@@ -270,7 +285,7 @@ fn interrupted_commits() -> Result<()> {
             "BackedUp" => Step::BackedUp,
             "Renamed" => Step::Renamed,
             "probe" => {
-                let dir = File::open(".").unwrap();
+                let dir = lock_file(&root)?;
                 assert!(matches!(dir.try_lock(), Err(TryLockError::WouldBlock)));
                 process::exit(71);
             }
@@ -293,7 +308,7 @@ fn interrupted_commits() -> Result<()> {
         let f = Fixture::new()?;
         let initial = fs::read(&f.current).unwrap();
         child(&f.root, &format!("{step:?}"), 72);
-        File::open(&f.root).unwrap().try_lock().unwrap();
+        lock_file(&f.root)?.try_lock().unwrap();
         let reopened = f.open()?;
         if step == Step::Renamed {
             assert_eq!(reopened.vault().snapshot.vault.records.len(), 1);
@@ -314,5 +329,77 @@ fn interrupted_commits() -> Result<()> {
             assert_eq!(fs::read(&f.backup).unwrap(), initial);
         }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_lock_never_truncates_user_data_or_follows_aliases() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut editor = f.open()?;
+    let lock = f.root.join(".vault.lock");
+    assert_eq!(editor.vault().save_as(&lock, PASSWORD), Err("unsafe_file"));
+    assert_eq!(editor.commit(&lock, PASSWORD), Err("unsafe_file"));
+    assert!(!lock.exists());
+
+    fs::write(&lock, b"user data").unwrap();
+    assert_eq!(editor.commit(&f.backup, PASSWORD), Err("unsafe_file"));
+    assert_eq!(fs::read(&lock).unwrap(), b"user data");
+    fs::remove_file(&lock).unwrap();
+    let empty = f.root.join("empty");
+    fs::write(&empty, []).unwrap();
+    fs::hard_link(&empty, &lock).unwrap();
+    assert_eq!(editor.commit(&f.backup, PASSWORD), Err("unsafe_file"));
+    fs::remove_file(&lock).unwrap();
+    symlink(&empty, &lock).unwrap();
+    assert_eq!(editor.commit(&f.backup, PASSWORD), Err("unsafe_file"));
+    assert!(lock.is_symlink());
+    assert!(!f.backup.exists());
+    fs::remove_file(&lock).unwrap();
+
+    let handle = lock_file(&f.root)?;
+    handle.lock().unwrap();
+    assert!(fs::remove_file(&lock).is_err());
+    assert!(lock.exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_denied_replacement_keeps_the_backup_and_requires_reopening() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let f = Fixture::new()?;
+    let mut editor = f.open()?;
+    let original = fs::read(&f.current).unwrap();
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&f.current)
+        .unwrap();
+    assert_eq!(editor.commit(&f.backup, PASSWORD), Err(COMMIT_UNCERTAIN));
+    drop(reader);
+    assert_eq!(editor.commit(&f.backup, PASSWORD), Err(COMMIT_UNCERTAIN));
+    assert_eq!(fs::read(&f.backup).unwrap(), original);
+    assert_eq!(fs::read(&f.current).unwrap(), original);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_commit_checks_the_published_version_before_confirming_it() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut editor = f.open()?;
+    let original = editor.version().to_owned();
+    let result = editor.commit_with(&f.backup, PASSWORD, |step| {
+        if step == Step::Renamed {
+            fs::write(&f.current, b"changed").unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(result, Err(COMMIT_UNCERTAIN));
+    assert_eq!(editor.version(), original);
+    assert_eq!(LocalVault::open(&f.backup, PASSWORD)?.version(), original);
     Ok(())
 }

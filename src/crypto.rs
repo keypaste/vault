@@ -16,7 +16,8 @@ pub(crate) const TAG: usize = 16;
 pub(crate) const VAULT: &[u8; 8] = b"VLTEXP\x01\x01";
 pub(crate) const RECEIPT: &[u8; 8] = b"VLTREV\x01\x01";
 
-#[link(name = "sodium")]
+#[cfg_attr(target_env = "msvc", link(name = "libsodium"))]
+#[cfg_attr(not(target_env = "msvc"), link(name = "sodium"))]
 unsafe extern "C" {
     fn sodium_init() -> c_int;
     fn sodium_memzero(buf: *mut c_void, size: usize);

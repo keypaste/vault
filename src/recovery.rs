@@ -3,17 +3,18 @@
 //! Use a stable, trusted local directory. Every editor replacing a file must use
 //! this protocol. The directory lock cannot coordinate sync clients or other writers.
 
-use crate::storage::check_destination;
+use crate::platform::{local_path, lock_file, single_file};
+use crate::storage::{Staged, check_destination};
 use crate::{IO, Result, Vault, crypto, storage};
-use std::fs::{self, File};
-use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// The authenticated file differs from the version opened or selected for recovery.
 pub const STALE: &str = "stale_snapshot";
 /// Replacement was attempted. Inspect the files and reopen before another commit.
 pub const COMMIT_UNCERTAIN: &str = "commit_uncertain";
-/// A new copy was linked but its directory entry or single-link status is unconfirmed.
+/// A new copy was published but its directory entry or single-link status is unconfirmed.
 pub const COPY_UNCERTAIN: &str = "copy_uncertain";
 
 /// An unlocked editor bound to an existing path and the exact encrypted bytes opened.
@@ -23,38 +24,6 @@ pub struct LocalVault {
     vault: Vault,
     version: String,
     uncertain: bool,
-}
-
-// Anchor relative paths without resolving the final component through a symbolic link.
-fn local_path(path: &Path) -> Result<PathBuf> {
-    let name = path.file_name().ok_or(IO)?;
-    if !path
-        .as_os_str()
-        .as_encoded_bytes()
-        .ends_with(name.as_encoded_bytes())
-    {
-        return Err(IO);
-    }
-    let parent = path.parent().ok_or(IO)?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    Ok(fs::canonicalize(parent).map_err(|_| IO)?.join(name))
-}
-
-fn directory(path: &Path) -> Result<File> {
-    File::open(path.parent().ok_or(IO)?).map_err(|_| IO)
-}
-
-fn single_file(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| IO)?;
-    if metadata.is_file() && metadata.nlink() == 1 {
-        Ok(())
-    } else {
-        Err("unsafe_file")
-    }
 }
 
 fn check_version(path: &Path, expected: &str) -> Result<()> {
@@ -76,23 +45,14 @@ fn authenticated(path: &Path, version: &str, password: &[u8]) -> Result<(Vault, 
     })
 }
 
-fn copy(directory: &File, destination: &Path, bytes: &[u8]) -> Result<()> {
+fn copy(destination: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    let directory = File::open(destination.parent().ok_or(IO)?).map_err(|_| IO)?;
     storage::copy_ciphertext(destination, bytes)?;
     single_file(destination).map_err(|_| COPY_UNCERTAIN)?;
-    directory.sync_all().map_err(|_| COPY_UNCERTAIN)
-}
-
-struct Replacement {
-    path: PathBuf,
-    published: bool,
-}
-
-impl Drop for Replacement {
-    fn drop(&mut self) {
-        if !self.published && fs::remove_file(&self.path).is_err() {
-            eprintln!("Could not remove staged encrypted replacement");
-        }
-    }
+    #[cfg(unix)]
+    directory.sync_all().map_err(|_| COPY_UNCERTAIN)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,8 +111,8 @@ impl LocalVault {
         if backup.parent() != self.path.parent() {
             return Err("different_backup_directory");
         }
-        // The directory stays locked across replacement even though the file's inode changes.
-        let dir = directory(&self.path)?;
+        // Lock an object that survives replacement of the current file.
+        let dir = lock_file(self.path.parent().ok_or(IO)?)?;
         dir.lock().map_err(|_| IO)?;
         let (original, bytes) = authenticated(&self.path, &self.version, password)?;
         if original.id() != self.vault.id() {
@@ -170,12 +130,9 @@ impl LocalVault {
         let next = self
             .vault
             .save_identified(&path, password, crypto::fingerprint)?;
-        let mut staged = Replacement {
-            path,
-            published: false,
-        };
+        let staged = Staged::new(path);
         checkpoint(Step::Staged)?;
-        copy(&dir, &backup, &bytes)?;
+        copy(&backup, &bytes)?;
         drop(bytes);
         checkpoint(Step::BackedUp)?;
         check_version(&backup, &self.version)?;
@@ -183,10 +140,12 @@ impl LocalVault {
         check_version(&self.path, &self.version)?;
 
         self.uncertain = true;
-        fs::rename(&staged.path, &self.path).map_err(|_| COMMIT_UNCERTAIN)?;
-        staged.published = true;
+        staged.replace(&self.path).map_err(|_| COMMIT_UNCERTAIN)?;
         checkpoint(Step::Renamed).map_err(|_| COMMIT_UNCERTAIN)?;
+        #[cfg(unix)]
         dir.sync_all().map_err(|_| COMMIT_UNCERTAIN)?;
+        #[cfg(windows)]
+        check_version(&self.path, &next).map_err(|_| COMMIT_UNCERTAIN)?;
         self.vault.local_version = Some(next.clone());
         self.version = next;
         self.uncertain = false;
@@ -207,7 +166,7 @@ pub fn recover(
     let destination = local_path(destination)?;
     let (_, bytes) = authenticated(&backup, reviewed_version, password)?;
     check_destination(&destination)?;
-    copy(&directory(&destination)?, &destination, &bytes)
+    copy(&destination, &bytes)
 }
 
 #[cfg(test)]

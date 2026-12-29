@@ -17,6 +17,8 @@ pub(crate) const MAX_RECORDS: usize = 4096;
 pub(crate) const MAX_PROJECTS: usize = 4096;
 pub(crate) const MAX_BINDINGS: usize = 4096;
 pub(crate) const MAX_FIELDS: usize = 256;
+// For short lists comparing the preceding entries costs less than building two hash tables.
+const FIELD_SCAN_LIMIT: usize = 8;
 pub(crate) const MAX_ATTACHMENTS: usize = 256;
 pub(crate) const MAX_TIME: u64 = 253_402_300_799;
 const MAX_EXTRAS: usize = 64;
@@ -412,14 +414,21 @@ fn check_record(record: &Record, used: &mut HashMap<&str, bool>) -> Result<()> {
         return Err(UNSUPPORTED);
     }
 
-    let mut revisions = HashSet::with_capacity(1 + record.history.len());
-    let mut kinds = HashMap::new();
+    // Cross-revision uniqueness and kind checks need state only if a prior revision exists.
+    let mut history = (!record.history.is_empty()).then(|| {
+        (
+            HashSet::with_capacity(1 + record.history.len()),
+            HashMap::new(),
+        )
+    });
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     let mut previous = None;
     for row in std::iter::once(&record.current).chain(&record.history) {
         check_id(&row.id)?;
-        claim(&mut revisions, &row.id)?;
+        if let Some((revisions, _)) = &mut history {
+            claim(revisions, &row.id)?;
+        }
         check_name(&row.title)?;
         if row.modified > MAX_TIME
             || row.fields.len() > MAX_FIELDS
@@ -435,15 +444,25 @@ fn check_record(record: &Record, used: &mut HashMap<&str, bool>) -> Result<()> {
         if !checked {
             ids.clear();
             names.clear();
-            for field in &row.fields {
+            for (index, field) in row.fields.iter().enumerate() {
                 check_id(&field.id)?;
                 check_name(&field.label)?;
                 check_kind(field.kind)?;
-                claim(&mut ids, &field.id)?;
-                claim(&mut names, &field.label)?;
-                if kinds
-                    .insert(&field.id, field.kind)
-                    .is_some_and(|kind| kind != field.kind)
+                if row.fields.len() <= FIELD_SCAN_LIMIT {
+                    if row.fields[..index]
+                        .iter()
+                        .any(|old| old.id == field.id || old.label == field.label)
+                    {
+                        return Err(INVALID);
+                    }
+                } else {
+                    claim(&mut ids, &field.id)?;
+                    claim(&mut names, &field.label)?;
+                }
+                if let Some((_, kinds)) = &mut history
+                    && kinds
+                        .insert(&field.id, field.kind)
+                        .is_some_and(|kind| kind != field.kind)
                 {
                     return Err(INVALID);
                 }
@@ -593,6 +612,31 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn field_identity_and_label_rules_hold_across_the_scan_limit() {
+        for count in [FIELD_SCAN_LIMIT, FIELD_SCAN_LIMIT + 1] {
+            let mut doc = snapshot();
+            let record = &mut doc.records[0];
+            record.history.clear();
+            doc.blobs.clear();
+            record.current.fields = (0..count)
+                .map(|i| Field {
+                    id: format!("{i:032x}"),
+                    label: format!("Field {i}").into_boxed_str(),
+                    kind: Kind::Text,
+                    value: String::new(),
+                })
+                .collect();
+            assert_eq!(validate(&doc), Ok(()));
+            let last = count - 1;
+            doc.records[0].current.fields[last].id = "0".repeat(32);
+            assert_eq!(validate(&doc), Err(INVALID));
+            doc.records[0].current.fields[last].id = format!("{last:032x}");
+            doc.records[0].current.fields[last].label = "Field 0".into();
+            assert_eq!(validate(&doc), Err(INVALID));
+        }
     }
 
     #[test]

@@ -1,0 +1,45 @@
+name: Desktop engine checks
+
+on:
+  push:
+    branches: [desktop-sync]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libsodium on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libsodium-dev
+      - name: Install libsodium on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install libsodium:x64-windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $root = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows'
+          Get-Item "$root/lib/libsodium.lib", "$root/bin/libsodium.dll" -ErrorAction Stop
+          "SODIUM_LIB_DIR=$root/lib" >> $env:GITHUB_ENV
+          "$root/bin" >> $env:GITHUB_PATH
+      - name: Show toolchain
+        run: rustc --version --verbose
+      - name: Check all targets
+        run: cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Test the engine, public v1 files and documentation
+        run: cargo test --locked --release -- --test-threads=1
+      - name: Run the offline merge example
+        run: cargo run --locked --release --example merge
