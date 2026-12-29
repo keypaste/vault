@@ -1,8 +1,7 @@
 //! Anonymous pages for transient plaintext. Dropping the mapping releases its
 //! pages before the next password derivation, even when the heap caches blocks.
-use crate::{IO, LIMIT, Result, crypto::wipe};
+use crate::{IO, Result, crypto::wipe};
 use memmap2::MmapMut;
-use std::io::{self, Read};
 use std::ops::{Deref, DerefMut};
 
 pub(crate) struct Buffer {
@@ -18,23 +17,16 @@ impl Buffer {
         })
     }
 
-    pub(crate) fn read(mut input: impl Read) -> Result<Self> {
-        // Reserve an address range once. Touch and clear only the bytes received.
-        let mut data = Self::new(LIMIT + 1)?;
-        data.len = 0;
-        loop {
-            match input.read(&mut data.pages[data.len..]) {
-                Ok(0) => return Ok(data),
-                Ok(n) => {
-                    data.len += n;
-                    if data.len > LIMIT {
-                        return Err(IO);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(IO),
-            }
-        }
+    // A serializer advances the slice as it writes. On error the entire reservation is wiped.
+    pub(crate) fn fill(
+        capacity: usize,
+        write: impl FnOnce(&mut &mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
+        let mut data = Self::new(capacity)?;
+        let mut remaining = &mut data.pages[..];
+        write(&mut remaining)?;
+        data.len = capacity - remaining.len();
+        Ok(data)
     }
 }
 

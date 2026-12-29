@@ -75,23 +75,41 @@ fn encoded_size(value: &impl Serialize) -> Result<usize> {
         .ok_or(UNSUPPORTED)
 }
 
-fn encode_sized(value: &impl Serialize, len: usize) -> Result<Buffer> {
-    // A fixed slice avoids leaving plaintext behind in a growing allocation.
-    let mut bytes = Buffer::new(len)?;
-    let mut remaining = &mut bytes[..];
-    // Opaque settings can be tiny and numerous. Clear one shared block per document.
-    let mut block = zeroize::Zeroizing::new([0u8; 4096]);
-    let mut serializer =
-        serde_json::Serializer::with_formatter(&mut remaining, BinaryFormat::Write(&mut block));
-    value.serialize(&mut serializer).map_err(|_| INVALID)?;
-    if !remaining.is_empty() {
-        return Err(INVALID);
+enum EncodingSize {
+    Exact(usize),
+    UpperBound(usize),
+}
+
+impl EncodingSize {
+    fn preflight(value: &impl Serialize, upper: Option<usize>) -> Result<Self> {
+        match upper {
+            Some(n) if n <= LIMIT => Ok(Self::UpperBound(n)),
+            _ => encoded_size(value).map(Self::Exact),
+        }
     }
-    Ok(bytes)
+
+    fn encode(self, value: &impl Serialize) -> Result<Buffer> {
+        let capacity = match self {
+            Self::Exact(n) | Self::UpperBound(n) => n,
+        };
+        Buffer::fill(capacity, |remaining| {
+            // Opaque settings can be tiny and numerous. Clear one shared block per document.
+            let mut block = zeroize::Zeroizing::new([0u8; 4096]);
+            let mut serializer = serde_json::Serializer::with_formatter(
+                &mut *remaining,
+                BinaryFormat::Write(&mut block),
+            );
+            value.serialize(&mut serializer).map_err(|_| INVALID)?;
+            if matches!(self, Self::Exact(_)) && !remaining.is_empty() {
+                return Err(INVALID);
+            }
+            Ok(())
+        })
+    }
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Buffer> {
-    encode_sized(value, encoded_size(value)?)
+    EncodingSize::Exact(encoded_size(value)?).encode(value)
 }
 
 fn regular(path: &Path) -> Result<(File, usize)> {
@@ -107,17 +125,24 @@ fn regular(path: &Path) -> Result<(File, usize)> {
     Ok((file, meta.len() as usize))
 }
 
-fn read_remaining(mut file: File, length: usize) -> Result<memmap2::MmapMut> {
+fn read_remaining(mut file: File, length: usize, prefix: &[u8]) -> Result<memmap2::MmapMut> {
     // Anonymous pages release the ciphertext before the next password derivation.
     let mut bytes = memmap2::MmapMut::map_anon(length).map_err(|_| IO)?;
-    file.read_exact(&mut bytes).map_err(|_| IO)?;
+    bytes[..prefix.len()].copy_from_slice(prefix);
+    file.read_exact(&mut bytes[prefix.len()..])
+        .map_err(|_| IO)?;
     if file.read(&mut [0]).map_err(|_| IO)? != 0 {
         return Err(IO);
     }
     Ok(bytes)
 }
 
-fn load<T: DeserializeOwned>(path: &Path, prefix: &[u8; 8]) -> Result<T> {
+fn load<T: DeserializeOwned, I>(
+    path: &Path,
+    prefix: &[u8; 8],
+    password: &[u8],
+    identify: impl FnOnce(&[u8]) -> Result<I>,
+) -> Result<(T, usize, I)> {
     let (mut file, size) = regular(path)?;
     if size <= HEADER + TAG {
         return Err(UNSUPPORTED);
@@ -125,19 +150,52 @@ fn load<T: DeserializeOwned>(path: &Path, prefix: &[u8; 8]) -> Result<T> {
     let mut header = [0; HEADER];
     file.read_exact(&mut header).map_err(|_| IO)?;
     // Delay the payload allocation until the password work area has been released.
-    let reader = Reader::new(header, prefix)?;
-    let clear = reader.open(&read_remaining(file, size - HEADER)?)?;
-    serde_json::from_slice(&clear).map_err(|_| INVALID)
+    let reader = Reader::new(header, prefix, password)?;
+    let sealed = read_remaining(file, size, &header)?;
+    let clear = reader.open(&sealed[HEADER..])?;
+    let identity = identify(&sealed)?;
+    drop(sealed);
+    let value = serde_json::from_slice(&clear).map_err(|_| INVALID)?;
+    Ok((value, clear.len(), identity))
 }
 
-pub(crate) fn open(path: &Path) -> Result<Vault> {
-    let vault = load(path, VAULT)?;
+#[derive(Clone, Copy)]
+enum SizeHint {
+    Unchanged {
+        bytes: usize,
+        blobs: usize,
+    },
+    Revised {
+        bytes: usize,
+        blobs: usize,
+        index: usize,
+    },
+    Count,
+}
+
+pub(crate) struct Snapshot {
+    pub(crate) vault: Vault,
+    hint: SizeHint,
+}
+
+pub(crate) fn open<I>(
+    path: &Path,
+    password: &[u8],
+    identify: impl FnOnce(&[u8]) -> Result<I>,
+) -> Result<(Snapshot, I)> {
+    let (vault, bytes, identity) = load(path, VAULT, password, identify)?;
     validate(&vault)?;
-    Ok(vault)
+    let hint = SizeHint::Unchanged {
+        bytes,
+        blobs: vault.blobs.len(),
+    };
+    Ok((Snapshot { vault, hint }, identity))
 }
 
-pub(crate) fn read_receipt(path: &Path) -> Result<Receipt> {
-    load(path, RECEIPT).map_err(|_| "review_again")
+pub(crate) fn read_receipt(path: &Path, password: &[u8]) -> Result<Receipt> {
+    load(path, RECEIPT, password, |_| Ok(()))
+        .map(|(ticket, _, _)| ticket)
+        .map_err(|_| "review_again")
 }
 
 struct Pending(PathBuf);
@@ -159,7 +217,7 @@ fn close(file: File) -> Result<()> {
     }
 }
 
-fn publish(path: &Path, sealed: crypto::Sealed, body: &[u8]) -> Result<()> {
+fn stage(path: &Path, bytes: &[u8]) -> Result<Pending> {
     let temp = path.with_file_name(format!(".vault-{}.pending", crypto::identifier()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -168,11 +226,18 @@ fn publish(path: &Path, sealed: crypto::Sealed, body: &[u8]) -> Result<()> {
         .open(&temp)
         .map_err(|_| IO)?;
     let pending = Pending(temp);
-    file.write_all(sealed.bytes()).map_err(|_| IO)?;
+    file.write_all(bytes).map_err(|_| IO)?;
     file.sync_all().map_err(|_| IO)?;
     close(file)?;
-    let (saved, size) = regular(&pending.0)?;
-    sealed.verify(&read_remaining(saved, size)?, body)?;
+    Ok(pending)
+}
+
+pub(crate) fn read_ciphertext(path: &Path) -> Result<memmap2::MmapMut> {
+    let (saved, size) = regular(path)?;
+    read_remaining(saved, size, &[])
+}
+
+fn link(pending: Pending, path: &Path) -> Result<()> {
     // Publishing a hard link cannot replace a destination created during verification.
     fs::hard_link(&pending.0, path).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
@@ -183,6 +248,22 @@ fn publish(path: &Path, sealed: crypto::Sealed, body: &[u8]) -> Result<()> {
     })
 }
 
+fn publish(path: &Path, sealed: crypto::Sealed, body: &[u8]) -> Result<()> {
+    let pending = stage(path, sealed.bytes())?;
+    sealed.verify(&read_ciphertext(&pending.0)?, body)?;
+    link(pending, path)
+}
+
+/// Copy only bytes from a complete authenticated snapshot, without a new encryption.
+pub(crate) fn copy_ciphertext(path: &Path, authenticated: &[u8]) -> Result<()> {
+    let pending = stage(path, authenticated)?;
+    if &*read_ciphertext(&pending.0)? != authenticated {
+        return Err(INVALID);
+    }
+    link(pending, path)
+}
+
+/// Check whether a fresh path is available. Publication repeats the check atomically.
 pub(crate) fn check_destination(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         return Err("output_exists");
@@ -195,33 +276,142 @@ pub(crate) fn check_destination(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn save_new(path: &Path, value: &impl Serialize, prefix: &[u8; 8]) -> Result<()> {
+fn save_new<I>(
+    path: &Path,
+    value: &impl Serialize,
+    prefix: &[u8; 8],
+    password: &[u8],
+    estimate: impl FnOnce() -> Option<usize>,
+    identify: impl FnOnce(&[u8]) -> Result<I>,
+) -> Result<I> {
     check_destination(path)?;
-    let size = encoded_size(value)?;
-    let writer = Writer::fresh(prefix)?;
-    let body = encode_sized(value, size)?;
-    publish(path, writer.seal(&body)?, &body)
+    let size = EncodingSize::preflight(value, estimate())?;
+    let writer = Writer::fresh(prefix, password)?;
+    let body = size.encode(value)?;
+    let sealed = writer.seal(&body)?;
+    let identity = identify(sealed.bytes())?;
+    publish(path, sealed, &body)?;
+    Ok(identity)
 }
 
-pub(crate) fn copy(source: &Path, destination: &Path) -> Result<()> {
-    // Only this unmodified snapshot can use the full validation performed by open.
-    let vault = open(source)?;
-    save_new(destination, &vault, VAULT)
+impl Snapshot {
+    pub(crate) fn new(vault: Vault) -> Self {
+        Self {
+            vault,
+            hint: SizeHint::Count,
+        }
+    }
+
+    pub(crate) fn changed(&mut self) {
+        self.hint = SizeHint::Count;
+    }
+
+    // Only a single append-only revision can use the length of the authenticated source.
+    pub(crate) fn revised(&mut self, index: usize) {
+        self.hint = match self.hint {
+            SizeHint::Unchanged { bytes, blobs } => SizeHint::Revised {
+                bytes,
+                blobs,
+                index,
+            },
+            _ => SizeHint::Count,
+        };
+    }
+
+    fn size_bound(&self) -> Option<usize> {
+        let (bytes, blobs, index) = match self.hint {
+            SizeHint::Count => return None,
+            SizeHint::Unchanged { bytes, .. } => return Some(bytes),
+            SizeHint::Revised {
+                bytes,
+                blobs,
+                index,
+            } => (bytes, blobs, index),
+        };
+        let current = &self.vault.records.get(index)?.current;
+        let mut upper = bytes
+            .checked_add(encoded_size(current).ok()?)?
+            .checked_add(1)?;
+        for blob in self.vault.blobs.get(blobs..)? {
+            upper = upper
+                .checked_add(encoded_size(blob).ok()?)?
+                .checked_add(1)?;
+        }
+        Some(upper)
+    }
+
+    pub(crate) fn save<I>(
+        &self,
+        path: &Path,
+        password: &[u8],
+        identify: impl FnOnce(&[u8]) -> Result<I>,
+    ) -> Result<I> {
+        if !matches!(self.hint, SizeHint::Unchanged { .. }) {
+            validate(&self.vault)?;
+        }
+        save_new(
+            path,
+            &self.vault,
+            VAULT,
+            password,
+            || self.size_bound(),
+            identify,
+        )
+    }
 }
 
-pub(crate) fn save(path: &Path, vault: &Vault) -> Result<()> {
-    validate(vault)?;
-    save_new(path, vault, VAULT)
-}
-
-pub(crate) fn save_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
-    save_new(path, receipt, RECEIPT)
+pub(crate) fn save_receipt(path: &Path, receipt: &Receipt, password: &[u8]) -> Result<()> {
+    save_new(path, receipt, RECEIPT, password, || None, |_| Ok(()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn upper_bound_writes_only_the_compact_document_and_falls_back_at_the_limit() {
+        let value = "a\"\\\n\u{1f}🦀";
+        let exact = encode(&value).unwrap();
+        let reserved = EncodingSize::preflight(&value, Some(LIMIT)).unwrap();
+        assert!(matches!(reserved, EncodingSize::UpperBound(LIMIT)));
+        assert_eq!(&*reserved.encode(&value).unwrap(), &*exact);
+        let fallback = EncodingSize::preflight(&value, Some(LIMIT + 1)).unwrap();
+        assert!(matches!(fallback, EncodingSize::Exact(n) if n == exact.len()));
+        assert_eq!(&*fallback.encode(&value).unwrap(), &*exact);
+        assert!(
+            EncodingSize::UpperBound(exact.len() - 1)
+                .encode(&value)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn revision_bound_accounts_for_history_and_new_base64_with_no_trailing_bytes() {
+        use crate::operations::{Edit, edit};
+        use crate::shop::{shop, target};
+        crypto::init().unwrap();
+        let vault = shop();
+        let mut snapshot = Snapshot {
+            hint: SizeHint::Unchanged {
+                bytes: encoded_size(&vault).unwrap(),
+                blobs: vault.blobs.len(),
+            },
+            vault,
+        };
+        let note = snapshot.vault.records.last().unwrap();
+        let target = target(&snapshot.vault, note);
+        let file = note.current.attachments[0].id.clone();
+        let changed = edit(&mut snapshot.vault, &target, &file, Edit::File(&[7; 3073])).unwrap();
+        snapshot.revised(changed);
+        let upper = snapshot.size_bound().unwrap();
+        let exact = encode(&snapshot.vault).unwrap();
+        assert_eq!(upper, exact.len());
+        let size = EncodingSize::preflight(&snapshot.vault, Some(upper)).unwrap();
+        assert_eq!(&*size.encode(&snapshot.vault).unwrap(), &*exact);
+        snapshot.revised(changed);
+        assert_eq!(snapshot.size_bound(), None);
+    }
 
     #[test]
     fn v1_binary_size_and_encoding_match_standard_base64_across_chunk_boundaries() {
@@ -255,7 +445,7 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
         let output = folder.join("output.vault");
         let body = b"synthetic";
-        let write = || Writer::fresh(VAULT)?.seal(body);
+        let write = || Writer::fresh(VAULT, b"synthetic password")?.seal(body);
         assert_eq!(publish(&output, write()?, b"different"), Err(INVALID));
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
         fs::write(&output, b"existing").unwrap();

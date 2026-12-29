@@ -7,7 +7,6 @@ use std::{
 use zeroize::Zeroizing;
 
 const FAILURE: &str = "authentication_or_crypto_failed";
-const PASSWORD: &[u8] = b"public-test-only-vault-01";
 const ARGON2ID13: c_int = 2;
 const OPS: u64 = 2;
 const MEMORY: usize = 64 * 1024 * 1024;
@@ -107,7 +106,10 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn new(header: [u8; HEADER], prefix: &[u8; 8]) -> Result<Self> {
+    pub(crate) fn new(header: [u8; HEADER], prefix: &[u8; 8], password: &[u8]) -> Result<Self> {
+        if password.is_empty() {
+            return Err("empty_password");
+        }
         if !header.starts_with(prefix) {
             return Err(UNSUPPORTED);
         }
@@ -118,8 +120,8 @@ impl Reader {
             crypto_pwhash(
                 key.as_mut_ptr(),
                 KEY as u64,
-                PASSWORD.as_ptr().cast(),
-                PASSWORD.len() as u64,
+                password.as_ptr().cast(),
+                password.len() as u64,
                 header[8..24].as_ptr(),
                 OPS,
                 MEMORY,
@@ -162,11 +164,11 @@ impl Reader {
 pub(crate) struct Writer(Reader);
 
 impl Writer {
-    pub(crate) fn fresh(prefix: &[u8; 8]) -> Result<Self> {
+    pub(crate) fn fresh(prefix: &[u8; 8], password: &[u8]) -> Result<Self> {
         let mut header = [0; HEADER];
         header[..8].copy_from_slice(prefix);
         random(&mut header[8..]);
-        Ok(Self(Reader::new(header, prefix)?))
+        Ok(Self(Reader::new(header, prefix, password)?))
     }
 
     // Consuming the writer binds a fresh salt and nonce to a single encryption.
@@ -230,7 +232,7 @@ mod tests {
     fn publication_requires_exact_bytes_and_authenticated_read_back() -> Result<()> {
         init()?;
         let body = b"synthetic";
-        let write = || Writer::fresh(VAULT)?.seal(body);
+        let write = || Writer::fresh(VAULT, b"synthetic password")?.seal(body);
         let sealed = write()?;
         let mut disk = sealed.bytes().to_vec();
         disk[HEADER] ^= 1;

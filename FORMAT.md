@@ -6,7 +6,7 @@ One file holds a complete snapshot for one audience. With the password, a reader
 
 ## Scope
 
-A reader must authenticate the entire file and validate the complete document, including history, before exposing any part of the snapshot. A writer must validate the complete snapshot and use fresh encryption on every write. Reject unsupported versions, profiles and required features. On failure, return no partial result and publish no replacement.
+A reader must authenticate the entire file and validate the complete document, including history, before exposing any part of the snapshot. A writer must validate the complete snapshot and use fresh encryption whenever it encodes a document, even if the contents are unchanged. A byte-for-byte backup or recovery preserves the existing ciphertext without encoding a document. Reject unsupported versions, profiles and required features. If authentication, validation, encoding or any other step before publication fails, return no partial result and publish no replacement. After a replacement attempt, report any uncertainty about whether the filesystem applied or persisted the change.
 
 The envelope, document and relationship rules define a valid file. The [editing rules](#portable-edits) apply when an editor offers the corresponding operations. A reader need not implement edits. File paths, command names, error strings and evidence of a person's approval belong to applications.
 
@@ -132,6 +132,8 @@ Before changing record content, check the expected vault, record and current rev
 4. Copy the selected title, fields and attachment references into a fresh current revision. Retain both the selection and the displaced current revision. Preserve unrelated settings and history.
 
 ## Implementation boundaries
+
+The Rust engine takes nonempty password bytes from the caller. A password change writes the same logical snapshot with a fresh salt and nonce under the new password. It does not invalidate earlier files or change the format.
 
 The Rust prototype additionally requires the same set of `(field ID, kind)` pairs in the two revisions so a restore cannot silently revive a deleted field. Different field sets across history are valid on disk. It keeps a [local review receipt](README.md#exact-restore-after-restart) separately. Other editors can keep their own evidence or repeat review after a restart.
 

@@ -3,7 +3,7 @@ name = "vault"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Experimental v1 vault format and standalone command for synthetic data"
+description = "Experimental encrypted vault library for portable v1 snapshots"
 repository = "https://github.com/keypaste/vault"
 publish = false
 

@@ -7,15 +7,17 @@ use serde::Serialize;
 
 use crate::crypto::{fingerprint, identifier};
 use crate::model::{
-    Blob, Field, MAX_BLOBS, MAX_HISTORY, Project, Record, Revision, Vault, check_name, object,
+    Blob, Field, MAX_BLOBS, MAX_HISTORY, MAX_TIME, Project, Record, Revision, Vault, check_name,
+    object,
 };
 use crate::storage::encode;
 use crate::{INVALID, LIMIT, Result, UNSUPPORTED};
 
-pub(crate) const FILE_TOO_LARGE: &str = "attachment_too_large";
+pub const FILE_TOO_LARGE: &str = "attachment_too_large";
 
 object! {
-    Target {
+    /// The vault, record and current revision the caller intends to edit.
+    pub Target {
         vault: String,
         owner: String,
         current: String,
@@ -23,7 +25,7 @@ object! {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Lookup<'a> {
+pub struct Lookup<'a> {
     pub code: &'a str,
     pub owner: &'a str,
     pub revision: &'a str,
@@ -32,14 +34,14 @@ pub(crate) struct Lookup<'a> {
     pub after: &'a str,
 }
 
-fn record_index(doc: &Vault, owner: &str) -> Result<usize> {
+pub(crate) fn record_index(doc: &Vault, owner: &str) -> Result<usize> {
     doc.records
         .iter()
         .position(|item| item.id == owner)
         .ok_or("broken_item")
 }
 
-fn target_index(doc: &Vault, target: &Target) -> Result<usize> {
+pub(crate) fn target_index(doc: &Vault, target: &Target) -> Result<usize> {
     if doc.id != target.vault {
         return Err("wrong_vault");
     }
@@ -82,7 +84,7 @@ pub(crate) fn lookup<'a>(
     })
 }
 
-pub(crate) enum Edit<'a> {
+pub enum Edit<'a> {
     Rename(&'a str),
     Rotate(&'a str),
     Replace(&'a str),
@@ -90,7 +92,7 @@ pub(crate) enum Edit<'a> {
     File(&'a [u8]),
 }
 
-fn check_replacement(item: &Record, projects: &[Project], id: &str) -> Result<()> {
+pub(crate) fn check_replacement(item: &Record, projects: &[Project], id: &str) -> Result<()> {
     let retained = std::iter::once(&item.current)
         .chain(&item.history)
         .any(|row| row.fields.iter().any(|field| field.id == id));
@@ -104,22 +106,31 @@ fn check_replacement(item: &Record, projects: &[Project], id: &str) -> Result<()
     Ok(())
 }
 
-fn check_history_room(item: &Record) -> Result<()> {
+pub(crate) fn check_history_room(item: &Record) -> Result<()> {
     (item.history.len() < MAX_HISTORY)
         .then_some(())
         .ok_or("history_full")
 }
 
-fn next_revision(item: &Record, source: &Revision, omit_field: Option<usize>) -> Result<Revision> {
+pub(crate) fn modification_time() -> Result<u64> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| INVALID)?
+        .as_secs();
+    (seconds <= MAX_TIME).then_some(seconds).ok_or(INVALID)
+}
+
+pub(crate) fn next_revision(
+    item: &Record,
+    source: &Revision,
+    omit_field: Option<usize>,
+) -> Result<Revision> {
     check_history_room(item)?;
     let id = identifier();
     if item.current.id == id || item.history.iter().any(|row| row.id == id) {
         return Err(INVALID);
     }
-    let modified = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| INVALID)?
-        .as_secs();
+    let modified = modification_time()?;
     // Keep the old value in history without cloning it into a field about to change.
     let mut fields = Vec::with_capacity(source.fields.len());
     for (index, field) in source.fields.iter().enumerate() {
@@ -136,9 +147,34 @@ fn next_revision(item: &Record, source: &Revision, omit_field: Option<usize>) ->
     })
 }
 
-fn advance(item: &mut Record, next: Revision) {
+pub(crate) fn advance(item: &mut Record, next: Revision) {
     let old = std::mem::replace(&mut item.current, next);
     item.history.insert(0, old);
+}
+
+pub(crate) fn new_blob(blobs: &[Blob], bytes: &[u8]) -> Result<Blob> {
+    // Retained history still needs the displaced blob, including on replacement.
+    if blobs.len() >= MAX_BLOBS {
+        return Err(UNSUPPORTED);
+    }
+    // Blob bytes alone give a lower bound. The writer still checks the complete JSON.
+    let sizes = std::iter::once(bytes.len()).chain(blobs.iter().map(|b| b.data.len()));
+    let mut remaining = LIMIT;
+    for size in sizes {
+        let encoded = base64::encoded_len(size, true).ok_or(FILE_TOO_LARGE)?;
+        if encoded >= remaining {
+            return Err(FILE_TOO_LARGE);
+        }
+        remaining -= encoded;
+    }
+    let id = identifier();
+    if blobs.iter().any(|b| b.id == id) {
+        return Err(INVALID);
+    }
+    Ok(Blob {
+        id,
+        data: bytes.into(),
+    })
 }
 
 pub(crate) fn edit(
@@ -146,7 +182,7 @@ pub(crate) fn edit(
     target: &Target,
     field_id: &str,
     action: Edit<'_>,
-) -> Result<()> {
+) -> Result<usize> {
     let index = target_index(doc, target)?;
     let item = &mut doc.records[index];
     let current = &item.current;
@@ -166,7 +202,7 @@ pub(crate) fn edit(
     match action {
         Edit::Rename(label) => {
             let slot = field_index()?;
-            if label.trim().is_empty() || current.fields.iter().any(|f| f.label == label) {
+            if label.trim().is_empty() || current.fields.iter().any(|f| f.label.as_ref() == label) {
                 return Err("name_conflict");
             }
             next = next_revision(item, current, Some(slot))?;
@@ -176,8 +212,8 @@ pub(crate) fn edit(
                 slot,
                 Field {
                     id: old.id.clone(),
-                    label: label.to_owned(),
-                    kind: old.kind.clone(),
+                    label: label.into(),
+                    kind: old.kind,
                     value: old.value.clone(),
                 },
             );
@@ -198,7 +234,7 @@ pub(crate) fn edit(
                 Field {
                     id,
                     label: old.label.clone(),
-                    kind: old.kind.clone(),
+                    kind: old.kind,
                     value: value.to_owned(),
                 },
             );
@@ -217,34 +253,14 @@ pub(crate) fn edit(
                 .position(|file| file.id == field_id)
                 .ok_or("broken_file")?;
             check_history_room(item)?;
-            // Retained history still needs the displaced blob, including on replacement.
-            if doc.blobs.len() >= MAX_BLOBS {
-                return Err(UNSUPPORTED);
-            }
-            // Blob bytes alone give a lower bound. The writer still checks the complete JSON.
-            let sizes = std::iter::once(bytes.len()).chain(doc.blobs.iter().map(|b| b.data.len()));
-            let mut remaining = LIMIT;
-            for size in sizes {
-                let encoded = base64::encoded_len(size, true).ok_or(FILE_TOO_LARGE)?;
-                if encoded >= remaining {
-                    return Err(FILE_TOO_LARGE);
-                }
-                remaining -= encoded;
-            }
-            let id = identifier();
-            if doc.blobs.iter().any(|b| b.id == id) {
-                return Err(INVALID);
-            }
+            let blob = new_blob(&doc.blobs, bytes)?;
             next = next_revision(item, current, None)?;
-            next.attachments[slot].blob = id.clone();
-            doc.blobs.push(Blob {
-                id,
-                data: bytes.into(),
-            });
+            next.attachments[slot].blob = blob.id.clone();
+            doc.blobs.push(blob);
         }
     }
     advance(item, next);
-    Ok(())
+    Ok(index)
 }
 
 object! {
@@ -340,7 +356,7 @@ pub(crate) fn review(doc: &Vault, target: Target, selected: &str) -> Result<Rece
     })
 }
 
-pub(crate) fn restore(doc: &mut Vault, ticket: &Receipt) -> Result<()> {
+pub(crate) fn restore(doc: &mut Vault, ticket: &Receipt) -> Result<usize> {
     let index = target_index(doc, &ticket.target)?;
     let item = &doc.records[index];
     let prior = historical(item, &ticket.target, &ticket.selected)?;
@@ -349,7 +365,7 @@ pub(crate) fn restore(doc: &mut Vault, ticket: &Receipt) -> Result<()> {
     }
     let next = next_revision(item, prior, None)?;
     advance(&mut doc.records[index], next);
-    Ok(())
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -391,7 +407,7 @@ mod tests {
         let project = identifier();
         let mut other = doc.projects[0].clone();
         other.id = project.clone();
-        other.bindings[0].kind = "note".into();
+        other.bindings[0].kind = crate::model::Kind::Note;
         doc.projects.push(other);
         let resolve = |doc: &Vault| lookup(doc, &project, "dev", "PAYMENTS_KEY").err();
         assert_eq!(resolve(&doc), Some("wrong_type"));
