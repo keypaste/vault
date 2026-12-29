@@ -50,6 +50,13 @@ pub struct FieldValue<'a> {
 }
 
 impl<'a> FieldValue<'a> {
+    pub(crate) fn from_field(field: &'a Field) -> Result<Self> {
+        Ok(Self {
+            kind: field.kind.try_into()?,
+            value: &field.value,
+        })
+    }
+
     pub fn kind(&self) -> FieldKind {
         self.kind
     }
@@ -64,6 +71,20 @@ impl<'a> FieldValue<'a> {
 pub struct AttachmentBytes<'a>(&'a [u8]);
 
 impl<'a> AttachmentBytes<'a> {
+    pub(crate) fn read(doc: &'a model::Vault, revision: &Revision, id: &str) -> Result<Self> {
+        let file = revision
+            .attachments
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or("broken_file")?;
+        let blob = doc
+            .blobs
+            .iter()
+            .find(|b| b.id == file.blob)
+            .ok_or(INVALID)?;
+        Ok(Self(blob.data.as_bytes()))
+    }
+
     /// Borrow the original bytes. The attachment name never selects a path.
     pub fn expose(&self) -> &'a [u8] {
         self.0
@@ -124,11 +145,11 @@ impl BindingKey<'_> {
     }
 }
 
-fn check_length(bytes: usize) -> Result<()> {
+pub(crate) fn check_length(bytes: usize) -> Result<()> {
     (bytes <= LIMIT).then_some(()).ok_or(UNSUPPORTED)
 }
 
-fn name(value: &str) -> Result<()> {
+pub(crate) fn name(value: &str) -> Result<()> {
     check_length(value.len())?;
     check_name(value)
 }
@@ -145,7 +166,35 @@ fn check_owner_id(doc: &model::Vault, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn current_index(doc: &model::Vault, target: &Target) -> Result<usize> {
+pub(crate) fn new_record(doc: &model::Vault, title: &str) -> Result<(Record, Target)> {
+    if doc.records.len() >= MAX_RECORDS {
+        return Err(UNSUPPORTED);
+    }
+    name(title)?;
+    let owner = identifier();
+    check_owner_id(doc, &owner)?;
+    let current = identifier();
+    let record = Record {
+        id: owner.clone(),
+        current: Revision {
+            id: current.clone(),
+            modified: modification_time()?,
+            title: title.into(),
+            fields: Vec::new(),
+            attachments: Vec::new(),
+        },
+        history: Vec::new(),
+        extras: Vec::new(),
+    };
+    let target = Target {
+        vault: doc.id.clone(),
+        owner,
+        current,
+    };
+    Ok((record, target))
+}
+
+pub(crate) fn current_index(doc: &model::Vault, target: &Target) -> Result<usize> {
     let index = target_index(doc, target)?;
     if doc.records[index].current.id != target.current {
         return Err("stale_edit");
@@ -153,13 +202,17 @@ fn current_index(doc: &model::Vault, target: &Target) -> Result<usize> {
     Ok(index)
 }
 
-fn selected_field<'a>(doc: &'a model::Vault, target: &Target, field_id: &str) -> Result<&'a Field> {
-    let current = &doc.records[target_index(doc, target)?].current;
-    let field = current
+pub(crate) fn revision_field<'a>(revision: &'a Revision, id: &str) -> Result<&'a Field> {
+    revision
         .fields
         .iter()
-        .find(|f| f.id == field_id)
-        .ok_or("broken_field")?;
+        .find(|f| f.id == id)
+        .ok_or("broken_field")
+}
+
+fn selected_field<'a>(doc: &'a model::Vault, target: &Target, field_id: &str) -> Result<&'a Field> {
+    let current = &doc.records[target_index(doc, target)?].current;
+    let field = revision_field(current, field_id)?;
     if current.id != target.current {
         return Err("stale_edit");
     }
@@ -182,30 +235,8 @@ impl Vault {
     /// Create an empty record and return its first editable revision.
     pub fn create_record(&mut self, title: &str) -> Result<Target> {
         let doc = &mut self.snapshot.vault;
-        if doc.records.len() >= MAX_RECORDS {
-            return Err(UNSUPPORTED);
-        }
-        name(title)?;
-        let owner = identifier();
-        check_owner_id(doc, &owner)?;
-        let current = identifier();
-        doc.records.push(Record {
-            id: owner.clone(),
-            current: Revision {
-                id: current.clone(),
-                modified: modification_time()?,
-                title: title.into(),
-                fields: Vec::new(),
-                attachments: Vec::new(),
-            },
-            history: Vec::new(),
-            extras: Vec::new(),
-        });
-        let target = Target {
-            vault: doc.id.clone(),
-            owner,
-            current,
-        };
+        let (record, target) = new_record(doc, title)?;
+        doc.records.push(record);
         self.snapshot.changed();
         Ok(target)
     }
@@ -265,10 +296,7 @@ impl Vault {
     /// Read one current field by ID. Treat all returned values as sensitive.
     pub fn field_value(&self, target: &Target, field_id: &str) -> Result<FieldValue<'_>> {
         let field = selected_field(&self.snapshot.vault, target, field_id)?;
-        Ok(FieldValue {
-            kind: field.kind.try_into()?,
-            value: &field.value,
-        })
+        FieldValue::from_field(field)
     }
 
     /// Store file bytes in a new blob and return the new attachment ID.
@@ -313,18 +341,7 @@ impl Vault {
     pub fn attachment_bytes(&self, target: &Target, id: &str) -> Result<AttachmentBytes<'_>> {
         let doc = &self.snapshot.vault;
         let record = &doc.records[current_index(doc, target)?];
-        let file = record
-            .current
-            .attachments
-            .iter()
-            .find(|a| a.id == id)
-            .ok_or("broken_file")?;
-        let blob = doc
-            .blobs
-            .iter()
-            .find(|b| b.id == file.blob)
-            .ok_or(INVALID)?;
-        Ok(AttachmentBytes(blob.data.as_bytes()))
+        AttachmentBytes::read(doc, &record.current, id)
     }
 
     /// Create a project without bindings and return its ID.

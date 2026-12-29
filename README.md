@@ -6,7 +6,7 @@ One file contains records, typed fields, retained revisions, attachments, projec
 
 ## Integrate the engine
 
-Check out the `vault-engine` branch in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. For a reproducible build, pin the reviewed revision in the host project. The library targets Unix and links the system installation of libsodium. The checked configuration is Apple Silicon macOS, Rust 1.99.1 and Homebrew libsodium 1.0.22 under `/opt/homebrew/lib`.
+The default branch is `main`. Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. For a reproducible build, pin the reviewed revision in the host project. The library targets Unix and links the system installation of libsodium. The checked configuration is Apple Silicon macOS, Rust 1.99.1 and Homebrew libsodium 1.0.22 under `/opt/homebrew/lib`.
 
 ```toml
 [dependencies]
@@ -34,13 +34,25 @@ An unlocked `Vault` gives the host access to the full snapshot. Keep it inside t
 4. For an existing file shared by cooperating local editors, use `LocalVault::open` before making changes. Edit its draft and call `commit` with a fresh backup path. Follow the [recovery guide](docs/recovery.md) if a save is refused or its outcome is uncertain.
 5. Call `lock()` or drop the unlocked object. The host remains responsible for any copies of plaintext.
 
-The 8 MiB plaintext limit includes JSON overhead, history and encoded attachments. In-memory edits can exceed the final file limit. Keep the last confirmed file so the host can reopen it and replay smaller edits. `Vault::change_password` writes a fresh copy. Older files, backups and receipts still open with their original passwords.
+The 8 MiB plaintext limit includes JSON overhead, history and encoded attachments. Ordinary in-memory edits can exceed the final file limit. Keep the last confirmed file so the host can reopen it and replay smaller edits. `Vault::change_password` writes a fresh copy. Older files, backups and receipts still open with their original passwords.
+
+## Choose an operation
+
+| Task | Rust API | Effect |
+|---|---|---|
+| Import a record with its initial fields | [`create_record_with_fields`](docs/batch.md) | Creates one current revision with no empty predecessor. |
+| Change several fields on one record | [`edit_fields`](docs/batch.md) | Checks the complete result, then applies every change together and retains one prior revision. A refusal leaves the draft unchanged. |
+| Resolve project variables | [`lookup` or `binding_index`](docs/index.md) | Use a direct lookup for occasional queries. Build an optional in-memory index for repeated reads of one snapshot. |
+| Examine an older version | [`historical`](docs/history.md) | Reads a selected revision and its attachments without restoring it. |
+| Make room at the 256-revision history limit | [`review_prune`](docs/history.md) | Shows the exact versions and attachment bytes affected. Only `apply()` removes them. Dropping the review cancels the change. |
+
+These operations leave the v1 format unchanged. A successful edit still needs a verified save. The host chooses when to save and which versions to keep.
 
 ## Exact restore after restart
 
 `Vault::review` captures a record's current and selected historical revisions and referenced bytes. Save the encrypted receipt with `Review::save_as`. After reopening with `Review::open`, compare `target()` and `selected()` with the choice retained by the host. A different valid receipt can select a different restore. Ask for a fresh review if the choice differs.
 
-`Vault::restore` rechecks content and identity before making a new current revision. History browsing exposes metadata. This implementation requires matching field IDs and kinds across the two revisions. Save the changed vault separately. A receipt cannot prove human approval.
+`Vault::restore` rechecks content and identity before making a new current revision. This implementation requires matching field IDs and kinds across the two revisions. Removing the selected revision invalidates that restore. Save the changed vault separately. A receipt cannot prove human approval.
 
 ## Verify
 
@@ -53,7 +65,9 @@ cargo test --frozen --release -- --test-threads=1
 cargo build --frozen --release --lib
 ```
 
-The suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
+The suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
+
+Run `cargo bench --frozen --bench lookup` to compare direct and indexed reads. Include construction time and additional memory when deciding whether to build an index.
 
 ## License
 

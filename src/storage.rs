@@ -64,7 +64,7 @@ impl serde_json::ser::Formatter for BinaryFormat<'_> {
     }
 }
 
-fn encoded_size(value: &impl Serialize) -> Result<usize> {
+pub(crate) fn encoded_size(value: &impl Serialize) -> Result<usize> {
     let mut size = Size(0);
     let mut binary = 0;
     let mut counter =
@@ -169,6 +169,9 @@ enum SizeHint {
         bytes: usize,
         blobs: usize,
         index: usize,
+    },
+    Counted {
+        bytes: usize,
     },
     Count,
 }
@@ -306,6 +309,18 @@ impl Snapshot {
         self.hint = SizeHint::Count;
     }
 
+    // An authenticated file can include whitespace that our compact writer omits.
+    pub(crate) fn compact_size(&self) -> Result<usize> {
+        match self.hint {
+            SizeHint::Counted { bytes } => Ok(bytes),
+            _ => encoded_size(&self.vault),
+        }
+    }
+
+    pub(crate) fn counted(&mut self, bytes: usize) {
+        self.hint = SizeHint::Counted { bytes };
+    }
+
     // Only a single append-only revision can use the length of the authenticated source.
     pub(crate) fn revised(&mut self, index: usize) {
         self.hint = match self.hint {
@@ -321,7 +336,7 @@ impl Snapshot {
     fn size_bound(&self) -> Option<usize> {
         let (bytes, blobs, index) = match self.hint {
             SizeHint::Count => return None,
-            SizeHint::Unchanged { bytes, .. } => return Some(bytes),
+            SizeHint::Unchanged { bytes, .. } | SizeHint::Counted { bytes } => return Some(bytes),
             SizeHint::Revised {
                 bytes,
                 blobs,
@@ -384,6 +399,24 @@ mod tests {
                 .encode(&value)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn batch_size_excludes_whitespace_from_the_opened_file() -> Result<()> {
+        crypto::init()?;
+        let vault = crate::shop::shop();
+        let exact = encode(&vault)?.len();
+        let mut snapshot = Snapshot {
+            hint: SizeHint::Unchanged {
+                bytes: exact + 3,
+                blobs: vault.blobs.len(),
+            },
+            vault,
+        };
+        assert_eq!(snapshot.compact_size()?, exact);
+        snapshot.revised(0);
+        assert_eq!(snapshot.compact_size()?, exact);
+        Ok(())
     }
 
     #[test]

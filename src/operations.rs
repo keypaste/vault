@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use crate::crypto::{fingerprint, identifier};
 use crate::model::{
-    Blob, Field, MAX_BLOBS, MAX_HISTORY, MAX_TIME, Project, Record, Revision, Vault, check_name,
-    object,
+    Binding, Blob, Field, MAX_BLOBS, MAX_HISTORY, MAX_TIME, Project, Record, Revision, Vault,
+    check_name, object,
 };
 use crate::storage::encode;
 use crate::{INVALID, LIMIT, Result, UNSUPPORTED};
@@ -64,9 +64,24 @@ pub(crate) fn lookup<'a>(
                 .find(|b| b.stage == stage && b.variable == variable)
         })
         .ok_or("missing_binding")?;
-    let item = &doc.records[record_index(doc, &binding.owner)?];
-    let row = &item.current;
-    let field = row
+    resolve_direct(doc, binding).map(Resolved::metadata)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Resolved<'a> {
+    record: &'a Record,
+    field: &'a Field,
+}
+
+pub(crate) fn resolve_direct<'a>(doc: &'a Vault, binding: &Binding) -> Result<Resolved<'a>> {
+    let record = doc.records.iter().find(|item| item.id == binding.owner);
+    resolve(binding, record)
+}
+
+pub(crate) fn resolve<'a>(binding: &Binding, record: Option<&'a Record>) -> Result<Resolved<'a>> {
+    let record = record.ok_or("broken_item")?;
+    let field = record
+        .current
         .fields
         .iter()
         .find(|field| field.id == binding.field_id)
@@ -74,14 +89,20 @@ pub(crate) fn lookup<'a>(
     if field.kind != binding.kind {
         return Err("wrong_type");
     }
-    Ok(Lookup {
-        code: "resolved",
-        owner: &item.id,
-        revision: &row.id,
-        field_id: &field.id,
-        before: &field.label,
-        after: &field.label,
-    })
+    Ok(Resolved { record, field })
+}
+
+impl<'a> Resolved<'a> {
+    pub(crate) fn metadata(self) -> Lookup<'a> {
+        Lookup {
+            code: "resolved",
+            owner: &self.record.id,
+            revision: &self.record.current.id,
+            field_id: &self.field.id,
+            before: &self.field.label,
+            after: &self.field.label,
+        }
+    }
 }
 
 pub enum Edit<'a> {
@@ -120,31 +141,35 @@ pub(crate) fn modification_time() -> Result<u64> {
     (seconds <= MAX_TIME).then_some(seconds).ok_or(INVALID)
 }
 
-pub(crate) fn next_revision(
-    item: &Record,
-    source: &Revision,
-    omit_field: Option<usize>,
-) -> Result<Revision> {
+pub(crate) fn next_revision_header(item: &Record, source: &Revision) -> Result<Revision> {
     check_history_room(item)?;
     let id = identifier();
     if item.current.id == id || item.history.iter().any(|row| row.id == id) {
         return Err(INVALID);
     }
-    let modified = modification_time()?;
-    // Keep the old value in history without cloning it into a field about to change.
-    let mut fields = Vec::with_capacity(source.fields.len());
-    for (index, field) in source.fields.iter().enumerate() {
-        if Some(index) != omit_field {
-            fields.push(field.clone());
-        }
-    }
     Ok(Revision {
         id,
-        modified,
+        modified: modification_time()?,
         title: source.title.clone(),
         attachments: source.attachments.clone(),
-        fields,
+        fields: Vec::new(),
     })
+}
+
+pub(crate) fn next_revision(
+    item: &Record,
+    source: &Revision,
+    omit_field: Option<usize>,
+) -> Result<Revision> {
+    let mut next = next_revision_header(item, source)?;
+    // Keep the old value in history without cloning it into a field about to change.
+    next.fields.reserve_exact(source.fields.len());
+    for (index, field) in source.fields.iter().enumerate() {
+        if Some(index) != omit_field {
+            next.fields.push(field.clone());
+        }
+    }
+    Ok(next)
 }
 
 pub(crate) fn advance(item: &mut Record, next: Revision) {

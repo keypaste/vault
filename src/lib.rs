@@ -5,9 +5,12 @@
 //! local changes and keeps the previous file as a backup. Passwords are borrowed for
 //! each operation. A host is responsible for its copies of passwords and revealed data.
 
+pub mod batch;
 mod buffer;
 mod catalog;
 mod crypto;
+pub mod history;
+pub mod index;
 mod inspect;
 mod model;
 mod operations;
