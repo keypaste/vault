@@ -95,7 +95,7 @@ jobs:
           exe=target/release/examples/scoped_conformance
           if [[ "$RUNNER_OS" == "Windows" ]]; then exe="$exe.exe"; fi
           "$PYTHON" -I -B tools/check_scoped.py "$exe"
-          "$PYTHON" -I -B tools/scoped_transfer.py
+          "$PYTHON" -I -B tools/scoped_transfer.py "$exe"
       - name: Run Rust tests including process interruption and restart
         shell: bash
         run: |

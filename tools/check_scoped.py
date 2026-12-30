@@ -81,6 +81,7 @@ def factor_round_trip(binary, work):
         rust = work / f"rust-factors-{mask}"
         engine(binary, "write", rust, mask=mask)
         check(rust, mask=mask)
+    print("All seven factor combinations passed in both writer directions.")
 
 
 def multipart_round_trip(binary, work):
@@ -96,9 +97,9 @@ def multipart_round_trip(binary, work):
 
 def replace_member(obj, path, replacement):
     """Replace one member before its author encodes and signs the synthetic document."""
-    parts = path.split(".")
+    parts = [int(name) if name.isdigit() else name for name in path.split(".")]
     for name in parts[:-1]:
-        obj = obj[int(name)] if name.isdigit() else obj[name]
+        obj = obj[name]
     name = parts[-1]
     obj[name] = replacement(obj[name]) if callable(replacement) else replacement
 
@@ -133,20 +134,62 @@ def escaped(kind, obj):
     return json.dumps(obj, ensure_ascii=True, sort_keys=True, indent=1).encode("ascii")
 
 
+def competing(index, *, hide_terms):
+    # A newly rotated group can begin with concurrent versions at the same depth.
+    row, = index["rows"]
+    tips = [row["current"], row["history"].pop()]
+    tips.sort(key=lambda t: t["descriptor"]["version"])
+    row.update(current=tips[0], alternatives=tips[1:], depths=[0, 0])
+    if hide_terms:
+        row["search"] = dict(title="", sites=[], usernames=[], tags=[], places=[])
+    return compact(index)
+
+
+def environment(kind, obj):
+    # A remote reference needs no local target. Only the current version is in Trash.
+    if kind == "index":
+        obj["rows"][0]["trashed"] = True
+    elif kind in ("record", "history"):
+        origin = dict(supplier="fixture", supplied_at=-(2**63))
+        obj["metadata"].update(kind="environment", project="01" * 16, creator=origin,
+                               expires_at=2**63 - 1, former_names=["Old"], retired_ids=["previous"])
+        if kind == "record":
+            obj["metadata"]["trash"] = dict(deleted_at=0, original_folder="02" * 16)
+        source, link = obj["fields"]
+        obj["names"] = [dict(id=source["id"], labels=["Former token"])]
+        source["info"].update(external_id="active", origin=origin)
+        link["value"] = ""
+        link["info"].update(kind="reference",
+                            reference=dict(group="03" * 16, record="04" * 16, field="05" * 16))
+    return compact(obj)
+
+
 def cases():
     # Every variation is made before issuing the affected tickets and signatures.
-    valid = None
+    sample = "check"
+    valid = "validate"
     invalid = "invalid_data"
     limit = "unsupported_format_or_limit"
-    yield "escaped-reordered", escaped, valid
-    yield "documented-defaults", encoding("record", without_defaults), valid
-    yield "explicit-depths", encoding(
-        "index", lambda o: compact(dict(o, rows=[dict(o["rows"][0], depths=[0, 1])]))), valid
+    yield "escaped-reordered", escaped, sample
+    yield "documented-defaults", encoding("record", without_defaults), sample
+    yield "explicit-depths", member("index", "rows.0", lambda r: dict(r, depths=[0, 1])), sample
+    yield "environment-in-trash", environment, valid
+    yield "equal-depth-tips", encoding("index", lambda o: competing(o, hide_terms=True)), valid
+    yield "conflict-with-terms", encoding("index", lambda o: competing(o, hide_terms=False)), invalid
     yield "history-title-at-byte-limit", member("history", "search.title", "é" * 2048), valid
     yield "history-title-over-byte-limit", member("history", "search.title", "é" * 2048 + "x"), limit
     yield "reordered-catalog", encoding("catalog", lambda o: compact(dict(reversed(list(o.items()))))), invalid
     yield "duplicate-member", encoding("history", lambda o: b'{"names":[],' + compact(o)[1:]), invalid
     yield "unknown-member", encoding("record", lambda o: compact(dict(o, future=True))), invalid
+    yield "unsupported-kind", member("record", "metadata.kind", "future"), invalid
+    yield "timestamp-outside-i64", member("record", "metadata.created_at", 2**63), invalid
+    yield "fractional-syntax", member("record", "metadata.created_at", 1.0), invalid
+    yield "unsigned-flag", member("record", "fields.0.info.protected", 1), invalid
+    yield "escaped-duplicate", encoding("history", lambda o: br'{"na\u006des":[],' + compact(o)[1:]), invalid
+    yield "invalid-utf8", encoding("record", lambda o: compact(o).replace(b"Token", b"\xff")), invalid
+    yield "negative-zero", encoding("record", lambda o: compact(o).replace(
+        b'"created_at":-1', b'"created_at":-0')), invalid
+    yield "depth-gap", member("index", "rows.0", lambda r: dict(r, depths=[0, 2])), invalid
     yield "duplicate-rows", member("index", "rows", lambda rows: rows * 2), invalid
     yield "index-disagrees", member("index", "rows.0.search.title", "Cafe\u0301 ☕"), invalid
     yield "trash-disagrees", member("record", "metadata.trash", {}), invalid
@@ -171,11 +214,13 @@ def main():
         factor_round_trip(binary, work)
         multipart_round_trip(binary, work)
         passed = 0
-        for name, encode, reason in cases():
+        for name, encode, expected in cases():
             directory = work / name
             write(directory, encode=encode)
-            identical = reason is None and name != "history-title-at-byte-limit"
-            engine(binary, "check" if identical else "validate", directory, reason)
+            if expected in ("validate", "check"):
+                engine(binary, expected, directory)
+            else:
+                engine(binary, "validate", directory, expected)
             passed += 1
         print(f"Passed {passed} signed format cases.")
 

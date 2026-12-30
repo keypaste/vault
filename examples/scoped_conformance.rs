@@ -1,12 +1,13 @@
 //! Public synthetic fixtures for scoped format interoperability checks.
 //! Only the test harness keeps the trusted identity alongside the private store.
 use serde::{Deserialize, Serialize};
-use std::{env, ffi::OsStr, fs, path::Path, process::ExitCode};
+use std::{env, ffi::OsStr, fs, io::Read, path::Path, process::ExitCode};
 use vault::{
     IO, Result,
     scoped::{
-        Checkpoint, DirectoryStore, Factors, FieldInfo, FieldType, Group, Hardware, Id, ItemKind,
-        Metadata, OwnedVault, Record, Search, Store,
+        Checkpoint, DirectoryStore, Disclosure, Factors, FieldInfo, FieldType, Group, GroupKey,
+        Hardware, Id, ItemKind, Metadata, OwnedVault, PersonalKey, Record, Search, SigningKey,
+        Store, Writers,
     },
 };
 use zeroize::Zeroizing;
@@ -105,23 +106,67 @@ fn write(dir: &Path, sample: &[u8], factors: &Factors<'_>) -> Result<()> {
     let (signer, mut groups) = owned.unlock(factors, &[group])?;
     let mut opened = groups.pop().ok_or("missing_group")?;
 
-    let mut record = Record::new(search())?;
-    record.set_metadata(metadata())?;
-    let token = record.add_field("Token", OLD_TOKEN)?;
-    record.set_field_info(token, token_info())?;
-    record.add_field("Note", NOTE)?;
-    opened.attach(&owned, &signer, &mut record, EMPTY_NAME, b"")?;
-    opened.put(&owned, &signer, &record)?;
-
-    let mut current = opened.read(&owned, record.id())?;
-    current.set_value(token, NEW_TOKEN)?;
-    opened.attach(&owned, &signer, &mut current, SAMPLE_NAME, sample)?;
-    opened.put(&owned, &signer, &current)?;
+    stage_sample(&owned, &mut opened, &signer, sample)?;
     let identity = Identity {
         owner,
         vault,
         group,
         checkpoint: owned.save(&mut opened, &signer)?,
+    };
+    write_identity(dir, &identity)
+}
+
+fn stage_sample(
+    store: &dyn Store,
+    opened: &mut Group,
+    signer: &SigningKey,
+    sample: &[u8],
+) -> Result<()> {
+    let mut record = Record::new(search())?;
+    record.set_metadata(metadata())?;
+    let token = record.add_field("Token", OLD_TOKEN)?;
+    record.set_field_info(token, token_info())?;
+    record.add_field("Note", NOTE)?;
+    opened.attach(store, signer, &mut record, EMPTY_NAME, b"")?;
+    opened.put(store, signer, &record)?;
+
+    let mut current = opened.read(store, record.id())?;
+    current.set_value(token, NEW_TOKEN)?;
+    opened.attach(store, signer, &mut current, SAMPLE_NAME, sample)?;
+    opened.put(store, signer, &current)?;
+    Ok(())
+}
+
+// This test group exists only to check a fresh transfer to the Python reader.
+fn transfer(dir: &Path) -> Result<()> {
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(1217)
+        .read_to_end(&mut input)
+        .map_err(|_| IO)?;
+    let recipient = input.try_into().map_err(|_| "invalid_test_recipient")?;
+    let store = fresh_store(dir)?;
+    let owner = Id::random()?;
+    let vault = Id::random()?;
+    let signer = SigningKey::generate()?;
+    let writers = Writers::new(1, vec![signer.writer()])?;
+    let mut group = Group::new(GroupKey::generate(owner, vault)?, writers.clone());
+    stage_sample(&store, &mut group, &signer, SAMPLE)?;
+    group.save(&store, &signer)?;
+
+    let mut next = group.rotate(&store, &signer, writers, Disclosure::All)?;
+    let (personal, _) = PersonalKey::create(owner, vault, &Factors::password(PASSWORD))?;
+    let grant = next.wrap_local(&personal)?;
+    let checkpoint = next.publish(&store, &signer, &personal, &grant)?;
+    let approver = SigningKey::generate()?;
+    let packet = next.for_device(&store, &recipient, &approver)?;
+    fs::write(dir.join("transfer.bin"), packet).map_err(|_| IO)?;
+    fs::write(dir.join("approver.bin"), approver.writer()).map_err(|_| IO)?;
+    let identity = Identity {
+        owner,
+        vault,
+        group: next.scope().group,
+        checkpoint,
     };
     write_identity(dir, &identity)
 }
@@ -265,12 +310,13 @@ fn run() -> Result<()> {
         [action, dir] if action == "check-multipart" => {
             read(Path::new(dir), Action::Check(&multipart_sample()), &factors)
         }
+        [action, dir] if action == "transfer" => transfer(Path::new(dir)),
         [action, dir] if action == "validate" => read(Path::new(dir), Action::Validate, &factors),
         [action, dir, out] if action == "edit" => {
             read(Path::new(dir), Action::Edit(Path::new(out)), &factors)
         }
         _ => Err(
-            "usage: scoped_conformance write|check DIR [MASK] | write-multipart|check-multipart|validate DIR | edit IN OUT",
+            "usage: scoped_conformance write|check DIR [MASK] | write-multipart|check-multipart|transfer|validate DIR | edit IN OUT",
         ),
     }
 }

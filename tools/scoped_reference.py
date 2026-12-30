@@ -142,9 +142,8 @@ def parse(data):
 
 
 def matches(actual, expected, name):
-    # JSON distinguishes booleans from numbers even where Python compares them equal.
-    require(json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True),
-            "unexpected " + name)
+    # Writer checks include member order and distinguish JSON booleans from numbers.
+    require(compact(actual) == compact(expected), "unexpected " + name)
 
 
 def raw(text, size):
@@ -186,14 +185,15 @@ class Group:
     vault: bytes
     group: bytes
     writer: bytes
+    generation: int = 1
 
     def scope(self):
         return dict(owner=self.owner.hex(), vault=self.vault.hex(), group=self.group.hex(),
-                    generation=1)
+                    generation=self.generation)
 
     def prefix(self, purpose):
         return (b"VLTSCP\x01\x01" + bytes([purpose]) + self.owner + self.vault
-                + self.group + pack(">Q", 1))
+                + self.group + pack(">Q", self.generation))
 
     def factor_key(self, prefix, salt, challenge):
         require(len(salt) == 16 and len(challenge) == 32, "wrong salt or challenge size")
@@ -382,7 +382,8 @@ def open_index(group, packet, group_key):
     aad = group.prefix(3) + UPDATE
     encrypted = packet[len(UPDATE):-64]
     verify(group.writer, aad + digest(encrypted), packet[-64:])
-    index = parse(unseal(group_key, aad, encrypted))
+    body = unseal(group_key, aad, encrypted)
+    index = parse(body)
     row, = index["rows"]
     history = row["history"]
     current = row["current"]
@@ -393,16 +394,11 @@ def open_index(group, packet, group_key):
         if parent is not None:
             raw(parent["head"], 32)
             expected[key] = group.checkpoint(parent["head"])
-        index.setdefault(key, None)
     require(not index["merged"] or index["previous"] and index["merged"] != index["previous"],
             "invalid merge parents")
-    if "trashed" in row:
-        expected["rows"][0]["trashed"] = False
-    if "alternatives" in row:
-        expected["rows"][0]["alternatives"] = []
     if "depths" in row:
-        expected["rows"][0]["depths"] = [] if row["depths"] == [] else list(range(len(history) + 1))
-    matches(index, expected, "index")
+        expected["rows"][0]["depths"] = list(range(len(history) + 1))
+    require(body == compact(expected), "unexpected index contents or encoding")
     return index
 
 
@@ -434,6 +430,13 @@ def open_version(group, store, group_key, ticket, kind):
     return bytes(plain) if length else b""
 
 
+def open_record(group, store, key, ticket):
+    body = open_version(group, store, key, ticket, "record")
+    obj = parse(body)
+    require(body == compact(obj), "unexpected record encoding")
+    return obj
+
+
 @dataclass(frozen=True)
 class Checked:
     group: Group
@@ -444,24 +447,23 @@ class Checked:
     versions: list
 
 
-def check(directory: Path, prior=None, *, multipart=False, mask=1):
-    """Verify the public fixture, optionally after one independently authored edit."""
+def read_identity(directory, generation=1):
     identity = parse(read(directory / "identity.json", 4096))
     require(set(identity) == {"owner", "vault", "group", "head", "writer"}, "wrong identity")
     ids = [identifier(identity[key]) for key in ("owner", "vault", "group")]
     require(len(set(ids)) == 3, "repeated scope ID")
-    group = Group(*ids, raw(identity["writer"], 32))
-    store = directory / "store"
-    head = read(store / (group.vault.hex() + ".head"), 64)
-    require(head == identity["head"].encode("ascii"), "unexpected catalog head")
-    update, key, wrappers = open_catalog(group, get(store, identity["head"]), mask)
+    group = Group(*ids, raw(identity["writer"], 32), generation)
+    return group, identity["head"]
+
+
+def check_group(group, store, key, update, *, edited=False, multipart=False):
     index = open_index(group, get(store, update), key)
     row = index["rows"][0]
     versions = row["history"] + [row["current"]]
-    require(len(versions) == (2 if prior is None else 3), "unexpected revision count")
+    require(len(versions) == (3 if edited else 2), "unexpected revision count")
     history, current = versions[:2]
-    old = parse(open_version(group, store, key, history, "record"))
-    new = parse(open_version(group, store, key, current, "record"))
+    old = open_record(group, store, key, history)
+    new = open_record(group, store, key, current)
 
     record_id = current["descriptor"]["id"]
     require(history["descriptor"]["id"] == record_id, "record ID changed")
@@ -479,6 +481,18 @@ def check(directory: Path, prior=None, *, multipart=False, mask=1):
     require(open_version(group, store, key, sample, "file") == sample_bytes(multipart),
             "unexpected sample file")
 
+    return index, versions, new
+
+
+def check(directory: Path, prior=None, *, multipart=False, mask=1):
+    """Verify the public fixture, optionally after one independently authored edit."""
+    group, root = read_identity(directory)
+    store = directory / "store"
+    head = read(store / (group.vault.hex() + ".head"), 64)
+    require(head == root.encode("ascii"), "unexpected catalog head")
+    update, key, wrappers = open_catalog(group, get(store, root), mask)
+    index, versions, new = check_group(group, store, key, update,
+                                       edited=prior is not None, multipart=multipart)
     if prior is not None:
         require(group == prior.group and wrappers == prior.wrappers, "edit changed enrollment")
         require(index["operation"] != prior.operation, "repeated operation ID")
@@ -489,11 +503,12 @@ def check(directory: Path, prior=None, *, multipart=False, mask=1):
         matches(versions[:2], prior.versions, "retained versions")
         require(len({t["descriptor"]["version"] for t in versions}) == 3, "version ID reused")
         edited = versions[-1]
-        require(edited["descriptor"]["id"] == record_id, "record ID changed on edit")
-        contents = parse(open_version(group, store, key, edited, "record"))
+        require(edited["descriptor"]["id"] == versions[0]["descriptor"]["id"],
+                "record ID changed on edit")
+        contents = open_record(group, store, key, edited)
         new["fields"][1]["value"] = base64.b64encode(b"edited by Rust").decode("ascii")
         matches(contents, new, "edited record")
-    return Checked(group, identity["head"], wrappers, update, index["operation"], versions)
+    return Checked(group, root, wrappers, update, index["operation"], versions)
 
 
 def main():
