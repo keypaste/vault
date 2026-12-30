@@ -1,12 +1,20 @@
 //! Serialize a borrowed view that exposes only the allowed metadata.
+use crate::FieldKind;
 use crate::model::{Attachment, Binding, Field, Kind, Project, Record, Revision, Vault};
 use serde::{Serialize, Serializer};
 
+/// Borrowed metadata for one field. Read its value separately with [crate::Vault::field_value].
 #[derive(Serialize)]
-struct FieldInfo<'a> {
-    id: &'a str,
-    label: &'a str,
+pub struct FieldInfo<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
     kind: Kind,
+}
+
+impl FieldInfo<'_> {
+    pub fn kind(&self) -> crate::Result<FieldKind> {
+        self.kind.try_into()
+    }
 }
 
 #[derive(Serialize)]
@@ -44,12 +52,16 @@ pub struct Inspection<'a> {
     projects: &'a [Project],
 }
 
-fn fields<S: Serializer>(rows: &[Field], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(rows.iter().map(|f| FieldInfo {
+pub(crate) fn field_info(f: &Field) -> FieldInfo<'_> {
+    FieldInfo {
         id: &f.id,
         label: &f.label,
         kind: f.kind,
-    }))
+    }
+}
+
+fn fields<S: Serializer>(rows: &[Field], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().map(field_info))
 }
 
 fn revision(row: &Revision) -> RevisionInfo<'_> {

@@ -24,7 +24,7 @@ pub mod sync;
 use std::path::Path;
 
 pub use catalog::{AttachmentBytes, BindingKey, BindingTarget, FieldKind, FieldValue};
-pub use inspect::Inspection;
+pub use inspect::{FieldInfo, Inspection};
 pub use operations::{Edit, FILE_TOO_LARGE, Lookup, Target};
 
 /// Failures contain a short code without supplied passwords, paths or data.

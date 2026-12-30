@@ -41,6 +41,7 @@ Keep the reviewed target while deciding on an edit. A stale revision fails. Afte
 ## Reading and saving
 
 - `serde_json::to_value(vault.inspect())` gives a Rust host the metadata view, including history and broken bindings. Opaque settings are preserved without exposing them.
+- `vault.record_by_title(title)?` returns a target and an iterator over field IDs, labels and kinds in stored order. It matches only exact current titles. No match returns `missing_title` and multiple matches return `ambiguous_title`. Keep the target and copy the chosen field ID before editing.
 - `vault.field_value(&target, field_id)?.expose()` borrows the exact current string. `vault.attachment_bytes(&target, id)?.expose()` borrows the exact current bytes. The host controls any further copies.
 - Use `vault.historical(&target, revision_id)?` to read a retained revision. See [history review](history.md) before removing revisions. Whole-record restore requires the same field identities and kinds in both revisions.
 - The example works in memory. To persist edits, call `vault.save_as(path, password_bytes)?` before `lock()`. Saving checks the full encoded size including retained history. A failed save leaves the in-memory edits available and the source file intact.

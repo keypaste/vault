@@ -4,7 +4,7 @@ use std::error::Error;
 use std::io::{self, BufRead};
 use std::path::Path;
 use vault::batch::NewField;
-use vault::{Edit, FieldKind, Vault};
+use vault::{Edit, FieldKind, Target, Vault};
 
 const PUBLIC_KEY: &str = "public-synthetic-comparison-only";
 type Login = [String; 3];
@@ -25,6 +25,21 @@ fn field_ids(revision: &Value) -> vault::Result<(&str, &str)> {
         user["id"].as_str().ok_or("missing username ID")?,
         password["id"].as_str().ok_or("missing password ID")?,
     ))
+}
+
+fn password_field<'a>(vault: &'a Vault, title: &str) -> vault::Result<(Target, &'a str)> {
+    let (target, mut fields) = vault.record_by_title(title)?;
+    let (Some(user), Some(password), None) = (fields.next(), fields.next(), fields.next()) else {
+        return Err("wrong field count");
+    };
+    if user.label != "UserName"
+        || user.kind()? != FieldKind::Text
+        || password.label != "Password"
+        || password.kind()? != FieldKind::Secret
+    {
+        return Err("unexpected login fields");
+    }
+    Ok((target, password.id))
 }
 
 fn create(path: &Path, key: &[u8], rows: Vec<Login>) -> vault::Result<()> {
@@ -111,9 +126,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut vault = Vault::open(Path::new(&path), key.as_bytes())?;
-    let metadata = serde_json::to_value(vault.inspect())?;
-    let records = metadata["records"].as_array().ok_or("missing records")?;
     if command == "verify" {
+        let metadata = serde_json::to_value(vault.inspect())?;
+        let records = metadata["records"].as_array().ok_or("missing records")?;
         verify(
             &vault,
             records,
@@ -123,16 +138,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let title = args.next().ok_or("missing title")?;
-    let record = records
-        .iter()
-        .find(|r| r["current"]["title"] == title)
-        .ok_or("missing login")?;
-    let target = vault.target(record["id"].as_str().ok_or("missing record ID")?)?;
-    let id = field_ids(&record["current"])?.1.to_owned();
-    drop(metadata);
+    let (target, id) = password_field(&vault, &title)?;
     match command.as_str() {
-        "show" => println!("{}", vault.field_value(&target, &id)?.expose()),
+        "show" => println!("{}", vault.field_value(&target, id)?.expose()),
         "edit" => {
+            let id = id.to_owned();
             vault.edit(&target, &id, Edit::Rotate(&line()?))?;
             vault.save_as(
                 Path::new(&args.next().ok_or("missing destination")?),

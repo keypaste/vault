@@ -9,7 +9,7 @@ use crate::operations::{
     advance, check_history_room, check_replacement, modification_time, new_blob, next_revision,
     record_index, target_index,
 };
-use crate::{INVALID, LIMIT, Result, Target, UNSUPPORTED, Vault};
+use crate::{FieldInfo, INVALID, LIMIT, Result, Target, UNSUPPORTED, Vault};
 
 /// The meaning of a field. All three kinds share the vault's encryption boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -166,6 +166,14 @@ fn check_owner_id(doc: &model::Vault, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn record_target(doc: &model::Vault, record: &Record) -> Target {
+    Target {
+        vault: doc.id.clone(),
+        owner: record.id.clone(),
+        current: record.current.id.clone(),
+    }
+}
+
 pub(crate) fn new_record(doc: &model::Vault, title: &str) -> Result<(Record, Target)> {
     if doc.records.len() >= MAX_RECORDS {
         return Err(UNSUPPORTED);
@@ -173,11 +181,10 @@ pub(crate) fn new_record(doc: &model::Vault, title: &str) -> Result<(Record, Tar
     name(title)?;
     let owner = identifier();
     check_owner_id(doc, &owner)?;
-    let current = identifier();
     let record = Record {
-        id: owner.clone(),
+        id: owner,
         current: Revision {
-            id: current.clone(),
+            id: identifier(),
             modified: modification_time()?,
             title: title.into(),
             fields: Vec::new(),
@@ -186,11 +193,7 @@ pub(crate) fn new_record(doc: &model::Vault, title: &str) -> Result<(Record, Tar
         history: Vec::new(),
         extras: Vec::new(),
     };
-    let target = Target {
-        vault: doc.id.clone(),
-        owner,
-        current,
-    };
+    let target = record_target(doc, &record);
     Ok((record, target))
 }
 
@@ -225,11 +228,27 @@ impl Vault {
     pub fn target(&self, owner: &str) -> Result<Target> {
         let doc = &self.snapshot.vault;
         let record = &doc.records[record_index(doc, owner)?];
-        Ok(Target {
-            vault: doc.id.clone(),
-            owner: record.id.clone(),
-            current: record.current.id.clone(),
-        })
+        Ok(record_target(doc, record))
+    }
+
+    /// Select one exact current title and borrow its field metadata in stored order.
+    /// Returns `missing_title` for no match or `ambiguous_title` for multiple matches.
+    /// Keep the returned target and field ID to read or edit the selected revision.
+    pub fn record_by_title<'a>(
+        &'a self,
+        title: &str,
+    ) -> Result<(Target, impl Iterator<Item = FieldInfo<'a>> + use<'a>)> {
+        let doc = &self.snapshot.vault;
+        let mut matches = doc
+            .records
+            .iter()
+            .filter(|r| r.current.title.as_ref() == title);
+        let record = matches.next().ok_or("missing_title")?;
+        if matches.next().is_some() {
+            return Err("ambiguous_title");
+        }
+        let fields = record.current.fields.iter().map(crate::inspect::field_info);
+        Ok((record_target(doc, record), fields))
     }
 
     /// Create an empty record and return its first editable revision.
@@ -434,6 +453,44 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::Edit;
+
+    #[test]
+    fn title_lookup_requires_one_exact_current_match_and_omits_values() -> Result<()> {
+        let mut vault = Vault::new()?;
+        let first = vault.create_record("Build")?;
+        let second = vault.create_record("Build")?;
+        assert_eq!(
+            vault.record_by_title("Build").err(),
+            Some("ambiguous_title")
+        );
+        vault.retitle(&first, "Other")?;
+        for title in ["build", "Build "] {
+            assert_eq!(vault.record_by_title(title).err(), Some("missing_title"));
+        }
+        let user = vault.add_field(&second, FieldKind::Text, "User", "synthetic-user")?;
+        let token = vault.add_field(
+            &vault.target(&second.owner)?,
+            FieldKind::Secret,
+            "Token",
+            "synthetic-secret",
+        )?;
+        let (target, fields) = vault.record_by_title("Build")?;
+        assert!(target == vault.target(&second.owner)?);
+        let fields: Vec<_> = fields.collect();
+        assert_eq!(fields[1].kind()?, FieldKind::Secret);
+        assert_eq!(
+            serde_json::to_value(&fields).unwrap(),
+            serde_json::json!([
+                {"id": user, "label": "User", "kind": "text"},
+                {"id": token, "label": "Token", "kind": "secret"}
+            ])
+        );
+        assert_eq!(
+            vault.field_value(&target, fields[1].id)?.expose(),
+            "synthetic-secret"
+        );
+        Ok(())
+    }
 
     #[test]
     fn owner_reads_and_restores_exact_contents_while_inspection_omits_them() -> Result<()> {

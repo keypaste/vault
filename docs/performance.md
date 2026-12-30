@@ -2,7 +2,9 @@
 
 This comparison measures the cost of starting a process and completing one operation on an encrypted file. It uses the public Vault API and the installed KeePassXC CLI. For repeated reads inside an already unlocked Vault, see [binding lookup](index.md#measure-a-read-session).
 
-## A measured run
+## A measured run before direct title lookup
+
+This run used commit `46dad82`. The helper then searched a JSON copy of all the inspection metadata. The current helper borrows field metadata directly.
 
 These are medians of three samples on Apple Silicon macOS with Vault 0.1.0, Rust 1.99.1 in release mode, libsodium 1.0.22 and KeePassXC 2.7.12. The [different password settings and file encodings](#what-the-comparison-can-establish) matter when interpreting these numbers.
 
@@ -39,7 +41,7 @@ The [driver](../tools/compare.py) generates 10 and 1,000 distinct synthetic logi
 ## What each row measures
 
 - **Version** runs `--version` to show the cost of launching each executable and printing its version. Each executable has already run once. This gives context for a short operation, so the driver leaves the full launch cost in the read and edit times.
-- **Read** opens the original file and returns the password of the last login by title. The Rust helper converts `inspect()` metadata to a JSON value to find the record. KeePassXC uses `show`.
+- **Read** opens the original file and returns the password of the last login by title. The Rust helper uses `record_by_title` to borrow the matching field metadata. KeePassXC uses `show`.
 - **Edit** opens the same starting data, changes that password and saves. Vault uses `save_as` to write a fresh file, including its synchronization and authenticated read-back. KeePassXC uses `edit` on a fresh copy made before timing. Both retain one prior login. Neither workload includes a separate application backup or a sync operation.
 
 Every sample starts a new process. The driver alternates program order between rounds. It checks the original files and reopens every edited file to compare all current logins and retained versions. Setup, copies and these independent checks run outside the timer. The operating system can cache files and executable pages.
