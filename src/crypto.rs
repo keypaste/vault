@@ -16,7 +16,8 @@ pub(crate) const TAG: usize = 16;
 pub(crate) const VAULT: &[u8; 8] = b"VLTEXP\x01\x01";
 pub(crate) const RECEIPT: &[u8; 8] = b"VLTREV\x01\x01";
 
-#[link(name = "sodium")]
+#[cfg_attr(target_env = "msvc", link(name = "libsodium"))]
+#[cfg_attr(not(target_env = "msvc"), link(name = "sodium"))]
 unsafe extern "C" {
     fn sodium_init() -> c_int;
     fn sodium_memzero(buf: *mut c_void, size: usize);
@@ -70,12 +71,12 @@ pub(crate) fn wipe(bytes: &mut [u8]) {
     unsafe { sodium_memzero(bytes.as_mut_ptr().cast(), bytes.len()) }
 }
 
-fn random(bytes: &mut [u8]) {
+pub(crate) fn random(bytes: &mut [u8]) {
     // SAFETY: the buffer is exclusively borrowed for the supplied byte count.
     unsafe { randombytes_buf(bytes.as_mut_ptr().cast(), bytes.len()) }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8] = b"0123456789abcdef";
     let mut result = String::with_capacity(2 * bytes.len());
     for &byte in bytes {
@@ -92,12 +93,16 @@ pub(crate) fn identifier() -> String {
 }
 
 pub(crate) fn fingerprint(bytes: &[u8]) -> Result<String> {
+    Ok(hex(&sha256(bytes)?))
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
     let mut digest = [0; 32];
     // SAFETY: SHA-256 writes 32 bytes and reads only the provided slice.
     if unsafe { crypto_hash_sha256(digest.as_mut_ptr(), bytes.as_ptr(), bytes.len() as u64) } != 0 {
         return Err(FAILURE);
     }
-    Ok(hex(&digest))
+    Ok(digest)
 }
 
 pub(crate) struct Reader {
@@ -135,29 +140,12 @@ impl Reader {
     }
 
     pub(crate) fn open(self, cipher: &[u8]) -> Result<crate::buffer::Buffer> {
-        if !(TAG + 1..=TAG + LIMIT).contains(&cipher.len()) {
-            return Err(UNSUPPORTED);
-        }
-        let mut clear = crate::buffer::Buffer::new(cipher.len() - TAG)?;
-        let mut written = 0;
-        // SAFETY: distinct buffers, exact plaintext capacity, fixed header, nonce and key lengths.
-        let status = unsafe {
-            crypto_aead_xchacha20poly1305_ietf_decrypt(
-                clear.as_mut_ptr(),
-                &mut written,
-                ptr::null_mut(),
-                cipher.as_ptr(),
-                cipher.len() as u64,
-                self.header.as_ptr(),
-                HEADER as u64,
-                self.header[24..].as_ptr(),
-                self.key.as_ptr(),
-            )
-        };
-        if status != 0 || written != clear.len() as u64 {
-            return Err(FAILURE);
-        }
-        Ok(clear)
+        open_bytes(
+            &self.key,
+            self.header.last_chunk().ok_or(INVALID)?,
+            &self.header,
+            cipher,
+        )
     }
 }
 
@@ -179,26 +167,91 @@ impl Writer {
         let reader = self.0;
         let mut bytes = vec![0; HEADER + body.len() + TAG];
         bytes[..HEADER].copy_from_slice(&reader.header);
-        let mut written = 0;
-        // SAFETY: the separate output slice has room for the message and tag.
-        let status = unsafe {
-            crypto_aead_xchacha20poly1305_ietf_encrypt(
-                bytes[HEADER..].as_mut_ptr(),
-                &mut written,
-                body.as_ptr(),
-                body.len() as u64,
-                reader.header.as_ptr(),
-                HEADER as u64,
-                ptr::null(),
-                reader.header[24..].as_ptr(),
-                reader.key.as_ptr(),
-            )
-        };
-        if status != 0 || written != (body.len() + TAG) as u64 {
-            return Err(FAILURE);
-        }
+        seal_into(
+            &reader.key,
+            reader.header.last_chunk().ok_or(INVALID)?,
+            &reader.header,
+            body,
+            &mut bytes[HEADER..],
+        )?;
         Ok(Sealed { bytes, reader })
     }
+}
+
+pub(crate) fn open_bytes(
+    key: &[u8; KEY],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    cipher: &[u8],
+) -> Result<crate::buffer::Buffer> {
+    if !(TAG + 1..=TAG + LIMIT).contains(&cipher.len()) {
+        return Err(UNSUPPORTED);
+    }
+    let mut clear = crate::buffer::Buffer::new(cipher.len() - TAG)?;
+    open_into(key, nonce, aad, cipher, &mut clear)?;
+    Ok(clear)
+}
+
+pub(crate) fn open_into(
+    key: &[u8; KEY],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    cipher: &[u8],
+    clear: &mut [u8],
+) -> Result<()> {
+    if !(1..=LIMIT).contains(&clear.len()) || cipher.len() != clear.len() + TAG {
+        return Err(UNSUPPORTED);
+    }
+    let mut written = 0;
+    // SAFETY: distinct buffers, exact plaintext capacity, exact AAD length, fixed nonce and key.
+    let status = unsafe {
+        crypto_aead_xchacha20poly1305_ietf_decrypt(
+            clear.as_mut_ptr(),
+            &mut written,
+            ptr::null_mut(),
+            cipher.as_ptr(),
+            cipher.len() as u64,
+            aad.as_ptr(),
+            aad.len() as u64,
+            nonce.as_ptr(),
+            key.as_ptr(),
+        )
+    };
+    if status != 0 || written != clear.len() as u64 {
+        return Err(FAILURE);
+    }
+    Ok(())
+}
+
+pub(crate) fn seal_into(
+    key: &[u8; KEY],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    body: &[u8],
+    output: &mut [u8],
+) -> Result<()> {
+    if !(1..=LIMIT).contains(&body.len()) || output.len() != body.len() + TAG {
+        return Err(UNSUPPORTED);
+    }
+    let mut written = 0;
+    // SAFETY: the separate output slice has room for the message and tag.
+    let status = unsafe {
+        crypto_aead_xchacha20poly1305_ietf_encrypt(
+            output.as_mut_ptr(),
+            &mut written,
+            body.as_ptr(),
+            body.len() as u64,
+            aad.as_ptr(),
+            aad.len() as u64,
+            ptr::null(),
+            nonce.as_ptr(),
+            key.as_ptr(),
+        )
+    };
+    if status != 0 || written != (body.len() + TAG) as u64 {
+        return Err(FAILURE);
+    }
+    Ok(())
 }
 
 pub(crate) struct Sealed {
@@ -227,6 +280,16 @@ impl Sealed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprints_keep_the_full_sha256_digest() -> Result<()> {
+        init()?;
+        assert_eq!(
+            fingerprint(b"abc")?,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        Ok(())
+    }
 
     #[test]
     fn publication_requires_exact_bytes_and_authenticated_read_back() -> Result<()> {

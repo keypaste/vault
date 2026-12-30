@@ -1,5 +1,6 @@
 //! Exercise the public Rust interface from outside the library.
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use vault::recovery::{LocalVault, recover};
@@ -18,9 +19,12 @@ fn create_reopen_edit_and_recover() -> Result<()> {
     let password = b"synthetic host input\0\xff\n";
     let mut created = Vault::new()?;
     let dir = std::env::temp_dir().join(format!("host-test-{}", created.id()));
+    #[cfg(unix)]
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    #[cfg(windows)]
+    fs::create_dir(&dir).unwrap();
     let folder = Sandbox(dir);
-    let path = folder.0.join("current.vault");
+    let path = folder.0.join("Caja fuerte 🔑.vault");
     let before = folder.0.join("before.vault");
     let recovered = folder.0.join("restored.vault");
 

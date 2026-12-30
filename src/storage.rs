@@ -3,12 +3,13 @@ use crate::buffer::Buffer;
 use crate::crypto::{self, HEADER, RECEIPT, Reader, TAG, VAULT, Writer};
 use crate::model::{Vault, validate};
 use crate::operations::Receipt;
+use crate::platform;
 use crate::{INVALID, IO, LIMIT, Result, UNSUPPORTED};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::IntoRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -113,16 +114,11 @@ pub(crate) fn encode(value: &impl Serialize) -> Result<Buffer> {
 }
 
 fn regular(path: &Path) -> Result<(File, usize)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| IO)?;
-    let meta = file.metadata().map_err(|_| IO)?;
-    if !meta.is_file() || meta.len() > (HEADER + LIMIT + TAG) as u64 {
+    let (file, size) = platform::regular(path)?;
+    if size > (HEADER + LIMIT + TAG) as u64 {
         return Err(IO);
     }
-    Ok((file, meta.len() as usize))
+    Ok((file, size as usize))
 }
 
 fn read_remaining(mut file: File, length: usize, prefix: &[u8]) -> Result<memmap2::MmapMut> {
@@ -137,12 +133,12 @@ fn read_remaining(mut file: File, length: usize, prefix: &[u8]) -> Result<memmap
     Ok(bytes)
 }
 
-fn load<T: DeserializeOwned, I>(
+fn authenticate<I>(
     path: &Path,
     prefix: &[u8; 8],
     password: &[u8],
     identify: impl FnOnce(&[u8]) -> Result<I>,
-) -> Result<(T, usize, I)> {
+) -> Result<(Buffer, I)> {
     let (mut file, size) = regular(path)?;
     if size <= HEADER + TAG {
         return Err(UNSUPPORTED);
@@ -154,7 +150,16 @@ fn load<T: DeserializeOwned, I>(
     let sealed = read_remaining(file, size, &header)?;
     let clear = reader.open(&sealed[HEADER..])?;
     let identity = identify(&sealed)?;
-    drop(sealed);
+    Ok((clear, identity))
+}
+
+pub(crate) fn load<T: DeserializeOwned, I>(
+    path: &Path,
+    prefix: &[u8; 8],
+    password: &[u8],
+    identify: impl FnOnce(&[u8]) -> Result<I>,
+) -> Result<(T, usize, I)> {
+    let (clear, identity) = authenticate(path, prefix, password, identify)?;
     let value = serde_json::from_slice(&clear).map_err(|_| INVALID)?;
     Ok((value, clear.len(), identity))
 }
@@ -201,37 +206,64 @@ pub(crate) fn read_receipt(path: &Path, password: &[u8]) -> Result<Receipt> {
         .map_err(|_| "review_again")
 }
 
-struct Pending(PathBuf);
+pub(crate) struct Staged {
+    pub(crate) path: PathBuf,
+    moved: bool,
+}
 
-impl Drop for Pending {
+impl Staged {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, moved: false }
+    }
+
+    pub(crate) fn replace(mut self, destination: &Path) -> io::Result<()> {
+        platform::replace(&self.path, destination)?;
+        self.moved = true;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn publish_new(self, destination: &Path) -> Result<()> {
+        // The link fails if another writer took the destination during verification.
+        fs::hard_link(&self.path, destination).map_err(publication_error)
+    }
+
+    #[cfg(windows)]
+    fn publish_new(mut self, destination: &Path) -> Result<()> {
+        platform::publish_new(&self.path, destination).map_err(publication_error)?;
+        self.moved = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
     fn drop(&mut self) {
-        if fs::remove_file(&self.0).is_err() {
-            eprintln!("Could not remove temporary encrypted output");
+        if !self.moved && fs::remove_file(&self.path).is_err() {
+            eprintln!("Could not remove staged encrypted output");
         }
     }
 }
 
-fn close(file: File) -> Result<()> {
-    // SAFETY: consuming File transfers its sole descriptor to this one close call.
-    if unsafe { libc::close(file.into_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(IO)
-    }
-}
-
-fn stage(path: &Path, bytes: &[u8]) -> Result<Pending> {
+pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
     let temp = path.with_file_name(format!(".vault-{}.pending", crypto::identifier()));
-    let mut file = OpenOptions::new()
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .write(true)
         .create_new(true)
-        .mode(0o600)
         .open(&temp)
         .map_err(|_| IO)?;
-    let pending = Pending(temp);
+    let pending = Staged::new(temp);
+    #[cfg(all(test, unix, feature = "scoped-experiment"))]
+    crate::scoped::crash::hit("create");
     file.write_all(bytes).map_err(|_| IO)?;
+    #[cfg(all(test, unix, feature = "scoped-experiment"))]
+    crate::scoped::crash::hit("write");
     file.sync_all().map_err(|_| IO)?;
-    close(file)?;
+    #[cfg(all(test, unix, feature = "scoped-experiment"))]
+    crate::scoped::crash::hit("file sync");
+    platform::close(file)?;
     Ok(pending)
 }
 
@@ -240,37 +272,31 @@ pub(crate) fn read_ciphertext(path: &Path) -> Result<memmap2::MmapMut> {
     read_remaining(saved, size, &[])
 }
 
-fn link(pending: Pending, path: &Path) -> Result<()> {
-    // Publishing a hard link cannot replace a destination created during verification.
-    fs::hard_link(&pending.0, path).map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            "output_exists"
-        } else {
-            IO
-        }
-    })
+fn publication_error(error: io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        "output_exists"
+    } else {
+        IO
+    }
 }
 
 fn publish(path: &Path, sealed: crypto::Sealed, body: &[u8]) -> Result<()> {
     let pending = stage(path, sealed.bytes())?;
-    sealed.verify(&read_ciphertext(&pending.0)?, body)?;
-    link(pending, path)
+    sealed.verify(&read_ciphertext(&pending.path)?, body)?;
+    pending.publish_new(path)
 }
 
 /// Copy only bytes from a complete authenticated snapshot, without a new encryption.
 pub(crate) fn copy_ciphertext(path: &Path, authenticated: &[u8]) -> Result<()> {
     let pending = stage(path, authenticated)?;
-    if &*read_ciphertext(&pending.0)? != authenticated {
+    if &*read_ciphertext(&pending.path)? != authenticated {
         return Err(INVALID);
     }
-    link(pending, path)
+    pending.publish_new(path)
 }
 
 /// Check whether a fresh path is available. Publication repeats the check atomically.
 pub(crate) fn check_destination(path: &Path) -> Result<()> {
-    if path.as_os_str().is_empty() {
-        return Err("output_exists");
-    }
     match fs::symlink_metadata(path) {
         Ok(_) => return Err("output_exists"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -287,6 +313,11 @@ fn save_new<I>(
     estimate: impl FnOnce() -> Option<usize>,
     identify: impl FnOnce(&[u8]) -> Result<I>,
 ) -> Result<I> {
+    if path.as_os_str().is_empty() {
+        return Err("output_exists");
+    }
+    #[cfg(windows)]
+    let path = &platform::local_path(path)?;
     check_destination(path)?;
     let size = EncodingSize::preflight(value, estimate())?;
     let writer = Writer::fresh(prefix, password)?;
@@ -382,7 +413,6 @@ pub(crate) fn save_receipt(path: &Path, receipt: &Receipt, password: &[u8]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
 
     #[test]
     fn upper_bound_writes_only_the_compact_document_and_falls_back_at_the_limit() {
@@ -475,7 +505,7 @@ mod tests {
     fn failed_verification_and_late_collision_leave_no_pending_file() -> Result<()> {
         crypto::init()?;
         let folder = std::env::temp_dir().join(format!("vault-test-{}", crypto::identifier()));
-        fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+        platform::create_test_dir(&folder);
         let output = folder.join("output.vault");
         let body = b"synthetic";
         let write = || Writer::fresh(VAULT, b"synthetic password")?.seal(body);

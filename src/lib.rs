@@ -1,4 +1,7 @@
-//! A trusted host owns an unlocked v1 vault. Use synthetic data while this engine is experimental.
+//! Use synthetic data while this engine is experimental. Enable the
+//! scoped-experiment feature for separately locked groups and signed versions.
+//!
+//! A trusted host owns an unlocked v1 vault.
 //!
 //! Opening authenticates and validates the entire snapshot. Edits are in memory until
 //! [`Vault::save_as`] publishes a fresh file or [`recovery::LocalVault::commit`] saves
@@ -14,10 +17,15 @@ pub mod index;
 mod inspect;
 mod model;
 mod operations;
+mod platform;
 pub mod recovery;
+#[cfg(feature = "scoped-experiment")]
+pub mod scoped;
 #[cfg(test)]
 mod shop;
 mod storage;
+#[cfg(feature = "scoped-experiment")]
+mod store;
 
 use std::path::Path;
 
@@ -188,7 +196,6 @@ impl Review {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::DirBuilderExt;
 
     #[test]
     fn reopened_reviews_distinguish_the_expected_target_and_selection() -> Result<()> {
@@ -203,7 +210,7 @@ mod tests {
         let separate = vault.target(&other.owner)?;
 
         let dir = std::env::temp_dir().join(format!("vault-test-{}", vault.id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        crate::platform::create_test_dir(&dir);
         let password = b"synthetic review";
         for (target, selected, expected) in [
             (&current, &first.current, true),
@@ -229,7 +236,7 @@ mod tests {
     fn password_change_preserves_the_authenticated_source_and_identity() -> Result<()> {
         let vault = Vault::new()?;
         let dir = std::env::temp_dir().join(format!("vault-test-{}", vault.id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        crate::platform::create_test_dir(&dir);
         let original = dir.join("original");
         let changed = dir.join("changed");
         let old = b"synthetic\x00\xff\n";

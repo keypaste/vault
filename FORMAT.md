@@ -2,6 +2,8 @@
 
 **Experimental draft. Use synthetic data only.** This specification is available under the [MIT License](LICENSE).
 
+For independently encrypted groups, see the separate [scoped format](docs/scoped-format.md) and [engine guide](docs/scoped.md).
+
 One file holds a complete snapshot for one audience. With the password, a reader can recover records, retained revisions, attachments, projects and settings offline. The `.vault` extension is optional. Identify the file by its header. A local review receipt is a separate application file and cannot serve as a snapshot.
 
 ## Scope

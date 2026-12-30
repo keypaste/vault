@@ -1,0 +1,89 @@
+//! The host can retain both trusted possibilities before publishing the new head.
+use super::{Checkpoint, Id, Store};
+use crate::{Result, recovery::COMMIT_UNCERTAIN};
+
+/// Save in the host's independent, protected checkpoint store before replacing
+/// a group or root. Serialize competing writes and keep the previous backup pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prepared {
+    pub namespace: Id,
+    pub base: Option<Checkpoint>,
+    pub candidate: Checkpoint,
+}
+
+impl Prepared {
+    /// Select only an independently recorded possibility. Verify the returned
+    /// checkpoint by opening it before advancing the trusted state.
+    pub fn observed(&self, store: &dyn Store) -> Result<Option<Checkpoint>> {
+        let observed = store.confirmed_head(&self.namespace.hex())?;
+        if observed == Some(self.candidate.address()) {
+            Ok(Some(self.candidate))
+        } else if observed == self.base.map(Checkpoint::address) {
+            Ok(self.base)
+        } else {
+            Err(COMMIT_UNCERTAIN)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IO;
+    use crate::scoped::{
+        Factors, Group, OwnedVault, Record, Search,
+        testing::{Memory, keys},
+    };
+    use std::cell::Cell;
+
+    #[test]
+    fn failed_journal_never_publishes_and_only_either_exact_checkpoint_can_recover() -> Result<()> {
+        let store = Memory::default();
+        let (key, writers, signer) = keys()?;
+        let mut group = Group::new(key, writers);
+        let mut prepared = None;
+        assert_eq!(
+            group.save_with(&store, &signer, |p| {
+                prepared = Some(p);
+                Err(IO)
+            }),
+            Err(IO)
+        );
+        let uncommitted = prepared.unwrap();
+        assert_eq!(uncommitted.observed(&store)?, None);
+        let first = group.save(&store, &signer)?;
+        assert_eq!(uncommitted.observed(&store), Err(COMMIT_UNCERTAIN));
+        let row = Record::new(Search::new("example"))?;
+        group.put(&store, &signer, &row)?;
+        let other = group.save_with(&store, &signer, |p| {
+            assert_eq!(p.observed(&store)?, Some(first));
+            prepared = Some(p);
+            Ok(())
+        })?;
+        assert_eq!(prepared.unwrap().observed(&store)?, Some(other));
+        Ok(())
+    }
+
+    #[test]
+    fn a_password_change_journals_both_distinct_writer_keys_before_switching() -> Result<()> {
+        let store = Memory::default();
+        let prepared = Cell::new(None);
+        let journal = |p: Prepared| {
+            assert_eq!(p.observed(&store)?, p.base);
+            prepared.set(Some(p));
+            Ok(())
+        };
+        let old = Factors::password(b"old invented");
+        let new = Factors::password(b"new invented");
+        let (mut root, _) = OwnedVault::create(&store, Id::random()?, Id::random()?, &old)?;
+        let original = root.publish()?;
+        root.journal(&journal);
+        let current = root.change_password(&old, &new)?;
+        let pair = prepared.get().unwrap();
+        assert_eq!(pair.base, Some(original));
+        assert_ne!(original.writer(), current.writer());
+        assert_eq!(pair.observed(&store)?, Some(current));
+        Ok(())
+    }
+}

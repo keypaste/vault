@@ -1,0 +1,19 @@
+[package]
+name = "vault-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Experimental C interface for single-group vault operations"
+publish = false
+
+[lib]
+name = "vault_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+vault = { path = "../..", features = ["scoped-experiment"] }
+zeroize = "1.9"
+
+[[example]]
+name = "abi_fixture"
+path = "tests/support/fixture.rs"

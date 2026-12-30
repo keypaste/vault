@@ -1,0 +1,434 @@
+use super::{
+    GroupKey, Id, Scope, SigningKey, Store,
+    envelope::{Bytes, OVERHEAD, Secret},
+    sign,
+};
+use crate::{
+    INVALID, LIMIT, Result, UNSUPPORTED, crypto,
+    model::{bounded, object},
+};
+use zeroize::Zeroizing;
+
+const PART: usize = 1024 * 1024;
+const PARTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ObjectKind {
+    Record,
+    File,
+}
+
+object! {
+    struct Descriptor {
+        kind: ObjectKind,
+        id: Id,
+        version: Id,
+        length: usize,
+        #[serde(deserialize_with = "bounded::<PARTS, _, _>")]
+        parts: Vec<Bytes<32>>,
+    }
+}
+
+// The algorithm tag and payload live together so future profiles can change either size.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Proof {
+    #[serde(rename = "ed25519-v1")]
+    Ed25519 {
+        writer: Bytes<32>,
+        signature: Bytes<64>,
+    },
+}
+
+impl Proof {
+    fn message(scope: Scope, d: &Descriptor, wrapped: &Bytes<72>, writer: &[u8; 32]) -> Vec<u8> {
+        let mut message = scope.context(5);
+        message.extend_from_slice(b"ed25519-v1");
+        message.extend_from_slice(writer);
+        message.extend_from_slice(&d.binding(scope));
+        message.extend_from_slice(&wrapped.0);
+        message
+    }
+
+    fn new(scope: Scope, d: &Descriptor, wrapped: &Bytes<72>, signer: &SigningKey) -> Result<Self> {
+        let writer = signer.writer();
+        let signature = signer.sign(&Self::message(scope, d, wrapped, &writer))?;
+        Ok(Self::Ed25519 {
+            writer: Bytes(writer),
+            signature: Bytes(signature),
+        })
+    }
+}
+
+/// References to encrypted bytes and the wrapped secret for one version.
+/// Store inside an authenticated, encrypted group index.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ticket {
+    descriptor: Descriptor,
+    wrapped: Bytes<72>,
+    proof: Proof,
+}
+
+fn dimensions(kind: ObjectKind, length: usize) -> Result<(usize, usize)> {
+    let width = match kind {
+        ObjectKind::Record if (1..=LIMIT).contains(&length) => LIMIT,
+        ObjectKind::File if length <= PART * PARTS => PART,
+        _ => return Err(UNSUPPORTED),
+    };
+    Ok((width, length.div_ceil(width).max(1)))
+}
+
+impl Descriptor {
+    fn context(&self, scope: Scope, purpose: u8) -> Vec<u8> {
+        let mut aad = scope.context(purpose);
+        aad.push(match self.kind {
+            ObjectKind::Record => 1,
+            ObjectKind::File => 2,
+        });
+        aad.extend_from_slice(&self.id.0);
+        aad.extend_from_slice(&self.version.0);
+        aad.extend_from_slice(&(self.length as u64).to_be_bytes());
+        aad
+    }
+    fn part(&self, scope: Scope, index: usize, count: usize) -> Vec<u8> {
+        let mut aad = self.context(scope, 1);
+        aad.extend_from_slice(&(index as u32).to_be_bytes());
+        aad.extend_from_slice(&(count as u32).to_be_bytes());
+        aad
+    }
+    fn binding(&self, scope: Scope) -> Vec<u8> {
+        let mut aad = self.context(scope, 2);
+        for digest in &self.parts {
+            aad.extend_from_slice(&digest.0);
+        }
+        aad
+    }
+}
+
+impl Ticket {
+    /// Verify the exact version and return its device public key. The host supplies trust.
+    pub fn verify_author(&self, scope: Scope) -> Result<[u8; 32]> {
+        self.check()?;
+        scope.check()?;
+        let Proof::Ed25519 { writer, signature } = self.proof;
+        sign::verify(
+            &writer.0,
+            &Proof::message(scope, &self.descriptor, &self.wrapped, &writer.0),
+            &signature.0,
+        )?;
+        Ok(writer.0)
+    }
+
+    pub(super) fn writer(&self) -> [u8; 32] {
+        let Proof::Ed25519 { writer, .. } = self.proof;
+        writer.0
+    }
+
+    pub fn id(&self) -> Id {
+        self.descriptor.id
+    }
+    pub fn version(&self) -> Id {
+        self.descriptor.version
+    }
+    pub fn kind(&self) -> ObjectKind {
+        self.descriptor.kind
+    }
+    pub fn length(&self) -> usize {
+        self.descriptor.length
+    }
+
+    // Fixed-width stand-in for sizing the index before uploading anything.
+    fn layout(kind: ObjectKind, id: Id, length: usize) -> Result<Self> {
+        let (_, count) = dimensions(kind, length)?;
+        Ok(Self {
+            descriptor: Descriptor {
+                kind,
+                id,
+                version: id,
+                length,
+                parts: vec![Bytes([0; 32]); count],
+            },
+            wrapped: Bytes([0; 72]),
+            proof: Proof::Ed25519 {
+                writer: Bytes([0; 32]),
+                signature: Bytes([0; 64]),
+            },
+        })
+    }
+
+    pub(super) fn record_layout(id: Id, length: usize) -> Result<Self> {
+        Self::layout(ObjectKind::Record, id, length)
+    }
+    pub(super) fn file_layout(id: Id, length: usize) -> Result<Self> {
+        Self::layout(ObjectKind::File, id, length)
+    }
+
+    pub(super) fn parts(&self) -> &[Bytes<32>] {
+        &self.descriptor.parts
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        self.id().check()?;
+        self.version().check()?;
+        let (_, count) = dimensions(self.kind(), self.length())?;
+        if self.id() == self.version() || self.descriptor.parts.len() != count {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
+/// Opens one version without holding its group key. An already issued key cannot be recalled.
+pub struct VersionKey {
+    author: [u8; 32],
+    scope: Scope,
+    descriptor: Descriptor,
+    key: Secret,
+}
+
+pub(super) fn stage(store: &dyn Store, bytes: &[u8]) -> Result<Bytes<32>> {
+    let address = Bytes(crypto::sha256(bytes)?);
+    let name = address.hex();
+    store.put(&name, bytes)?;
+    if store.get(&name)? != bytes {
+        return Err(INVALID);
+    }
+    Ok(address)
+}
+
+impl GroupKey {
+    /// Stage immutable objects without publishing a group update.
+    pub fn stage_version(
+        &self,
+        store: &dyn Store,
+        signer: &SigningKey,
+        kind: ObjectKind,
+        id: Id,
+        bytes: &[u8],
+    ) -> Result<Ticket> {
+        id.check()?;
+        let (width, count) = dimensions(kind, bytes.len())?;
+        let key = Secret::random()?;
+        let mut descriptor = Descriptor {
+            kind,
+            id,
+            version: Id::random()?,
+            length: bytes.len(),
+            parts: Vec::with_capacity(count),
+        };
+        // Empty files still have an authenticated part.
+        let input: &[u8] = if bytes.is_empty() { &[0] } else { bytes };
+        for (i, part) in input.chunks(width).enumerate() {
+            let aad = descriptor.part(self.scope, i, count);
+            let body = key.seal(&aad, part)?;
+            let address = stage(store, &body)?;
+            let mut check = Zeroizing::new(vec![0; part.len()]);
+            key.open(&aad, &body, &mut check)?;
+            if check.as_slice() != part {
+                return Err(INVALID);
+            }
+            descriptor.parts.push(address);
+        }
+        let wrapper = self
+            .key
+            .seal(&descriptor.binding(self.scope), key.0.as_slice())?;
+        let wrapped = Bytes(wrapper.try_into().map_err(|_| INVALID)?);
+        let proof = Proof::new(self.scope, &descriptor, &wrapped, signer)?;
+        let ticket = Ticket {
+            descriptor,
+            wrapped,
+            proof,
+        };
+        ticket.verify_author(self.scope)?;
+        Ok(ticket)
+    }
+
+    /// Borrow the group key just long enough to release one version key.
+    pub fn version_key(&self, ticket: &Ticket) -> Result<VersionKey> {
+        let author = ticket.verify_author(self.scope)?;
+        let descriptor = &ticket.descriptor;
+        let mut key = Secret::empty();
+        self.key.open(
+            &descriptor.binding(self.scope),
+            &ticket.wrapped.0,
+            key.0.as_mut_slice(),
+        )?;
+        Ok(VersionKey {
+            author,
+            scope: self.scope,
+            descriptor: descriptor.clone(),
+            key,
+        })
+    }
+}
+
+impl VersionKey {
+    /// A verified signing identity. The host checks enrollment before delegating.
+    pub fn author(&self) -> [u8; 32] {
+        self.author
+    }
+
+    /// Authenticate every part before the caller receives any bytes.
+    pub fn read(&self, store: &dyn Store) -> Result<Zeroizing<Vec<u8>>> {
+        let desc = &self.descriptor;
+        let (width, count) = dimensions(desc.kind, desc.length)?;
+        let mut out = Zeroizing::new(vec![0; desc.length.max(1)]);
+        for (i, chunk) in out.chunks_mut(width).enumerate() {
+            let expected = &desc.parts[i];
+            let bytes = store.get(&expected.hex())?;
+            if bytes.len() != chunk.len() + OVERHEAD || crypto::sha256(&bytes)? != expected.0 {
+                return Err(INVALID);
+            }
+            self.key
+                .open(&desc.part(self.scope, i, count), &bytes, chunk)?;
+        }
+        if desc.length == 0 && out[0] != 0 {
+            return Err(INVALID);
+        }
+        out.truncate(desc.length);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scoped::testing::Memory;
+
+    #[test]
+    fn one_key_opens_exactly_one_record_or_file_version() -> Result<()> {
+        let store = Memory::default();
+        let signer = SigningKey::generate()?;
+        let key = GroupKey::generate(Id::random()?, Id::random()?)?;
+        let id = Id::random()?;
+        let file = Id::random()?;
+        let mut versions = vec![];
+        for (kind, id) in [
+            (ObjectKind::Record, id),
+            (ObjectKind::Record, id),
+            (ObjectKind::Record, Id::random()?),
+            (ObjectKind::File, file),
+            (ObjectKind::File, file),
+        ] {
+            let staged = key.stage_version(&store, &signer, kind, id, b"same value")?;
+            let bytes = serde_json::to_vec(&staged).unwrap();
+            let stored: Ticket = serde_json::from_slice(&bytes).unwrap();
+            let opened = key.version_key(&stored)?;
+            assert_eq!(opened.author(), signer.writer());
+            versions.push(opened);
+        }
+        drop(key);
+        for (i, allowed) in versions.iter().enumerate() {
+            for (j, other) in versions.iter().enumerate() {
+                let packet = store.get(&other.descriptor.parts[0].hex())?;
+                let mut out = [0; 10];
+                let context = other.descriptor.part(other.scope, 0, 1);
+                let opened = allowed.key.open(&context, &packet, &mut out);
+                assert_eq!(opened.is_ok(), i == j);
+                if i == j {
+                    assert_eq!(&out, b"same value");
+                }
+            }
+            assert_eq!(allowed.read(&store)?.as_slice(), b"same value");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binding_covers_group_generation_kind_version_and_ordered_parts() -> Result<()> {
+        let store = Memory::default();
+        let signer = SigningKey::generate()?;
+        let mut key = GroupKey::generate(Id::random()?, Id::random()?)?;
+        let ticket = key.stage_version(
+            &store,
+            &signer,
+            ObjectKind::File,
+            Id::random()?,
+            &vec![42; 2 * PART],
+        )?;
+        let other = GroupKey::generate(key.scope.owner, key.scope.vault)?;
+        assert!(other.version_key(&ticket).is_err());
+        let saved = key.scope;
+        for scope in [
+            Scope {
+                owner: Id::random()?,
+                ..saved
+            },
+            Scope {
+                vault: Id::random()?,
+                ..saved
+            },
+            Scope {
+                group: Id::random()?,
+                ..saved
+            },
+            Scope {
+                generation: 2,
+                ..saved
+            },
+        ] {
+            key.scope = scope;
+            assert!(key.version_key(&ticket).is_err());
+        }
+        key.scope = saved;
+        for i in 0..9 {
+            let mut changed = ticket.clone();
+            let info = &mut changed.descriptor;
+            match i {
+                0 => info.id = Id::random()?,
+                1 => info.version = Id::random()?,
+                2 => info.kind = ObjectKind::Record,
+                3 => info.length -= 1,
+                4 => info.parts.swap(0, 1),
+                5 => {
+                    info.parts.pop();
+                }
+                6 => changed.wrapped.0[0] ^= 1,
+                7 => {
+                    let Proof::Ed25519 { ref mut writer, .. } = changed.proof;
+                    writer.0 = SigningKey::generate()?.writer();
+                }
+                _ => {
+                    let Proof::Ed25519 {
+                        ref mut signature, ..
+                    } = changed.proof;
+                    signature.0[0] ^= 1;
+                }
+            }
+            assert!(changed.verify_author(key.scope).is_err());
+            assert!(key.version_key(&changed).is_err());
+        }
+        let grant = key.version_key(&ticket)?;
+        assert_eq!(grant.read(&store)?.as_slice(), vec![42; 2 * PART]);
+        let last = ticket.descriptor.parts[1].hex();
+        store.objects.borrow_mut().get_mut(&last).unwrap()[0] ^= 1;
+        assert!(grant.read(&store).is_err());
+        store.objects.borrow_mut().remove(&last);
+        assert_eq!(grant.read(&store).err(), Some(crate::IO));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_partial_last_parts_are_exact() -> Result<()> {
+        let store = Memory::default();
+        let signer = SigningKey::generate()?;
+        let key = GroupKey::generate(Id::random()?, Id::random()?)?;
+        let id = Id::random()?;
+        assert!(
+            key.stage_version(&store, &signer, ObjectKind::Record, id, &[])
+                .is_err()
+        );
+        assert_eq!(
+            dimensions(ObjectKind::File, PART * PARTS + 1).err(),
+            Some(UNSUPPORTED)
+        );
+        for len in [0, 1, PART, PART + 1] {
+            let data = vec![7; len];
+            let t = key.stage_version(&store, &signer, ObjectKind::File, id, &data)?;
+            assert_eq!(key.version_key(&t)?.read(&store)?.as_slice(), data);
+        }
+        Ok(())
+    }
+}

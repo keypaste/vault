@@ -1,12 +1,14 @@
 # Keypaste Vault
 
-**Experimental. Use synthetic data only.** This Rust library reads and writes portable encrypted [v1 vaults](FORMAT.md). It has had no production security assessment. Read the [security boundaries](SECURITY.md) before integrating it.
+**Experimental. Use synthetic data only.** This Rust library has had no production security assessment. Read the [security boundaries](SECURITY.md) before integrating it.
 
-One file contains records, typed fields, retained revisions, attachments, project references and opaque settings. A project binding identifies a field by record ID, field ID and kind. Renaming a field preserves its bindings. Replacing or deleting it leaves an explicit broken reference for the application to repair.
+The optional `scoped-experiment` feature adds [independently locked groups](docs/scoped.md), signed versions and offline merges. It uses a [separate format](docs/scoped-format.md) and requires libsodium with X-Wing support. A [native interface](docs/scoped.md#native-interface) lets a trusted host access one group at a time.
 
-## Integrate the engine
+The default [v1 format](FORMAT.md) stores a complete snapshot in one file. It contains records, typed fields, retained revisions, attachments, project references and opaque settings. A project binding identifies a field by record ID, field ID and kind. Renaming a field preserves its bindings. Replacing or deleting it leaves an explicit broken reference for the application to repair.
 
-The default branch is `main`. Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. For a reproducible build, pin the reviewed revision in the host project. The library targets Unix and links the system installation of libsodium. The checked configuration is Apple Silicon macOS, Rust 1.99.1 and Homebrew libsodium 1.0.22 under `/opt/homebrew/lib`.
+## Integrate the v1 engine
+
+The default branch is `main`. Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. For a reproducible build, pin the reviewed revision in the host project. The library links the system installation of libsodium. Set `SODIUM_LIB_DIR` to use a specific library directory. The checked configuration is Apple Silicon macOS, Rust 1.99.1 and Homebrew libsodium 1.0.22 under `/opt/homebrew/lib`.
 
 ```toml
 [dependencies]
@@ -24,7 +26,7 @@ The [integration test](tests/host.rs) calls the public API as an external Rust c
 | Coordinating saves in a trusted local directory and reopening a reviewed backup | [Local recovery](docs/recovery.md) |
 | Password entry, user identity, permissions, recipient selection, secret delivery, project execution, audit policy and sync | Integrating application |
 
-An unlocked `Vault` gives the host access to the full snapshot. Keep it inside trusted code. Treat names and field contents as data. A binding describes a relationship and confers no permission. The package exposes a Rust API. A host using another language supplies its own binding and controls object lifetime and memory ownership.
+An unlocked `Vault` gives the host access to the full snapshot. Keep it inside trusted code. Treat names and field contents as data. A binding describes a relationship and confers no permission. The v1 package exposes a Rust API. A v1 host using another language supplies its own binding and controls object lifetime and memory ownership.
 
 ## Open, edit and save
 
@@ -65,7 +67,9 @@ cargo test --frozen --release -- --test-threads=1
 cargo build --frozen --release --lib
 ```
 
-The suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
+For the optional engine, see the [scoped checks](docs/scoped.md), [KeePass exchange test](docs/scoped.md#keepass-exchange) and [C and .NET probes](docs/scoped.md#native-interface).
+
+The default suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
 
 Run `cargo bench --frozen --bench lookup` to compare direct and indexed reads. Include construction time and additional memory when deciding whether to build an index.
 
