@@ -1,5 +1,7 @@
 # Measure a read and a login edit
 
+[Single-file comparison](#a-measured-run) · [Grouped storage](#grouped-storage) · [100,000 and 1,000,000 logins](#scaling-to-a-million-logins)
+
 This comparison measures one operation on an encrypted file in a newly started process. It uses the public Vault API and the installed KeePassXC CLI. For repeated reads inside an unlocked vault, see [title and binding lookups](index.md#measure-a-read-session).
 
 ## A measured run
@@ -94,3 +96,105 @@ The driver reports the median of each column. Wall time runs from process launch
 KeePassXC 2.7.12 on this system produced gzip-compressed KDBX 3.1 with AES-256 and AES-KDF at 1,000,000 rounds. The driver reads the version and compression from the generated header and the cipher and derivation settings from `db-info`. It checks the settings again on the last edit.
 
 The results describe those defaults, programs and workloads. Derivation cost, memory requirements, metadata, compression and save guarantees differ. The comparison cannot establish equivalent security, isolate file format speed or predict the behavior of KDBX 4, a GUI session or a vault with attachments and extensive history.
+
+## Grouped storage
+
+At 1,000 logins, a single edit with the [directory provider](grouped.md#open-and-publish) wrote **79.4% fewer logical bytes** than a fresh v1 snapshot. Wall time fell 12.8% and CPU time fell 30.9%. A fresh read took **32.2% longer**. Storing 1,006 separate files used **10.2 times** the allocated space of the single v1 file on this filesystem.
+
+These are medians of five fresh processes after warmup on the [same system](#a-measured-run), alternating the order of operations. Both cases start with identical records and IDs. Each read selects the last password by title. Each edit rotates it and retains the previous revision. A separate process reopens each result and checks the changed record, history, and unchanged targets and values. Each timed edit starts from the original data.
+
+| Logins | Operation | Wall ms | CPU ms | Peak MiB | Logical bytes written |
+|---:|---|---:|---:|---:|---:|
+| 10 | Read v1 | 43.66 | 42.97 | 65.98 | — |
+| 10 | Read group | 43.77 | 43.13 | 66.00 | — |
+| 10 | Edit v1 | 89.96 | 85.74 | 66.34 | 4,613 |
+| 10 | Edit group | 62.47 | 44.07 | 66.00 | 1,995 |
+| 100 | Read v1 | 44.59 | 43.97 | 65.98 | — |
+| 100 | Read group | 45.68 | 45.02 | 66.00 | — |
+| 100 | Edit v1 | 90.03 | 85.76 | 66.45 | 41,695 |
+| 100 | Edit group | 64.45 | 45.99 | 66.00 | 9,557 |
+| 1,000 | Read v1 | 44.24 | 43.61 | 65.98 | — |
+| 1,000 | Read group | 58.49 | 57.84 | 66.00 | — |
+| 1,000 | Edit v1 | 91.30 | 87.01 | 67.00 | 413,397 |
+| 1,000 | Edit group | 79.63 | 60.15 | 66.00 | 85,159 |
+
+Opening either case derives one key using the same password settings. Saving v1 to a fresh file derives another key. A grouped edit keeps the group key, writes a new record and manifest, and replaces the 64-byte head. The table counts those file lengths. Actual device writes also depend on filesystem metadata, buffering and synchronization.
+
+### Local work after unlocking
+
+Open includes finding and reading the value after the keyring is unlocked. Save and refresh start with two copies of the same group already open. After one copy commits, the second fetches the head and exactly two objects. The driver checks the downloaded bytes and the merged state. All requests go to the same local directory.
+
+| Logins | Open ms | Save ms | Refresh ms | Refresh bytes |
+|---:|---:|---:|---:|---:|
+| 10 | 0.324 | 18.647 | 0.111 | 1,995 |
+| 100 | 1.754 | 18.952 | 0.281 | 9,557 |
+| 1,000 | 15.678 | 20.930 | 1.829 | 85,159 |
+
+The next table includes the local keyring and all retained objects. Each pair gives **logical / allocated** bytes. Allocated bytes count file blocks, excluding directory overhead. Ten successive rotations of the same login add 20 files. The driver reopens the first, middle and final versions. Each changed record includes its own history and every retained manifest still takes space.
+
+| Logins | v1 at creation | Group at creation | Group after ten rotations |
+|---:|---:|---:|---:|
+| 10 | 4,279 / 8,192 | 6,291 / 65,536 | 40,676 / 147,456 |
+| 100 | 41,360 / 45,056 | 55,162 / 442,368 | 165,212 / 606,208 |
+| 1,000 | 413,061 / 413,696 | 544,763 / 4,202,496 | 1,410,878 / 5,103,616 |
+
+Two development measurements informed this design. Switching from a JSON manifest to [fixed-width descriptors](grouped.md#manifest) reduced one 100-login edit from 23,134 to 9,557 bytes. In six paired openings of the same 1,000-login group, reusing a cleared decoding buffer reduced median unlocked open time from 17.353 to 15.297 ms. Peak memory including the password work area stayed near 66 MiB. Those probes used earlier builds.
+
+## Scaling to a million logins
+
+**Knowing the group matters.** Increasing the total from 100,000 to 1,000,000 with 4,000 records per group changed a targeted read by 0.46 ms in this run. Searching every group grew from 0.43 to 3.94 seconds. The measurements cover one keyring with many independent groups. A single group or v1 snapshot still has a limit of 4,096 records and 8 MiB of record-model plaintext.
+
+The [scale driver](../tools/measure_scale.py) generates real synthetic records, each with a fixed-width title, username and password. The [Rust helper](../examples/bench_scale.rs) creates unique IDs with the regular engine. It opens one group at a time and releases it before opening the next. Read and edit already know which group contains the final login. Scan checks for that exact title in every group and requires the only match to be in the last one. An edit must reopen in a separate process with the same field and owner, a new revision, the expected new password and the previous password in history.
+
+| Logins | Groups × records | Operation | Wall ms | CPU ms | Peak MiB | Edit bytes |
+|---:|---:|---|---:|---:|---:|---:|
+| 100,000 | 100 × 1,000 | Read | 47.67 | 47.05 | 66.02 | — |
+| | | Scan | 432.95 | 432.11 | 66.02 | — |
+| | | Edit | 52.70 | 47.87 | 66.02 | 85,169 |
+| 100,000 | 25 × 4,000 | Read | 59.40 | 58.73 | 66.02 | — |
+| | | Scan | 433.77 | 432.89 | 66.02 | — |
+| | | Edit | 66.53 | 62.16 | 66.02 | 337,169 |
+| 1,000,000 | 250 × 4,000 | Read | 59.86 | 59.15 | 66.02 | — |
+| | | Scan | 3,941.56 | 3,939.28 | 66.02 | — |
+| | | Edit | 67.01 | 62.44 | 66.02 | 337,171 |
+
+This is a separate workload with a [disposable packed adapter](../examples/grouped_support/pack.rs). It buffers encrypted objects for one group in memory and syncs one file per initial group or edit. The engine authenticates objects on read. The adapter omits the directory provider’s per-object disk synchronization and interprocess publication guarantees. Use it only for synthetic measurements. The OS may cache the packs. No network, remote permissions, background sync, attachments, large histories or other products were measured here.
+
+Each operation includes startup and unlocking. Values are medians of three new processes after one warmup, rotating task order. Peak memory includes the 64 MiB password work area. A host keeping many groups open would need a different memory measurement. Edit bytes count the two objects and head. The pack adds another 136 bytes for two addresses and lengths.
+
+### Where the scan spent time
+
+| Groups × records | Unlock ms | Load packs ms | Open groups ms | Match title and read ms | Release ms |
+|---:|---:|---:|---:|---:|---:|
+| 100 × 1,000 | 40.789 | 13.464 | 362.416 | 0.174 | 13.966 |
+| 25 × 4,000 | 40.522 | 12.964 | 362.953 | 0.189 | 14.814 |
+| 250 × 4,000 | 40.488 | 125.492 | 3,625.255 | 1.772 | 147.761 |
+
+The million-login scan spent about **92%** of wall time opening groups. [Opening](../src/grouped/manifest.rs) retrieves objects from the in-memory pack, checks addresses, authenticates, decodes and validates the records. The title comparison starts after that work. Timers exclude startup and other overhead and show independent medians. A temporary instrumented run on 20,000 logins in five groups attributed about 43 ms of 83 ms opening to record retrieval and authenticated opening, 19 ms to checking plaintext digests and 10 ms to decoding and clearing record buffers. These probes include timing overhead.
+
+A host that already knows the authorized group can avoid opening unrelated groups. For global search, test a permission-scoped routing index that can be rebuilt and checked against current versions. An index of titles inside each open group would address very little of this workload. Group membership controls who can see the data and history. A physical packing decision should preserve that boundary.
+
+### Initial creation and storage
+
+Each fixture was generated once. Total file lengths include the keyring, heads, addresses and lengths. Object bytes cover only encrypted objects. Build and commit are elapsed milliseconds inside the creation process. Creation also includes writing the keyring, startup and cleanup.
+
+| Groups × records | Wall ms | CPU ms | Peak MiB | Build ms | Commit ms | Object bytes | File bytes | Allocated bytes |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 × 1,000 | 2,058.39 | 1,729.26 | 68.48 | 577.79 | 1,418.29 | 54,946,095 | 61,791,107 | 61,861,888 |
+| 25 × 4,000 | 2,307.64 | 1,983.20 | 73.42 | 840.99 | 1,171.42 | 54,903,195 | 61,714,532 | 61,743,104 |
+| 250 × 4,000 | 20,200.71 | 19,264.02 | 72.86 | 8,243.97 | 11,748.32 | 550,031,896 | 618,144,408 | 618,414,080 |
+
+[Creating each record](../src/catalog.rs) checks its ID against all earlier records in the group. This takes N × (N − 1) / 2 record comparisons to build a group of N, before any reserved project references. In a temporary 20,000-record creation probe that check took 14.5 ms with 1,000 per group and 66.3 ms with 4,000. A bulk import could test a temporary set of reserved IDs while preserving the rejection rules. Smaller groups also require more separately published files.
+
+### Reproduce the grouped measurements
+
+Use the [desktop prerequisites](../README.md#desktop-build) and Python 3.9 or later on Linux or macOS. The million-login run creates about 619 MB of temporary data. Run the smaller test first. Each command uses a private temporary directory and deletes its fixtures on exit.
+
+```sh
+cargo build --frozen --release --features grouped-experiment --example bench_grouped --example bench_scale
+python3 -I -B tools/measure_grouped.py --sizes 10 100 1000 --rounds 5 --retain 10
+python3 -I -B tools/measure_scale.py --sizes 100000 --group-size 1000 --rounds 3
+python3 -I -B tools/measure_scale.py --sizes 100000 1000000 --group-size 4000 --rounds 3
+```
+
+Both drivers accept `--binary` for a nonstandard executable location. For the packed workload choose equal-sized groups with no remainder. The driver allows up to 4,096 groups and a million total logins.

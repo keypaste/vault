@@ -4,6 +4,29 @@
 
 One file contains records, typed fields, retained revisions, attachments, project references and opaque settings. A project binding identifies a field by record ID, field ID and kind. Renaming a field preserves its bindings. Replacing or deleting it leaves an explicit broken reference for the application to repair.
 
+## Explore the engine
+
+[Follow a token through the engine](docs/architecture.md) · [Open the offline explorer](docs/explorer.html) · [Compare performance](docs/performance.md)
+
+Open `docs/explorer.html` from a local checkout to try the illustrated scenarios. The page uses invented examples. It reads no vault files and needs no server.
+
+```mermaid
+flowchart LR
+    A["Trusted host"] --> B["v1 snapshot"]
+    A --> C["Compact experiment"]
+    A --> D["Grouped experiment"]
+    B --> E["One encrypted file"]
+    C --> F["One compressed or raw file"]
+    D --> G["Selected group keys"]
+    G --> H["Versioned encrypted objects"]
+```
+
+| Choose | Use it for | Cost |
+|---|---|---|
+| [v1](FORMAT.md) · default | One portable snapshot shared by a single audience | Each save writes the whole file. |
+| [Compact](docs/compact.md) · `compact-experiment` | Testing smaller snapshots with the same record model | A separate encoding and whole-file saves. |
+| [Grouped](docs/grouped.md) · `grouped-experiment` | Separate audiences, changed-record transfers, external files, website backup codes and emergency access | Many objects, retained versions and host-managed grants. The included provider is local. |
+
 ## Integrate the engine
 
 Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. Pin the reviewed revision in the host project for reproducible builds.
@@ -96,6 +119,15 @@ The [merge example](examples/merge.rs) combines separate development and product
 Run `cargo bench --frozen --bench lookup` to compare direct and indexed reads. Include construction time and additional memory when deciding whether to build an index. For end-to-end reads and edits, see the [KeePassXC comparison](docs/performance.md).
 
 The optional [compact file experiment](docs/compact.md) measures conversion of existing files and creation of new records separately. It uses a distinct file header and Rust type. Leave `compact-experiment` disabled for v1 integration.
+
+To try the [grouped experiment](docs/grouped.md), run these additional checks. The new feature leaves the default dependency selection and file format unchanged.
+
+```sh
+cargo clippy --frozen --release --all-features --all-targets -- -D warnings
+cargo test --frozen --release --all-features -- --test-threads=1
+cargo run --frozen --release --features grouped-experiment --example grouped
+cargo run --frozen --release --features grouped-experiment --example recover_groups
+```
 
 ## License
 
