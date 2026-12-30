@@ -159,6 +159,22 @@ def identifier(text):
     return data
 
 
+def sample_bytes(multipart):
+    if multipart:
+        return b"\x55" * MIB + b"\xaa" * MIB + SAMPLE
+    return SAMPLE
+
+
+def part_sizes(kind, length):
+    require(type(length) is int, "invalid version length")
+    if kind == "record":
+        require(1 <= length <= 8 * MIB, "invalid record length")
+        return [length]
+    require(kind == "file" and 0 <= length <= 64 * MIB, "invalid file length")
+    stored = max(1, length)  # The empty file has one sentinel byte.
+    return [min(MIB, stored - start) for start in range(0, stored, MIB)]
+
+
 @dataclass(frozen=True)
 class Group:
     owner: bytes
@@ -203,6 +219,13 @@ class Group:
         return (self.prefix(purpose) + bytes([kind]) + identifier(descriptor["id"])
                 + identifier(descriptor["version"]) + pack(">Q", descriptor["length"]))
 
+    def part_aad(self, descriptor, number, total):
+        return self.part_context(1, descriptor) + pack(">II", number, total)
+
+    def binding(self, descriptor):
+        digests = b"".join(raw(address, 32) for address in descriptor["parts"])
+        return self.part_context(2, descriptor) + digests
+
     def proof_message(self, binding, wrapped):
         return self.prefix(5) + b"ed25519-v1" + self.writer + binding + wrapped
 
@@ -227,9 +250,10 @@ def record(record_id, field_ids, empty, sample=None):
                 names=[], names_withheld=False, files=files)
 
 
-def write(directory: Path, *, vector=False, encode=None):
+def write(directory: Path, *, vector=False, encode=None, multipart=False):
     """Create the public fixture. Tests may supply an encoder to exercise wire rules."""
-    require(not vector or encode is None, "fixed inputs are exclusive to the published vector")
+    require(not vector or (encode is None and not multipart),
+            "fixed inputs are exclusive to the published vector")
     directory.mkdir(mode=0o700)
     store = directory / "store"
     store.mkdir(mode=0o700)
@@ -259,12 +283,17 @@ def write(directory: Path, *, vector=False, encode=None):
 
     def ticket(kind, object_id, plain):
         version_key = draw()
-        descriptor = dict(kind=kind, id=object_id, version=draw(16).hex(), length=len(plain))
-        # This fixture only uses one-part versions, including the empty file sentinel.
-        aad = group.part_context(1, descriptor) + pack(">II", 0, 1)
-        address = put(seal(version_key, aad, plain or b"\x00", draw(24)))
-        descriptor["parts"] = [address]
-        binding = group.part_context(2, descriptor) + bytes.fromhex(address)
+        descriptor = dict(kind=kind, id=object_id, version=draw(16).hex(),
+                          length=len(plain), parts=[])
+        sizes = part_sizes(kind, len(plain))
+        payload = plain or b"\x00"
+        start = 0
+        for number, size in enumerate(sizes):
+            aad = group.part_aad(descriptor, number, len(sizes))
+            packet = seal(version_key, aad, payload[start:start + size], draw(24))
+            descriptor["parts"].append(put(packet))
+            start += size
+        binding = group.binding(descriptor)
         wrapped = seal(group_key, binding, version_key, draw(24))
         signature = sign(signing_key, group.proof_message(binding, wrapped))
         proof = {"ed25519-v1": dict(writer=writer.hex(), signature=signature.hex())}
@@ -272,7 +301,7 @@ def write(directory: Path, *, vector=False, encode=None):
 
     record_id, field_ids = draw(16).hex(), [draw(16).hex(), draw(16).hex()]
     empty = ticket("file", draw(16).hex(), b"")
-    sample = ticket("file", draw(16).hex(), SAMPLE)
+    sample = ticket("file", draw(16).hex(), sample_bytes(multipart))
     old = record(record_id, field_ids, empty)
     new = record(record_id, field_ids, empty, sample)
     history = ticket("record", record_id, serialize("history", old))
@@ -364,28 +393,30 @@ def open_index(group, packet, group_key):
 
 def open_version(group, store, group_key, ticket, kind):
     descriptor = ticket["descriptor"]
-    address, = descriptor["parts"]
+    addresses = descriptor["parts"]
     length = descriptor["length"]
-    require(type(length) is int and 0 <= length <= 8 * MIB, "invalid version length")
-    require(kind == "file" or length > 0, "empty record")
+    sizes = part_sizes(kind, length)
+    require(isinstance(addresses, list) and len(addresses) == len(sizes), "wrong part count")
     require(descriptor["id"] != descriptor["version"], "version ID equals object ID")
     wrapped = raw(ticket["wrapped"], 72)
     signature = raw(ticket["proof"]["ed25519-v1"]["signature"], 64)
     proof = {"ed25519-v1": dict(writer=group.writer.hex(), signature=signature.hex())}
     expected = dict(kind=kind, id=descriptor["id"], version=descriptor["version"],
-                    length=length, parts=[address])
+                    length=length, parts=addresses)
     matches(ticket, dict(descriptor=expected, wrapped=wrapped.hex(), proof=proof), "ticket")
 
-    binding = group.part_context(2, descriptor) + raw(address, 32)
+    binding = group.binding(descriptor)
     verify(group.writer, group.proof_message(binding, wrapped), signature)
     version_key = unseal(group_key, binding, wrapped)
     require(any(version_key), "invalid version key")
-    part = get(store, address, max(1, length) + 40)
-    require(len(part) == max(1, length) + 40, "part length mismatch")
-    aad = group.part_context(1, descriptor) + pack(">II", 0, 1)
-    plain = unseal(version_key, aad, part)
+    plain = bytearray()
+    for number, (address, size) in enumerate(zip(addresses, sizes)):
+        part = get(store, address, size + 40)
+        require(len(part) == size + 40, "part length mismatch")
+        aad = group.part_aad(descriptor, number, len(sizes))
+        plain.extend(unseal(version_key, aad, part))
     require(length or plain == b"\x00", "wrong empty file sentinel")
-    return plain[:length]
+    return bytes(plain) if length else b""
 
 
 @dataclass(frozen=True)
@@ -398,7 +429,7 @@ class Checked:
     versions: list
 
 
-def check(directory: Path, prior=None):
+def check(directory: Path, prior=None, *, multipart=False):
     """Verify the public fixture, optionally after one independently authored edit."""
     identity = parse(read(directory / "identity.json", 4096))
     require(set(identity) == {"owner", "vault", "group", "head", "writer"}, "wrong identity")
@@ -430,7 +461,8 @@ def check(directory: Path, prior=None):
     matches(new, record(record_id, field_ids, empty, sample), "current record")
     require(empty["descriptor"]["id"] != sample["descriptor"]["id"], "duplicate file ID")
     require(open_version(group, store, key, empty, "file") == b"", "unexpected empty file")
-    require(open_version(group, store, key, sample, "file") == SAMPLE, "unexpected sample file")
+    require(open_version(group, store, key, sample, "file") == sample_bytes(multipart),
+            "unexpected sample file")
 
     if prior is not None:
         require(group == prior.group and wrappers == prior.wrappers, "edit changed enrollment")

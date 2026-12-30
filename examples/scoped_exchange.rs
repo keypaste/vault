@@ -65,7 +65,7 @@ fn run() -> Result<()> {
     let source = cli.read(Path::new(input), PASSWORD)?;
     if let Some(out) = output {
         let tmp = env::temp_dir().join(format!("vault-synthetic-{}", Id::random()?.hex()));
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

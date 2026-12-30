@@ -14,10 +14,18 @@ const PASSWORD: &[u8] = b"scoped conformance only";
 const OLD_TOKEN: &[u8] = &[0, 1, 2, 0xff];
 const NEW_TOKEN: &[u8] = b"\0A\xff\nB";
 const NOTE: &[u8] = "line 1\n雪".as_bytes();
-const FILES: [(&str, &[u8]); 2] = [
-    ("empty.bin", b""),
-    ("sample.bin", &[0, 0x7f, 0x80, 0xff, 0x0a]),
-];
+const EMPTY_NAME: &str = "empty.bin";
+const SAMPLE_NAME: &str = "sample.bin";
+const SAMPLE: &[u8] = &[0, 0x7f, 0x80, 0xff, 0x0a];
+
+fn multipart_sample() -> Vec<u8> {
+    const MIB: usize = 1 << 20;
+    let mut sample = Vec::with_capacity(2 * MIB + SAMPLE.len());
+    sample.resize(MIB, 0x55);
+    sample.resize(2 * MIB, 0xaa);
+    sample.extend_from_slice(SAMPLE);
+    sample
+}
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -47,7 +55,7 @@ fn token_info() -> FieldInfo {
 }
 
 fn fresh_store(dir: &Path) -> Result<DirectoryStore> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -64,7 +72,7 @@ fn write_identity(dir: &Path, identity: &Identity) -> Result<()> {
     fs::write(dir.join("identity.json"), bytes).map_err(|_| IO)
 }
 
-fn write(dir: &Path) -> Result<()> {
+fn write(dir: &Path, sample: &[u8]) -> Result<()> {
     let store = fresh_store(dir)?;
     let owner = Id::random()?;
     let vault = Id::random()?;
@@ -79,12 +87,12 @@ fn write(dir: &Path) -> Result<()> {
     let token = record.add_field("Token", OLD_TOKEN)?;
     record.set_field_info(token, token_info())?;
     record.add_field("Note", NOTE)?;
-    opened.attach(&owned, &signer, &mut record, FILES[0].0, FILES[0].1)?;
+    opened.attach(&owned, &signer, &mut record, EMPTY_NAME, b"")?;
     opened.put(&owned, &signer, &record)?;
 
     let mut current = opened.read(&owned, record.id())?;
     current.set_value(token, NEW_TOKEN)?;
-    opened.attach(&owned, &signer, &mut current, FILES[1].0, FILES[1].1)?;
+    opened.attach(&owned, &signer, &mut current, SAMPLE_NAME, sample)?;
     opened.put(&owned, &signer, &current)?;
     let identity = Identity {
         owner,
@@ -95,7 +103,12 @@ fn write(dir: &Path) -> Result<()> {
     write_identity(dir, &identity)
 }
 
-fn check_contents(store: &dyn Store, group: &Group, writer: [u8; 32]) -> Result<(Record, Id)> {
+fn check_contents(
+    store: &dyn Store,
+    group: &Group,
+    writer: [u8; 32],
+    sample: &[u8],
+) -> Result<(Record, Id)> {
     let records = group.records(store, false)?;
     let &[id] = records.as_slice() else {
         return Err("expected_one_live_record");
@@ -118,9 +131,10 @@ fn check_contents(store: &dyn Store, group: &Group, writer: [u8; 32]) -> Result<
         return Err("changed_field_or_file_identity");
     }
 
+    let expected: [(&str, &[u8]); 2] = [(EMPTY_NAME, b""), (SAMPLE_NAME, sample)];
     for (record, revision, value, files) in [
-        (&old, prior, OLD_TOKEN, &FILES[..1]),
-        (&new, current, NEW_TOKEN, &FILES[..]),
+        (&old, prior, OLD_TOKEN, &expected[..1]),
+        (&new, current, NEW_TOKEN, &expected[..]),
     ] {
         if group.author(store, id, revision)? != writer
             || record.search() != &search()
@@ -156,7 +170,7 @@ fn check_contents(store: &dyn Store, group: &Group, writer: [u8; 32]) -> Result<
 
 enum Action<'a> {
     Validate,
-    Check,
+    Check(&'a [u8]),
     Edit(&'a Path),
 }
 
@@ -181,13 +195,15 @@ fn read(dir: &Path, action: Action<'_>) -> Result<()> {
             return Err(failure.unwrap_or("inspection_failed"));
         }
     }
-    if matches!(action, Action::Validate) {
-        return Ok(());
-    }
+    let sample = match action {
+        Action::Validate => return Ok(()),
+        Action::Check(sample) => sample,
+        Action::Edit(_) => SAMPLE,
+    };
     let [group] = groups.as_mut_slice() else {
         return Err("expected_one_group");
     };
-    let (mut current, note) = check_contents(&vault, group, identity.checkpoint.writer())?;
+    let (mut current, note) = check_contents(&vault, group, identity.checkpoint.writer(), sample)?;
     if let Action::Edit(out) = action {
         let parent = std::path::absolute(out)
             .map_err(|_| IO)?
@@ -213,13 +229,19 @@ fn read(dir: &Path, action: Action<'_>) -> Result<()> {
 fn run() -> Result<()> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [action, dir] if action == "write" => write(Path::new(dir)),
-        [action, dir] if action == "check" => read(Path::new(dir), Action::Check),
+        [action, dir] if action == "write" => write(Path::new(dir), SAMPLE),
+        [action, dir] if action == "check" => read(Path::new(dir), Action::Check(SAMPLE)),
+        [action, dir] if action == "write-multipart" => write(Path::new(dir), &multipart_sample()),
+        [action, dir] if action == "check-multipart" => {
+            read(Path::new(dir), Action::Check(&multipart_sample()))
+        }
         [action, dir] if action == "validate" => read(Path::new(dir), Action::Validate),
         [action, dir, out] if action == "edit" => {
             read(Path::new(dir), Action::Edit(Path::new(out)))
         }
-        _ => Err("usage: scoped_conformance write|check|validate DIR | edit IN OUT"),
+        _ => Err(
+            "usage: scoped_conformance write|check|write-multipart|check-multipart|validate DIR | edit IN OUT",
+        ),
     }
 }
 

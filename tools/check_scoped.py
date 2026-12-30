@@ -69,6 +69,17 @@ def round_trip(binary, work):
     print("Fixed bytes, both writer directions, retained history after edit and reopen passed.")
 
 
+def multipart_round_trip(binary, work):
+    """Exchange sample.bin with 1 MiB of 0x55, 1 MiB of 0xaa and the five-byte sample."""
+    public = work / "python-multipart"
+    write(public, multipart=True)
+    engine(binary, "check-multipart", public)
+    rust = work / "rust-multipart"
+    engine(binary, "write-multipart", rust)
+    check(rust, multipart=True)
+    print("Three-part attachment matched byte for byte in both writer directions.")
+
+
 def replace_member(obj, path, replacement):
     """Replace one member before its author encodes and signs the synthetic document."""
     parts = path.split(".")
@@ -143,6 +154,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="scoped-check-") as tmp:
         work = Path(tmp)
         round_trip(binary, work)
+        multipart_round_trip(binary, work)
         passed = 0
         for name, encode, reason in cases():
             directory = work / name

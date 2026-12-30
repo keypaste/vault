@@ -8,7 +8,7 @@ use vault::{
 fn main() -> Result<()> {
     let directory = PathBuf::from(env::args_os().nth(1).ok_or(INVALID)?);
     let path = directory.join("store");
-    let mut create = fs::DirBuilder::new();
+    let create = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

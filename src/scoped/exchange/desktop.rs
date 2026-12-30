@@ -60,7 +60,7 @@ impl KeePassXC {
         }
         let scratch =
             destination.with_file_name(format!(".vault-exchange-{}", Id::random()?.hex()));
-        let mut dir = fs::DirBuilder::new();
+        let dir = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
