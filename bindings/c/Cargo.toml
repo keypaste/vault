@@ -3,7 +3,7 @@ name = "vault-ffi"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Experimental C interface for single-group vault operations"
+description = "Native ABI 1 for single-group Scoped vault operations"
 publish = false
 
 [lib]

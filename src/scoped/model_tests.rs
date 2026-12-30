@@ -170,6 +170,13 @@ fn links_preserve_identity_across_a_rename_but_never_follow_a_replacement() -> R
     let revision = group.put(&store, &signer, &row)?;
     group.save(&store, &signer)?;
     assert_eq!(group.check_reference(&store, target)?, revision);
+    let mut replacement = group.read(&store, item.id())?;
+    replacement.set_value(field, b"synthetic")?;
+    assert!(replacement.field_info(field)?.origin.is_none());
+    let mut literal = group.read(&store, project.id())?;
+    literal.set_value(variable, b"")?;
+    assert!(literal.field_info(variable)?.reference.is_none());
+
     let mut row = group.read(&store, item.id())?;
     row.set_value(field, b"changed")?;
     assert!(row.field_info(field)?.origin.is_none());

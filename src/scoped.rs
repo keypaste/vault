@@ -1,4 +1,4 @@
-//! Experimental version storage for a trusted host. Use invented data only.
+//! Scoped version 3 storage for trusted hosts. Use synthetic data pending security review.
 //!
 //! The host controls permission to open or delegate data. One version of a
 //! record contains all its fields. A version key opens that entire version.

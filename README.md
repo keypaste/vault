@@ -1,14 +1,28 @@
 # Keypaste Vault
 
-**Experimental. Use synthetic data only.** This Rust library has had no production security assessment. Read the [security boundaries](SECURITY.md) before integrating it.
+The Rust library supports two formats. **Use synthetic data only.** The format tests establish compatibility within the [tested cases](docs/scoped-conformance.md). The implementation still needs [independent security review](SECURITY.md) before use with real secrets.
 
-The optional `scoped-experiment` feature adds [independently locked groups](docs/scoped.md), signed versions and offline merges. It uses a [separate format](docs/scoped-format.md) and requires libsodium with X-Wing support. A [native interface](docs/scoped.md#native-interface) lets a trusted host access one group at a time.
+| Format | What opens together | Rust feature |
+| --- | --- | --- |
+| [Scoped vault, version 3](docs/scoped-format.md) | A selected group’s encrypted index, then the requested record or file version | `scoped` |
+| [v1 snapshot](FORMAT.md) | One complete file, including retained history and attachments | Default |
 
-The default [v1 format](FORMAT.md) stores a complete snapshot in one file. It contains records, typed fields, retained revisions, attachments, project references and opaque settings. A project binding identifies a field by record ID, field ID and kind. Renaming a field preserves its bindings. Replacing or deleting it leaves an explicit broken reference for the application to repair.
+## Integrate the scoped engine
+
+Scoped version 3 is the stable wire contract for independently locked groups, signed versions, offline merges and private catalogs. See the [engine guide](docs/scoped.md), [reusable files](vectors/scoped/README.md) and [native interface](docs/scoped.md#native-interface). Existing `scoped-experiment` builds select the same implementation. The formats have separate entry points. Opening a file never migrates it.
+
+Use a reviewed checkout and a trusted installation of libsodium with X-Wing support. From a sibling Rust project, enable the feature explicitly.
+
+```toml
+[dependencies]
+vault = { path = "../vault", features = ["scoped"] }
+```
+
+The [runnable example](examples/scoped_conformance.rs) shows how to create, save, reopen, inspect and edit an invented vault. Its adjacent identity file is test data. An application protects its accepted checkpoint separately and decides who may use or reveal a value.
 
 ## Integrate the v1 engine
 
-The default branch is `main`. Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. For a reproducible build, pin the reviewed revision in the host project. The library links the system installation of libsodium. Set `SODIUM_LIB_DIR` to use a specific library directory. The checked configuration is Apple Silicon macOS, Rust 1.99.1 and Homebrew libsodium 1.0.22 under `/opt/homebrew/lib`.
+The default branch is `main`. Check out the revision you intend to use in a directory named `vault`. From a sibling Rust project, add the package as a local Cargo dependency. For a reproducible build, pin the reviewed revision in the host project. The library links the system installation of libsodium. Set `SODIUM_LIB_DIR` to use a specific library directory. The [verification guide](docs/scoped-conformance.md) describes the desktop builds.
 
 ```toml
 [dependencies]
@@ -67,7 +81,7 @@ cargo test --frozen --release -- --test-threads=1
 cargo build --frozen --release --lib
 ```
 
-For the optional engine, see the [scoped checks](docs/scoped.md), [KeePass exchange test](docs/scoped.md#keepass-exchange) and [C and .NET probes](docs/scoped.md#native-interface).
+Run the [scoped verification suite](docs/scoped-conformance.md) for the cross-language checks, native interface, recovery and optional KeePass exchange.
 
 The default suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
 

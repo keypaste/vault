@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* Experimental ABI 1. Use invented data in a trusted process.
+/* ABI 1 for Scoped version 3. Pending security review. Use invented data in a trusted process.
  * All byte buffers are disjoint, valid for the entire call and explicitly sized.
  * Text is UTF-8 without a terminator. Use absolute paths to existing private local directories.
  * Only input bytes need to be initialized. Buffers cannot overlap, even for edits.

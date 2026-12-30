@@ -1,10 +1,16 @@
 # Security boundaries
 
-**Experimental. Use synthetic data only.** This implementation has had no independent production security assessment.
+**Use synthetic data only.** The Scoped version 3 byte contract is stable. The engine and its native interface have had no independent production security assessment. The [conformance results](docs/scoped-conformance.md) cover specific interoperating implementations and files.
 
-For scoped groups, review the [separate trust and storage boundaries](docs/scoped.md#boundaries). A record key exposes every field in that version. The host controls access to individual values.
+## Scoped groups
 
-## Trust and exposure
+- Protect trusted checkpoints, writer enrollment and recipient identities outside the object store. A valid signature on an old checkpoint cannot establish freshness. The private catalog reveals identifiers, grant counts and generations. Keep the catalog, factor material, local wrappers and publication journal out of shared storage.
+- Unlocking a group reveals its search terms. A group key can open the retained versions in that generation. A record version key exposes all fields in that revision. Releasing a key or a plaintext copy cannot be undone by locking a session. The host must enforce who may use a value and who may read it.
+- Keep backups and the means to open them separately. Rotation protects a new generation. It cannot invalidate an old copy or recover a forgotten factor. Previously authorized readers keep access to any unchanged shared groups.
+- On-demand reads leave unrelated content unchecked. Run a full inspection when checking a backup or accepting a copy. Review the [host responsibilities](docs/scoped.md#boundaries) and [interrupted write procedure](docs/scoped.md#surviving-an-interruption).
+- [X-Wing](https://doc.libsodium.org/doc/public-key_cryptography/key_encapsulation) applies to the device transfer. The index, version and transfer signatures use [Ed25519](https://doc.libsodium.org/public-key_cryptography/public-key_signatures). This format makes no claim of end-to-end post-quantum protection.
+
+## v1 snapshots
 
 - The v1 password unlocks one complete snapshot, including history, deleted values retained there, attachments and opaque settings. Anyone with it can rewrite IDs or replay an older valid file. The [synthetic fixtures](vectors/README.md) use a public test password.
 - Keep the unlocked object, passwords and all revealed values inside the trusted application. The application authenticates users, obtains approval, isolates untrusted code and decides which operation or disclosure is allowed. A successful lookup cannot establish authority.
@@ -15,6 +21,6 @@ For scoped groups, review the [separate trust and storage boundaries](docs/scope
 
 ## Review before deployment
 
-Record the exact revision, dependency lockfile, toolchain, target OS, filesystem and loaded native library. Run the [verification suite](README.md#verify) with synthetic inputs. Check the [encryption profile](FORMAT.md), input limits, failure handling, buffer lifetimes, history and reference preservation, and the files surviving a refused or interrupted write.
+Record the exact revision, dependency lockfile, toolchain, target OS, filesystem and loaded native library. Run the [verification suite](README.md#verify) with synthetic inputs. Obtain an independent assessment of the applicable [scoped](docs/scoped-format.md) or [snapshot](FORMAT.md) protocol and implementation. Include enrollment, cryptographic library integration, input limits, failure handling, buffer lifetimes, history and reference preservation, and the files surviving a refused or interrupted write. Recheck fixes on the intended build.
 
 Review the actual host separately, including its language boundary, approval flow, plaintext handling, backup retention and recovery procedures. Track untested conditions and reproducible failures alongside successful retests.

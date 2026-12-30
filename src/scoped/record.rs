@@ -394,6 +394,7 @@ impl Record {
         Ok(())
     }
 
+    /// Explicit replacement clears the supplier and reference even when the bytes match.
     pub fn set_value(&mut self, field: Id, value: &[u8]) -> Result<()> {
         if !self.values_fit(Some(field), value.len()) {
             return Err(UNSUPPORTED);
