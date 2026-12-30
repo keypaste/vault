@@ -81,7 +81,7 @@ cargo test --frozen --release -- --test-threads=1
 cargo build --frozen --release --lib
 ```
 
-Run the [scoped verification suite](docs/scoped-conformance.md) for the cross-language checks, native interface, recovery and optional KeePass exchange.
+Run the [scoped verification suite](docs/scoped-conformance.md) for the cross-language checks, native interface, recovery and optional KeePass exchange. See [platform coverage](docs/scoped-conformance.md#platform-coverage) for what ran natively, under emulation or only as a build.
 
 The default suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
 

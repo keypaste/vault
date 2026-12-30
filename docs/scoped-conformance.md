@@ -19,9 +19,9 @@ The Python checker expects the documented fixture contents. It covers a subset o
 
 ## Running the checks
 
-From the repository root use a Rust toolchain with Clippy and rustfmt, Python 3.9 or newer and a trusted shared libsodium build with X-Wing. The native probes also need a C11 compiler and .NET 10. The [workflow](../.github/workflows/conformance.yml) supplies pinned libsodium 1.0.23 archives and records the compiler and SDK versions. It runs on Ubuntu 24.04, macOS 15 and Windows Server 2025.
+From the repository root use a Rust toolchain with Clippy and rustfmt, Python 3.9 or newer and a trusted shared libsodium build with X-Wing. The native probes also need a C11 compiler and .NET 10. The [workflow](../.github/workflows/conformance.yml) supplies pinned libsodium 1.0.23 archives and records the compiler and SDK versions.
 
-Set `SODIUM_LIB_DIR` to the library directory for Rust if needed and `SODIUM_LIBRARY` to the absolute shared library path for Python. Ensure the runtime loader finds the same build. On Windows use the x64 MSVC import library, place the DLL directory on `PATH`, use `python` for Python 3 and append `.exe` to the example path below. The Windows C probe uses Clang. The commands assume Cargo's default target directory. Fetch locked dependencies once with `cargo fetch --locked` if the cache is empty.
+Set `SODIUM_LIB_DIR` to the library directory for Rust if needed and `SODIUM_LIBRARY` to the absolute shared library path for Python. Ensure the runtime loader finds the same build. On Windows use the matching x64 or ARM64 MSVC import library, place the DLL directory on `PATH`, use `python` for Python 3 and append `.exe` to the example path below. The Windows C probe uses Clang. The commands assume Cargo's default target directory. Fetch locked dependencies once with `cargo fetch --locked` if the cache is empty.
 
 ```sh
 cargo fmt --all -- --check
@@ -33,7 +33,21 @@ cargo test --frozen --release --workspace --all-features -- --test-threads=1
 python3 -I -B bindings/c/tests/check.py --release
 ```
 
-The [hosted checks](https://github.com/keypaste/vault/actions/workflows/conformance.yml) also build the legacy feature alias, check documentation and lint the default setup. Linux runs the default v1 suite and actual KeePassXC exchange. Match the checked commit to the revision you intend to use. A later run on a different commit cannot verify that revision.
+The [hosted checks](https://github.com/keypaste/vault/actions/workflows/conformance.yml) also build the legacy feature alias, check documentation and lint the default setup. Linux x86-64 runs the default v1 suite and actual KeePassXC exchange. Match the checked commit to the revision you intend to use. A later run on a different commit cannot verify that revision.
+
+### Platform coverage
+
+Run the workflow manually for the commit under review or push the test branch listed in the workflow. Require a successful job for each target you claim. A missing or skipped job gives no evidence for that target.
+
+| Job | Targets | What a passing run demonstrates |
+| --- | --- | --- |
+| Native | Ubuntu 24.04 and macOS 15 on x86-64 and ARM64, Windows Server 2025 on x86-64 and Windows 11 on ARM64 | The desktop suite above runs on each architecture. The runner, Python process and Rust binary must agree on the architecture. |
+| Receive | Each native desktop reads files from the other five | Thirty directed exchanges of both formats across operating systems and processors |
+| Emulate | Linux i686 and ARMv7 at 32 bits, RISC-V 64 and big-endian s390x at 64 bits | QEMU executes the target Rust binaries and libsodium. The v1 vector and host tests run. The guest opens the fixed Scoped 3 sample, creates a vault and edits it. Host Python verifies the results. The Linux kernel and filesystem belong to the host. |
+| Link | Android ARM64, ARMv7, x86-64 and x86 at API 24. iOS ARM64 device and ARM64 and x86-64 simulator targets | The target library links with libsodium and exports `vlt_open`. No application or device runs. |
+| Compile | FreeBSD x86-64, ARM64 and i686 | The Rust library with `scoped` builds. Native linkage and runtime behavior remain untested. |
+
+The [desktop exchange](../tools/check_portability.py) uploads only invented files for one day. Each sender replaces a binary attachment in the [v1 vector](../vectors/README.md) and creates a fresh Scoped 3 vault. Each recipient restores the earlier v1 attachment in memory and edits a copy of the Scoped 3 vault. Python verifies the new revision, both earlier revisions, files and backup address. A fresh Rust process reopens the backup with the sender's original checkpoint. Test identities travel alongside the examples solely for this check. An application must protect its accepted checkpoints separately.
 
 ### Testing another implementation
 
@@ -52,6 +66,10 @@ Success exits zero with empty standard error. For this adapter, failure exits on
 
 ## Recovery
 
-The [interruption test](../src/scoped/crash.rs) stops a child writer at each of 42 publication points across an attachment, record, index, catalog, host journal, backup and head. It also runs an uninterrupted control. Unix uses SIGKILL. Windows exits without running Rust destructors. The parent checks that the observed head, journal and backup agree and that the exact saved state reopens. A separate reader starts after removal of the source store to check the portable copy.
+The [interruption tests](../src/scoped/crash.rs) stop a child writer at each of 42 points during a save and six points during a password change across two groups. Each operation has an uninterrupted control. Unix uses SIGKILL. Windows exits without running Rust destructors. The parent reopens the published state and backup against the expected checkpoints. For rotation it checks the group generations, which password works, retained revisions and file bytes. A separate reader opens a portable copy after removal of the source store.
 
-These tests cover process interruption on the tested local filesystems. They cannot simulate power loss, prove hardware flush behavior, verify a real hardware token or establish the safety of an application's protected checkpoint storage. The reversing hardware callback is a public test double. See [review before deployment](../SECURITY.md#review-before-deployment) for the remaining work.
+The [directory tests](../src/scoped/owned/reliability.rs) inject write refusals, read errors and short reads at the store interface. They check that the original stays usable and the same edit can be retried. A lost reply before or after publication must block another save until the engine confirms which exact checkpoint is on disk.
+
+Two editors also stage competing changes to the same field and file. Only one may publish. After both sessions close, the test reconstructs the refused proposal in an isolated store from its independently retained checkpoint and the still-present encrypted objects. The merge must report both revisions and preserve them after explicit resolution. This depends on retaining the journal, common base and staged objects. The engine does not automatically save or recover discarded drafts.
+
+These tests cover process interruption on the tested local filesystems. They cannot simulate power loss or an actual full disk, prove hardware flush behavior, verify a real hardware token or establish the safety of an application's protected checkpoint storage. The reversing hardware callback is a public test double. See [review before deployment](../SECURITY.md#review-before-deployment) for the remaining work.

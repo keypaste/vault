@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{env, ffi::OsStr, fs, io::Read, path::Path, process::ExitCode};
 use vault::{
-    IO, Result,
+    Edit, IO, Result, Vault,
     scoped::{
         Checkpoint, DirectoryStore, Disclosure, Factors, FieldInfo, FieldType, Group, GroupKey,
         Hardware, Id, ItemKind, Metadata, OwnedVault, PersonalKey, Record, Search, SigningKey,
@@ -293,6 +293,31 @@ fn read(dir: &Path, action: Action<'_>, factors: &Factors<'_>) -> Result<()> {
     Ok(())
 }
 
+// Exchange a fresh v1 edit and restore the revision from the public vector.
+fn v1(path: &Path, output: Option<&Path>) -> Result<()> {
+    const ITEM: &str = "11111111111111111111111111111111";
+    const OLD: &str = "22222222222222222222222222222222";
+    const FILE: &str = "33333333333333333333333333333333";
+    if let Some(out) = output {
+        let mut vault = Vault::open(path, b"public-test-only-vault-01")?;
+        let target = vault.target(ITEM)?;
+        vault.edit(&target, FILE, Edit::File(SAMPLE))?;
+        vault.save_as(out, PASSWORD)
+    } else {
+        let mut vault = Vault::open(path, PASSWORD)?;
+        let target = vault.target(ITEM)?;
+        if vault.attachment_bytes(&target, FILE)?.expose() != SAMPLE {
+            return Err("wrong_v1_edit");
+        }
+        let selected = vault.review(&target, OLD)?;
+        vault.restore(&selected)?;
+        if vault.attachment_bytes(&vault.target(ITEM)?, FILE)?.expose() != [0, 255] {
+            return Err("wrong_v1_history");
+        }
+        Ok(())
+    }
+}
+
 fn run() -> Result<()> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     let (args, factors) = match args.as_slice() {
@@ -302,6 +327,22 @@ fn run() -> Result<()> {
         args => (args, Factors::password(PASSWORD)),
     };
     match args {
+        [action] if action == "platform" => {
+            let endian = if cfg!(target_endian = "big") {
+                "big"
+            } else {
+                "little"
+            };
+            println!(
+                "{}-{}-{}-{endian}",
+                env::consts::OS,
+                env::consts::ARCH,
+                usize::BITS
+            );
+            Ok(())
+        }
+        [action, src, out] if action == "edit-v1" => v1(Path::new(src), Some(Path::new(out))),
+        [action, path] if action == "check-v1" => v1(Path::new(path), None),
         [action, dir] if action == "write" => write(Path::new(dir), SAMPLE, &factors),
         [action, dir] if action == "check" => read(Path::new(dir), Action::Check(SAMPLE), &factors),
         [action, dir] if action == "write-multipart" => {
@@ -316,7 +357,7 @@ fn run() -> Result<()> {
             read(Path::new(dir), Action::Edit(Path::new(out)), &factors)
         }
         _ => Err(
-            "usage: scoped_conformance write|check DIR [MASK] | write-multipart|check-multipart|transfer|validate DIR | edit IN OUT",
+            "usage: scoped_conformance platform | edit-v1 IN OUT | check-v1 FILE | write|check DIR [MASK] | write-multipart|check-multipart|transfer|validate DIR | edit IN OUT",
         ),
     }
 }

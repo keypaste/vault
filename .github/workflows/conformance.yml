@@ -3,82 +3,36 @@ name: Scoped format conformance
 on:
   workflow_dispatch:
   push:
-    branches: [format-conformance]
+    branches: [format-conformance, platform-reliability]
 
 permissions:
   contents: read
 
+env:
+  RUSTDOCFLAGS: -Dwarnings
+  CARGO_TERM_COLOR: never
+  SODIUM_RELEASE: https://github.com/jedisct1/libsodium/releases/download/1.0.23-RELEASE
+
 jobs:
   desktop:
-    name: Check on ${{ matrix.os }}
+    name: Native ${{ matrix.target }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 16
+    timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
-    env:
-      RUSTDOCFLAGS: -Dwarnings
-      CARGO_TERM_COLOR: never
-      SODIUM_RELEASE: https://github.com/jedisct1/libsodium/releases/download/1.0.23-RELEASE
+      matrix: &desktops
+        include:
+          - {os: ubuntu-24.04, target: linux-x86_64}
+          - {os: ubuntu-24.04-arm, target: linux-aarch64}
+          - {os: macos-15-intel, target: macos-x86_64}
+          - {os: macos-15, target: macos-aarch64}
+          - {os: windows-2025, target: windows-x86_64}
+          - {os: windows-11-arm, target: windows-aarch64}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build pinned libsodium for Unix
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --fail --silent --show-error --location --retry 2 --proto '=https' \
-            "$SODIUM_RELEASE/libsodium-1.0.23.tar.gz" -o sodium.tar.gz
-          echo '7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4  sodium.tar.gz' | shasum -a 256 -c -
-          mkdir source
-          tar -xf sodium.tar.gz -C source --strip-components=1
-          cd source
-          ./configure --quiet --prefix="$RUNNER_TEMP/sodium" --disable-static
-          make -s -j 3
-          make -s install
-          lib="$RUNNER_TEMP/sodium/lib"
-          echo "SODIUM_LIB_DIR=$lib" >> "$GITHUB_ENV"
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            echo "SODIUM_LIBRARY=$lib/libsodium.dylib" >> "$GITHUB_ENV"
-          else
-            echo "LD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
-            echo "SODIUM_LIBRARY=$lib/libsodium.so" >> "$GITHUB_ENV"
-          fi
-      - name: Install pinned libsodium for Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'sodium.zip'
-          Invoke-WebRequest "$env:SODIUM_RELEASE/libsodium-1.0.23-msvc.zip" -OutFile $archive
-          $expected = '99500269599821142ec2391ee5b455c3b2a376b22a8230a5ba7e0da5443e5669'
-          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $expected) { throw 'Unexpected archive digest' }
-          $root = Join-Path $env:RUNNER_TEMP 'sodium'
-          Expand-Archive -LiteralPath $archive -DestinationPath $root
-          $dll = @(Get-ChildItem $root -Filter libsodium.dll -File -Recurse |
-            Where-Object { $_.FullName -match '\\x64\\Release\\v143\\dynamic\\libsodium\.dll$' })
-          if ($dll.Count -ne 1) { throw 'Expected one x64 Visual Studio 2022 release DLL' }
-          $dir = $dll[0].DirectoryName
-          Get-Item (Join-Path $dir 'libsodium.lib') -ErrorAction Stop
-          "SODIUM_LIB_DIR=$dir" >> $env:GITHUB_ENV
-          "SODIUM_LIBRARY=$($dll[0].FullName)" >> $env:GITHUB_ENV
-          $dir >> $env:GITHUB_PATH
-      - name: Record environment and fetch locked dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustc --version --verbose
-          cargo --version
-          dotnet --list-sdks
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            echo "PYTHON=python" >> "$GITHUB_ENV"
-          else
-            echo "PYTHON=python3" >> "$GITHUB_ENV"
-          fi
-          cargo fetch --locked
+      - uses: ./.github/actions/desktop
       - name: Build and lint default and scoped engines
         shell: bash
         run: |
@@ -92,8 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          exe=target/release/examples/scoped_conformance
-          if [[ "$RUNNER_OS" == "Windows" ]]; then exe="$exe.exe"; fi
+          exe="target/release/examples/$EXE"
           "$PYTHON" -I -B tools/check_scoped.py "$exe"
           "$PYTHON" -I -B tools/scoped_transfer.py "$exe"
       - name: Run Rust tests including process interruption and restart
@@ -106,7 +59,7 @@ jobs:
         shell: bash
         run: '"$PYTHON" -I -B bindings/c/tests/check.py --release'
       - name: Check default v1 and the optional KeePassXC exchange
-        if: runner.os == 'Linux'
+        if: matrix.target == 'linux-x86_64'
         shell: bash
         run: |
           set -euo pipefail
@@ -115,3 +68,128 @@ jobs:
           sudo apt-get install -y --no-install-recommends keepassxc
           cargo build --frozen --release --features keepass-exchange --example scoped_exchange
           KEEPASSXC_CLI="$(command -v keepassxc-cli)" python3 -I -B tools/check_scoped_exchange.py target/release/examples/scoped_exchange
+      - name: Create fresh public v1 and Scoped 3 vaults
+        shell: bash
+        run: |
+          "$PYTHON" -I -B tools/check_portability.py publish "target/release/examples/$EXE" \
+            "${{ matrix.target }}" "$RUNNER_TEMP/outgoing"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vault-${{ matrix.target }}
+          path: ${{ runner.temp }}/outgoing
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+  exchange:
+    name: Receive on ${{ matrix.target }}
+    needs: desktop
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix: *desktops
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/desktop
+      - name: Build a fresh reader
+        run: cargo build --frozen --features scoped --example scoped_conformance
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vault-*
+          path: ${{ runner.temp }}/incoming
+          merge-multiple: false
+          digest-mismatch: error
+      - name: Verify vaults from the five other desktops
+        shell: bash
+        run: |
+          "$PYTHON" -I -B tools/check_portability.py receive "target/debug/examples/$EXE" \
+            "${{ matrix.target }}" "$RUNNER_TEMP/incoming"
+
+  emulated:
+    name: Emulate ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: i686-unknown-linux-gnu
+            cross: i686-linux-gnu
+            packages: i386
+            cpu: i386
+            expected: linux-x86-32-little
+          - target: armv7-unknown-linux-gnueabihf
+            cross: arm-linux-gnueabihf
+            packages: armhf
+            cpu: arm
+            expected: linux-arm-32-little
+          - target: riscv64gc-unknown-linux-gnu
+            cross: riscv64-linux-gnu
+            packages: riscv64
+            cpu: riscv64
+            expected: linux-riscv64-64-little
+          - target: s390x-unknown-linux-gnu
+            cross: s390x-linux-gnu
+            packages: s390x
+            cpu: s390x
+            expected: linux-s390x-64-big
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install emulator, cross toolchain and host library for the Python reader
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user libsodium23 \
+            gcc-${{ matrix.cross }} libc6-dev-${{ matrix.packages }}-cross
+      - name: Build pinned guest libsodium
+        run: CC=${{ matrix.cross }}-gcc bash .github/scripts/build-sodium.sh ${{ matrix.cross }}
+      - name: Run v1 and Scoped 3 on the guest CPU
+        run: |
+          bash .github/scripts/check-guest.sh ${{ matrix.target }} ${{ matrix.cross }} \
+            ${{ matrix.cpu }} ${{ matrix.expected }}
+
+  mobile:
+    name: Link ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: aarch64-linux-android}
+          - {os: ubuntu-24.04, target: armv7-linux-androideabi}
+          - {os: ubuntu-24.04, target: x86_64-linux-android}
+          - {os: ubuntu-24.04, target: i686-linux-android}
+          - {os: macos-15, target: aarch64-apple-ios}
+          - {os: macos-15, target: aarch64-apple-ios-sim}
+          - {os: macos-15, target: x86_64-apple-ios}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Link the C interface and verify its exported open function
+        run: bash .github/scripts/link-mobile.sh ${{ matrix.target }}
+
+  freebsd:
+    name: Compile FreeBSD libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Rust libraries without a FreeBSD linker or runtime
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          for cpu in x86_64 aarch64 i686; do
+            target="$cpu-unknown-freebsd"
+            rustup target add "$target"
+            cargo build --frozen --lib --features scoped --target "$target"
+            test -s "target/$target/debug/libvault.rlib"
+          done
