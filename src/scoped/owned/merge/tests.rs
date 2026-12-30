@@ -172,3 +172,48 @@ fn a_late_missing_file_blocks_the_whole_publication() -> Result<()> {
     assert_eq!(calls.get(), 1);
     Ok(())
 }
+
+#[test]
+fn a_portable_merge_can_rejoin_through_its_retained_second_parent() -> Result<()> {
+    let factors = Factors::password(b"synthetic");
+    let owner = Id::random()?;
+    let vault = Id::random()?;
+    let left = Memory::default();
+    let right = Memory::default();
+    let (mut local, shared) = OwnedVault::create(&left, owner, vault, &factors)?;
+    let base = local.publish()?;
+    local.copy_to(&right, &factors)?;
+    let mut peer = OwnedVault::open(&right, owner, vault, base)?;
+    let (signer, mut local_groups) = local.unlock(&factors, &[shared])?;
+    let (writer, mut peer_groups) = peer.unlock(&factors, &[shared])?;
+    let first = Record::new(Search::new("from left"))?;
+    let second = Record::new(Search::new("from right"))?;
+    let later = Record::new(Search::new("later"))?;
+    local_groups[0].put(&local, &signer, &first)?;
+    local.save(&mut local_groups[0], &signer)?;
+    let left_parent = local_groups[0].checkpoint().unwrap().address();
+    peer_groups[0].put(&peer, &writer, &second)?;
+    let common = peer.save(&mut peer_groups[0], &writer)?;
+    local.merge_saved(&factors, base, &peer)?;
+
+    // Only the peer retains an index on the path to the next common base.
+    let compact = Memory::default();
+    let pin = local.copy_to(&compact, &factors)?;
+    assert_eq!(compact.get(&left_parent), Err(IO));
+    assert_eq!(right.get(&left_parent), Err(IO));
+    peer_groups[0].put(&peer, &writer, &later)?;
+    let peer_pin = peer.save(&mut peer_groups[0], &writer)?;
+    let mut snapshot = OwnedVault::open(&compact, owner, vault, pin)?;
+    let incoming = OwnedVault::open(&right, owner, vault, peer_pin)?;
+    let result = snapshot.merge_saved(&factors, common, &incoming)?;
+    assert_eq!(incoming.current()?, peer_pin);
+    assert_eq!(compact.get(&left_parent), Err(IO));
+    let reopened = OwnedVault::open(&compact, owner, vault, result.checkpoint)?;
+    let (_, groups) = reopened.unlock(&factors, &[shared])?;
+    assert!(groups[0].conflicts(&reopened)?.is_empty());
+    assert_eq!(groups[0].records(&reopened, false)?.len(), 3);
+    for row in [first, second, later] {
+        assert!(groups[0].read(&reopened, row.id())?.search() == row.search());
+    }
+    Ok(())
+}

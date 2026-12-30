@@ -42,34 +42,30 @@ struct Combined<'a> {
     checked: RefCell<HashSet<Bytes<32>>>,
 }
 
-impl Combined<'_> {
-    fn retain(&self, address: Bytes<32>) -> Result<()> {
-        let mut set = self.checked.borrow_mut();
-        if set.insert(address) && set.len() > MAX_OBJECTS {
-            return Err(UNSUPPORTED);
-        }
-        Ok(())
-    }
-}
-
 impl Store for Combined<'_> {
     fn head(&self, id: &str) -> Result<Option<String>> {
         self.local.head(id)
     }
     fn get(&self, id: &str) -> Result<Vec<u8>> {
         let address = Bytes::parse(id)?;
-        self.retain(address)?;
-        match self.local.get(id) {
+        let mut checked = self.checked.borrow_mut();
+        if checked.len() >= MAX_OBJECTS && !checked.contains(&address) {
+            return Err(UNSUPPORTED);
+        }
+        let bytes = match self.local.get(id) {
             Err(IO) => {
                 let bytes = self.peer.get(id)?;
                 if crypto::sha256(&bytes)? != address.0 {
                     return Err(INVALID);
                 }
                 version::stage(self.local, &bytes)?;
-                Ok(bytes)
+                bytes
             }
-            result => result,
-        }
+            result => result?,
+        };
+        // An absent side of a merge is optional when the other path reaches the base.
+        checked.insert(address);
+        Ok(bytes)
     }
     fn put(&self, _: &str, _: &[u8]) -> Result<()> {
         Err(INVALID)
@@ -184,8 +180,8 @@ impl Group {
         self.resolve_retiring(store, signer, reviewed, choice, &[])
     }
 
-    /// Retire exactly the ambiguous external field IDs on the chosen version.
-    /// The caller must review each ID. Never silently transfer its meaning.
+    /// Retire exactly the ambiguous external field IDs across all reviewed tips.
+    /// IDs already retired on the chosen version stay retired without a new request.
     pub fn resolve_retiring(
         &mut self,
         store: &dyn Store,
@@ -235,8 +231,8 @@ impl Group {
         if requested.len() != retire.len() {
             return Err(INVALID);
         }
-        let mut additional = std::collections::BTreeSet::new();
-        let mut clear = std::collections::BTreeMap::new();
+        let mut additional = std::collections::BTreeMap::new();
+        let mut conflicts = std::collections::BTreeMap::new();
         {
             let existing = row
                 .imported_ids()
@@ -244,22 +240,31 @@ impl Group {
             for (key, prior) in external.iter() {
                 match existing.get(key.as_str()) {
                     Some(Some(active)) if Some(active.bytes()) != prior.as_ref() => {
-                        clear.insert(key.as_str(), *active);
+                        conflicts.insert(key.as_str(), Some(*active));
                     }
                     None => {
-                        additional.insert(key.as_str());
+                        // An omitted ID can still have competing meanings on the other tips.
+                        let first = additional.entry(key.as_str()).or_insert(prior);
+                        if *first != prior {
+                            conflicts.insert(key.as_str(), None);
+                        }
+                        if additional.len() > super::metadata::MAX_RETIRED {
+                            return Err(UNSUPPORTED);
+                        }
                     }
                     _ => (),
                 }
             }
         }
-        for (name, field) in clear {
+        for (name, field) in conflicts {
             if !requested.remove(name) {
                 return Err("external_id_conflict");
             }
-            let mut info = row.field_info(field)?.clone();
-            info.external_id = None;
-            row.set_field_info(field, info)?;
+            if let Some(field) = field {
+                let mut info = row.field_info(field)?.clone();
+                zeroize::Zeroize::zeroize(&mut info.external_id);
+                row.set_field_info(field, info)?;
+            }
         }
         if !requested.is_empty() {
             return Err(INVALID);
@@ -269,7 +274,7 @@ impl Group {
             return Err(UNSUPPORTED);
         }
         meta.retired_ids
-            .extend(additional.into_iter().map(str::to_owned));
+            .extend(additional.into_keys().map(str::to_owned));
         for name in aliases.iter() {
             if !meta.former_names.contains(name) {
                 meta.former_names.push(name.clone());

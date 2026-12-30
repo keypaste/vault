@@ -471,6 +471,82 @@ fn stored_links_report_a_replacement_and_trashed_target_without_rebinding() -> R
 }
 
 #[test]
+fn ambiguous_ids_on_two_unchosen_tips_require_exact_consent() -> Result<()> {
+    let original = Memory::default();
+    let (key, writers, signer) = keys()?;
+    let mut group = Group::new(key.clone(), writers.clone());
+    let mut row = Record::new(Search::new("example"))?;
+    let shared = row.add_field("shared", b"base")?;
+    let reserved = row.add_field("reserved", b"base")?;
+    group.put(&original, &signer, &row)?;
+    let base = group.save(&original, &signer)?;
+    let store = duplicate(&original);
+    let mut chosen = group.read(&store, row.id())?;
+    chosen.set_value(shared, b"chosen")?;
+    let mut metadata = chosen.metadata().clone();
+    metadata.retired_ids.push("reserved".to_owned());
+    chosen.set_metadata(metadata)?;
+    let choice = group.put(&store, &signer, &chosen)?;
+    group.save(&store, &signer)?;
+
+    for label in ["first", "second"] {
+        let peer = duplicate(&original);
+        let mut other = Group::open(&peer, key.clone(), writers.clone(), base)?;
+        let mut prior = other.read(&peer, row.id())?;
+        let distinct = prior.add_field(label, b"")?;
+        let mixed = prior.add_field("mixed", b"")?;
+        for (field, name) in [
+            (distinct, "ambiguous"),
+            (shared, "same"),
+            (reserved, "reserved"),
+            (mixed, "mixed"),
+        ] {
+            let mut info = FieldInfo::new(FieldType::Text);
+            info.external_id = Some(name.to_owned());
+            prior.set_field_info(field, info)?;
+        }
+        if label == "second" {
+            prior.remove_field(mixed)?;
+        }
+        other.put(&peer, &signer, &prior)?;
+        let incoming = other.save(&peer, &signer)?;
+        group.merge_saved(&store, base, &peer, incoming)?;
+        group.save(&store, &signer)?;
+    }
+
+    let review = group.conflicts(&store)?[0].clone();
+    assert_eq!(review.revisions.len(), 3);
+    assert_eq!(
+        group.resolve_conflict(&store, &signer, &review, choice),
+        Err("external_id_conflict")
+    );
+    for only in ["ambiguous", "mixed"] {
+        assert_eq!(
+            group.resolve_retiring(&store, &signer, &review, choice, &[only]),
+            Err("external_id_conflict")
+        );
+    }
+    for extra in ["ambiguous", "same", "reserved"] {
+        let retire = ["ambiguous", "mixed", extra];
+        assert_eq!(
+            group.resolve_retiring(&store, &signer, &review, choice, &retire),
+            Err(crate::INVALID)
+        );
+    }
+    assert!(!group.is_dirty());
+    group.resolve_retiring(&store, &signer, &review, choice, &["mixed", "ambiguous"])?;
+    let pin = group.save(&store, &signer)?;
+    let resolved = Group::open(&store, key, writers, pin)?;
+    let row = resolved.read(&store, row.id())?;
+    assert_eq!(row.value(shared)?, b"chosen");
+    assert_eq!(
+        row.metadata().retired_ids,
+        ["reserved", "ambiguous", "mixed", "same"]
+    );
+    Ok(())
+}
+
+#[test]
 fn full_rotation_keeps_unresolved_history_and_ambiguous_ids_require_retirement() -> Result<()> {
     let store = Memory::default();
     let (key, writers, signer) = keys()?;
