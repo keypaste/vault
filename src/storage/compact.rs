@@ -1,0 +1,125 @@
+//! Synthetic-only experiment. Compact files have their own authenticated header.
+//!
+//! Compression can expose relationships between values through the file length.
+//! The compressor's internal buffers are outside the engine's clearing guarantees.
+//! Initial IDs in newly created compact records are predictable from the owner ID.
+//! They identify objects and grant no authority.
+
+mod codec;
+mod projection;
+
+use std::path::Path;
+
+use crate::batch::{BatchResult, NewField};
+use crate::crypto::{self, Writer};
+use crate::history::HistoricalRevision;
+use crate::{Edit, FieldInfo, FieldValue, INVALID, Inspection, Result, Target, Vault, model};
+
+const PREFIX: &[u8; 8] = b"VLTCPX\x01\x01";
+const ID_LENGTH: usize = 32;
+
+// Slot zero names the first revision. Initial fields use slots 1 through 256.
+fn initial_id(owner: &str, slot: usize) -> Result<String> {
+    if owner.len() != ID_LENGTH {
+        return Err(INVALID);
+    }
+    let mut id = crypto::fingerprint(format!("VLTCPX/1/{owner}/{slot}").as_bytes())?;
+    id.truncate(ID_LENGTH);
+    Ok(id)
+}
+
+/// A compact draft can publish only through the compact writer.
+pub struct CompactVault {
+    inner: Vault,
+    // Converted snapshots need no slot calculations until a native record is added.
+    derived: bool,
+}
+
+impl CompactVault {
+    /// Start a new empty compact draft with a random vault ID.
+    pub fn new() -> Result<Self> {
+        Vault::new().map(Self::convert)
+    }
+
+    /// Consume a v1 draft without altering its records, IDs or references.
+    pub fn convert(vault: Vault) -> Self {
+        Self {
+            inner: vault,
+            derived: false,
+        }
+    }
+
+    /// Authenticate an experimental compact file and validate the complete expanded snapshot.
+    pub fn open(path: &Path, password: &[u8]) -> Result<Self> {
+        crypto::init()?;
+        let (body, ()) = super::authenticate(path, PREFIX, password, |_| Ok(()))?;
+        codec::decode(body)
+    }
+
+    /// Save a fresh compact file. Existing IDs and all references survive conversion exactly.
+    pub fn save_as(&self, path: &Path, password: &[u8]) -> Result<()> {
+        if path.as_os_str().is_empty() {
+            return Err("output_exists");
+        }
+        #[cfg(windows)]
+        let path = &crate::platform::local_path(path)?;
+        super::check_destination(path)?;
+        let doc = &self.inner.snapshot.vault;
+        model::validate(doc)?;
+        let expanded = self.inner.snapshot.compact_size()?;
+        let writer = Writer::fresh(PREFIX, password)?;
+        let body = codec::encode(doc, expanded, self.derived)?;
+        let sealed = writer.seal(&body)?;
+        super::publish(path, sealed, &body)
+    }
+
+    /// Create one record with a random owner and reconstructible initial IDs.
+    /// Subsequent edits use the ordinary independent ID generators.
+    pub fn create_record_with_fields(
+        &mut self,
+        title: &str,
+        fields: &[NewField<'_>],
+    ) -> Result<BatchResult> {
+        let result = self
+            .inner
+            .create_record_with_ids(title, fields, initial_id)?;
+        self.derived = true;
+        Ok(result)
+    }
+
+    /// Borrow the same metadata available to a v1 reader.
+    pub fn inspect(&self) -> Inspection<'_> {
+        self.inner.inspect()
+    }
+
+    /// Select a record by its unique current title.
+    pub fn record_by_title<'a>(
+        &'a self,
+        title: &str,
+    ) -> Result<(Target, impl Iterator<Item = FieldInfo<'a>> + use<'a>)> {
+        self.inner.record_by_title(title)
+    }
+
+    /// Select a record's current revision by its owner ID.
+    pub fn target(&self, owner: &str) -> Result<Target> {
+        self.inner.target(owner)
+    }
+
+    /// Borrow a current field value from the selected revision.
+    pub fn field_value(&self, target: &Target, field_id: &str) -> Result<FieldValue<'_>> {
+        self.inner.field_value(target, field_id)
+    }
+
+    /// Borrow a retained revision by its ID in the selected record.
+    pub fn historical(&self, target: &Target, id: &str) -> Result<HistoricalRevision<'_>> {
+        self.inner.historical(target, id)
+    }
+
+    /// Apply the ordinary edit and retain the displaced revision.
+    pub fn edit(&mut self, target: &Target, id: &str, action: Edit<'_>) -> Result<()> {
+        self.inner.edit(target, id, action)
+    }
+}
+
+#[cfg(test)]
+mod tests;

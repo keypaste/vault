@@ -50,6 +50,7 @@ fn stage<'a>(
     record: &'a Record,
     edits: impl Iterator<Item = FieldEdit<'a>>,
     base_size: usize,
+    field_id: impl Fn(usize) -> Result<String>,
 ) -> Result<(Vec<Field>, Vec<String>)> {
     let mut fields: Vec<_> = record
         .current
@@ -64,7 +65,7 @@ fn stage<'a>(
         .collect();
     let mut new_ids = Vec::new();
     let mut fresh_id = || {
-        let id = identifier();
+        let id = field_id(new_ids.len())?;
         check_replacement(record, projects, &id)?;
         if new_ids.contains(&id) {
             return Err("reused_identity");
@@ -138,12 +139,24 @@ impl Vault {
         title: &str,
         fields: &[NewField<'_>],
     ) -> Result<BatchResult> {
+        self.create_record_with_ids(title, fields, |_, _| Ok(identifier()))
+    }
+
+    // The initial revision uses slot zero. Staged fields follow in creation order.
+    pub(crate) fn create_record_with_ids(
+        &mut self,
+        title: &str,
+        fields: &[NewField<'_>],
+        initial: impl Fn(&str, usize) -> Result<String>,
+    ) -> Result<BatchResult> {
         let doc = &self.snapshot.vault;
-        let (mut record, target) = new_record(doc, title)?;
+        let (mut record, target) = new_record(doc, title, |owner| initial(owner, 0))?;
         let base = self.snapshot.compact_size()? + usize::from(!doc.records.is_empty());
         let edits = fields.iter().copied().map(FieldEdit::Add);
         // new_record already excluded every owner reserved by a project binding.
-        let (fields, new_ids) = stage(&[], &record, edits, base)?;
+        let (fields, new_ids) = stage(&[], &record, edits, base, |index| {
+            initial(&record.id, index + 1)
+        })?;
         record.current.fields = fields;
         let bytes = base + encoded_size(&record)?;
         check_length(bytes)?;
@@ -164,7 +177,9 @@ impl Vault {
         let mut next = next_revision_header(record, &record.current)?;
         // The displaced current already counts once. Moving it into nonempty history adds a comma.
         let base = self.snapshot.compact_size()? + usize::from(!record.history.is_empty());
-        let (fields, new_ids) = stage(&doc.projects, record, edits.iter().copied(), base)?;
+        let (fields, new_ids) = stage(&doc.projects, record, edits.iter().copied(), base, |_| {
+            Ok(identifier())
+        })?;
         next.fields = fields;
         let bytes = base + encoded_size(&next)?;
         check_length(bytes)?;

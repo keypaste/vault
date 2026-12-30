@@ -9,6 +9,7 @@
 - File names, sizes and envelope versions are visible. Inspection exposes metadata, including labels and history. Keep sensitive content out of names. The engine clears selected buffers. Temporary copies, host allocations, crash reports and logs need separate handling.
 - Apply disclosure rules to historical values and attachments as well as current ones. [Removing history](docs/history.md) changes the draft. Earlier files, backups and other sessions can still hold removed data, even after saving or changing the password.
 - A restore receipt identifies content and can be forged by someone with its password. The host must obtain approval for the exact operation and selection.
+- The optional [compact experiment](docs/compact.md#files-and-trust) adds compression and predictable initial IDs for new records. Review its length exposure and buffer lifetimes separately.
 - Use a trusted private local directory and a trusted installation of libsodium. Follow the [filesystem requirements](docs/recovery.md#filesystem-requirements) for your platform. Windows files inherit directory access controls. Other writers, a compromised account, untrusted directories and network filesystems fall outside the cooperative save guarantees.
 - [Offline merge](docs/sync.md) requires the actual shared base. Authenticate all three copies and keep the base and both inputs until the result has been reviewed, saved and accepted by both sides. An unlocked merge holds multiple snapshots in memory. Protect conflict metadata and each copy accordingly.
 

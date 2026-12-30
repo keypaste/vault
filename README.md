@@ -94,6 +94,8 @@ The [merge example](examples/merge.rs) combines separate development and product
 
 Run `cargo bench --frozen --bench lookup` to compare direct and indexed reads. Include construction time and additional memory when deciding whether to build an index. For end-to-end reads and edits, see the [KeePassXC comparison](docs/performance.md).
 
+The optional [compact file experiment](docs/compact.md) measures conversion of existing files and creation of new records separately. It uses a distinct file header and Rust type. Leave `compact-experiment` disabled for v1 integration.
+
 ## License
 
 The engine, specification, documentation and synthetic fixtures use the [MIT License](LICENSE). Dependencies retain their own licenses.

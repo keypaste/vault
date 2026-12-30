@@ -27,6 +27,9 @@ pub use catalog::{AttachmentBytes, BindingKey, BindingTarget, FieldKind, FieldVa
 pub use inspect::{FieldInfo, Inspection};
 pub use operations::{Edit, FILE_TOO_LARGE, Lookup, Target};
 
+#[cfg(feature = "compact-experiment")]
+pub use storage::compact;
+
 /// Failures contain a short code without supplied passwords, paths or data.
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub const INVALID: &str = "invalid_data";

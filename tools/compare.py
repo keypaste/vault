@@ -91,7 +91,16 @@ def profile(cli, path):
     return f"KDBX {major}.{minor}, {compression}, {settings['Cipher']}, KDF {settings['KDF']}"
 
 
-def compare(root, count, vault, cli, repeats):
+def envelope(path, tool):
+    with path.open("rb") as saved:
+        header = saved.read(48)
+    magic = b"VLTEXP" if tool == "Vault" else b"VLTCPX"
+    if len(header) != 48 or header[:8] != magic + b"\x01\x01":
+        raise ValueError(f"{tool} produced the wrong format or profile")
+    return header[8:24], header[24:]
+
+
+def compare(root, count, vault, cli, repeats, compact=None):
     rng = random.Random(42)
 
     def password():
@@ -113,20 +122,36 @@ def compare(root, count, vault, cli, repeats):
     run([vault, "create", v], [KEY, json.dumps(rows)])
     expected = [(row, []) for row in rows]
     check_kdbx(cli, k, expected)
-    run([vault, "verify", v], [KEY, json.dumps(expected)])
+    sources = {"Vault": (vault, v)}
+    if compact:
+        converted = root / f"{count}.converted"
+        native = root / f"{count}.native"
+        run([compact, "convert", v, converted], [KEY])
+        run([compact, "create", native], [KEY, json.dumps(rows)])
+        sources.update(Converted=(compact, converted), Native=(compact, native))
+    headers = {}
+    for tool, (program, source) in sources.items():
+        headers[tool] = envelope(source, tool)
+        run([program, "verify", source], [KEY, json.dumps(expected)])
     settings = profile(cli, k)
     print(settings)
     expected[-1] = ([title, user, replacement], [rows[-1]])
 
-    tasks = {"Vault": ([], []), "KeePassXC": ([], [])}
+    order = [*sources, "KeePassXC"]
+    tasks = {tool: ([], []) for tool in order}
     for i in range(repeats):
-        for tool in (reversed(tasks) if i % 2 else tasks):
+        offset = i % len(order)
+        for tool in order[offset:] + order[:offset]:
             reads, edits = tasks[tool]
-            if tool == "Vault":
-                value = run([vault, "show", v, title], [KEY], reads, v)
+            if tool in sources:
+                program, source = sources[tool]
+                value = run([program, "show", source, title], [KEY], reads, source)
                 edited = root / "changed.vault"
-                run([vault, "edit", v, title, edited], [KEY, replacement], edits, edited)
-                run([vault, "verify", edited], [KEY, json.dumps(expected)])
+                run([program, "edit", source, title, edited], [KEY, replacement], edits, edited)
+                salt, nonce = envelope(edited, tool)
+                if salt == headers[tool][0] or nonce == headers[tool][1]:
+                    raise ValueError(f"{tool} reused the source salt or nonce")
+                run([program, "verify", edited], [KEY, json.dumps(expected)])
             else:
                 value = run([cli, "show", "-q", "-s", "-a", "Password", k, title], [KEY], reads, k)
                 edited = root / "changed.kdbx"
@@ -149,6 +174,8 @@ def main():
     parser.add_argument("--keepassxc", default="keepassxc-cli")
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     parser.add_argument("--vault", default=target / "release/examples/bench_vault")
+    parser.add_argument("--compact", nargs="?", const=target / "release/examples/bench_compact",
+                        help="also measure conversion and fresh records with bench_compact")
     options = parser.parse_args()
     if sys.platform not in ("linux", "darwin") or options.samples < 1:
         parser.error("requires Linux or macOS and a positive sample count")
@@ -158,6 +185,8 @@ def main():
         os.environ.update(HOME=directory, TMPDIR=directory, XDG_CONFIG_HOME=directory,
                           LC_ALL="C", QT_QPA_PLATFORM="offscreen")
         programs = {"Vault": options.vault, "KeePassXC": options.keepassxc}
+        if options.compact:
+            programs["Compact"] = options.compact
         for tool, binary in programs.items():
             if not shutil.which(str(binary)):
                 parser.error(f"{tool} executable missing. See docs/performance.md")
@@ -170,7 +199,8 @@ def main():
                 run([binary, "--version"], samples=samples)
             report("-", tool, "version", samples)
         for count in (10, 1000):
-            compare(Path(directory), count, options.vault, options.keepassxc, options.samples)
+            compare(Path(directory), count, options.vault, options.keepassxc, options.samples,
+                    options.compact)
 
 
 if __name__ == "__main__":

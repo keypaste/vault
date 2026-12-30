@@ -7,8 +7,12 @@ description = "Experimental encrypted vault library for portable v1 snapshots"
 repository = "https://github.com/keypaste/vault"
 publish = false
 
+[features]
+compact-experiment = ["dep:flate2"]
+
 [dependencies]
 base64 = "0.22.1"
+flate2 = { version = "1.1.11", optional = true, default-features = false, features = ["rust_backend"] }
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,3 +30,7 @@ codegen-units = 1
 [[bench]]
 name = "lookup"
 harness = false
+
+[[example]]
+name = "bench_compact"
+required-features = ["compact-experiment"]

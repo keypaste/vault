@@ -174,17 +174,22 @@ fn record_target(doc: &model::Vault, record: &Record) -> Target {
     }
 }
 
-pub(crate) fn new_record(doc: &model::Vault, title: &str) -> Result<(Record, Target)> {
+pub(crate) fn new_record(
+    doc: &model::Vault,
+    title: &str,
+    revision_id: impl FnOnce(&str) -> Result<String>,
+) -> Result<(Record, Target)> {
     if doc.records.len() >= MAX_RECORDS {
         return Err(UNSUPPORTED);
     }
     name(title)?;
     let owner = identifier();
     check_owner_id(doc, &owner)?;
+    let current = revision_id(&owner)?;
     let record = Record {
         id: owner,
         current: Revision {
-            id: identifier(),
+            id: current,
             modified: modification_time()?,
             title: title.into(),
             fields: Vec::new(),
@@ -254,7 +259,7 @@ impl Vault {
     /// Create an empty record and return its first editable revision.
     pub fn create_record(&mut self, title: &str) -> Result<Target> {
         let doc = &mut self.snapshot.vault;
-        let (record, target) = new_record(doc, title)?;
+        let (record, target) = new_record(doc, title, |_| Ok(identifier()))?;
         doc.records.push(record);
         self.snapshot.changed();
         Ok(target)

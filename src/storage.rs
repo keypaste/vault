@@ -13,6 +13,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "compact-experiment")]
+pub mod compact;
+
 struct Size(usize);
 
 impl Write for Size {
@@ -133,12 +136,12 @@ fn read_remaining(mut file: File, length: usize, prefix: &[u8]) -> Result<memmap
     Ok(bytes)
 }
 
-fn load<T: DeserializeOwned, I>(
+fn authenticate<I>(
     path: &Path,
     prefix: &[u8; 8],
     password: &[u8],
     identify: impl FnOnce(&[u8]) -> Result<I>,
-) -> Result<(T, usize, I)> {
+) -> Result<(Buffer, I)> {
     let (mut file, size) = regular(path)?;
     if size <= HEADER + TAG {
         return Err(UNSUPPORTED);
@@ -150,7 +153,16 @@ fn load<T: DeserializeOwned, I>(
     let sealed = read_remaining(file, size, &header)?;
     let clear = reader.open(&sealed[HEADER..])?;
     let identity = identify(&sealed)?;
-    drop(sealed);
+    Ok((clear, identity))
+}
+
+fn load<T: DeserializeOwned, I>(
+    path: &Path,
+    prefix: &[u8; 8],
+    password: &[u8],
+    identify: impl FnOnce(&[u8]) -> Result<I>,
+) -> Result<(T, usize, I)> {
+    let (clear, identity) = authenticate(path, prefix, password, identify)?;
     let value = serde_json::from_slice(&clear).map_err(|_| INVALID)?;
     Ok((value, clear.len(), identity))
 }
