@@ -123,7 +123,9 @@ where
     Ok(entries)
 }
 
-fn bounded<'de, const MAX: usize, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+pub(crate) fn bounded<'de, const MAX: usize, D, T>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -148,9 +150,9 @@ where
 
 macro_rules! object {
     ($(#[$attr:meta])* $name:ident $body:tt) => {
-        $crate::model::object! { $(#[$attr])* pub(crate) $name $body }
+        $crate::model::object! { $(#[$attr])* pub(crate) struct $name $body }
     };
-    ($(#[$attr:meta])* $vis:vis $name:ident { $($(#[$member:meta])* $field:ident: $ty:ty),+ $(,)? }) => {
+    ($(#[$attr:meta])* $vis:vis struct $name:ident { $($(#[$member:meta])* $field:ident: $ty:ty),+ $(,)? }) => {
         $(#[$attr])*
         #[derive(serde::Serialize, Clone, PartialEq, Eq)]
         $vis struct $name {
@@ -332,7 +334,7 @@ object! {
     }
 }
 
-fn check_id(value: &str) -> Result<()> {
+pub(crate) fn check_id(value: &str) -> Result<()> {
     let bytes: &[u8; 32] = value.as_bytes().try_into().map_err(|_| INVALID)?;
     // Check both ranges for every byte so the compiler can process the fixed array in parallel.
     let valid = bytes.iter().fold(true, |valid, &b| {

@@ -17,7 +17,7 @@ pub const FILE_TOO_LARGE: &str = "attachment_too_large";
 
 object! {
     /// The vault, record and current revision the caller intends to edit.
-    pub Target {
+    pub struct Target {
         vault: String,
         owner: String,
         current: String,

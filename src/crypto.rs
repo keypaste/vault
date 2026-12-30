@@ -71,7 +71,7 @@ pub(crate) fn wipe(bytes: &mut [u8]) {
     unsafe { sodium_memzero(bytes.as_mut_ptr().cast(), bytes.len()) }
 }
 
-fn random(bytes: &mut [u8]) {
+pub(crate) fn random(bytes: &mut [u8]) {
     // SAFETY: the buffer is exclusively borrowed for the supplied byte count.
     unsafe { randombytes_buf(bytes.as_mut_ptr().cast(), bytes.len()) }
 }
@@ -140,29 +140,12 @@ impl Reader {
     }
 
     pub(crate) fn open(self, cipher: &[u8]) -> Result<crate::buffer::Buffer> {
-        if !(TAG + 1..=TAG + LIMIT).contains(&cipher.len()) {
-            return Err(UNSUPPORTED);
-        }
-        let mut clear = crate::buffer::Buffer::new(cipher.len() - TAG)?;
-        let mut written = 0;
-        // SAFETY: distinct buffers, exact plaintext capacity, fixed header, nonce and key lengths.
-        let status = unsafe {
-            crypto_aead_xchacha20poly1305_ietf_decrypt(
-                clear.as_mut_ptr(),
-                &mut written,
-                ptr::null_mut(),
-                cipher.as_ptr(),
-                cipher.len() as u64,
-                self.header.as_ptr(),
-                HEADER as u64,
-                self.header[24..].as_ptr(),
-                self.key.as_ptr(),
-            )
-        };
-        if status != 0 || written != clear.len() as u64 {
-            return Err(FAILURE);
-        }
-        Ok(clear)
+        open_bytes(
+            &self.key,
+            self.header.last_chunk().ok_or(INVALID)?,
+            &self.header,
+            cipher,
+        )
     }
 }
 
@@ -184,26 +167,91 @@ impl Writer {
         let reader = self.0;
         let mut bytes = vec![0; HEADER + body.len() + TAG];
         bytes[..HEADER].copy_from_slice(&reader.header);
-        let mut written = 0;
-        // SAFETY: the separate output slice has room for the message and tag.
-        let status = unsafe {
-            crypto_aead_xchacha20poly1305_ietf_encrypt(
-                bytes[HEADER..].as_mut_ptr(),
-                &mut written,
-                body.as_ptr(),
-                body.len() as u64,
-                reader.header.as_ptr(),
-                HEADER as u64,
-                ptr::null(),
-                reader.header[24..].as_ptr(),
-                reader.key.as_ptr(),
-            )
-        };
-        if status != 0 || written != (body.len() + TAG) as u64 {
-            return Err(FAILURE);
-        }
+        seal_into(
+            &reader.key,
+            reader.header.last_chunk().ok_or(INVALID)?,
+            &reader.header,
+            body,
+            &mut bytes[HEADER..],
+        )?;
         Ok(Sealed { bytes, reader })
     }
+}
+
+pub(crate) fn open_bytes(
+    key: &[u8; KEY],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    cipher: &[u8],
+) -> Result<crate::buffer::Buffer> {
+    if !(TAG + 1..=TAG + LIMIT).contains(&cipher.len()) {
+        return Err(UNSUPPORTED);
+    }
+    let mut clear = crate::buffer::Buffer::new(cipher.len() - TAG)?;
+    open_into(key, nonce, aad, cipher, &mut clear)?;
+    Ok(clear)
+}
+
+pub(crate) fn open_into(
+    key: &[u8; KEY],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    cipher: &[u8],
+    clear: &mut [u8],
+) -> Result<()> {
+    if !(1..=LIMIT).contains(&clear.len()) || cipher.len() != clear.len() + TAG {
+        return Err(UNSUPPORTED);
+    }
+    let mut written = 0;
+    // SAFETY: distinct buffers, exact plaintext capacity, exact AAD length, fixed nonce and key.
+    let status = unsafe {
+        crypto_aead_xchacha20poly1305_ietf_decrypt(
+            clear.as_mut_ptr(),
+            &mut written,
+            ptr::null_mut(),
+            cipher.as_ptr(),
+            cipher.len() as u64,
+            aad.as_ptr(),
+            aad.len() as u64,
+            nonce.as_ptr(),
+            key.as_ptr(),
+        )
+    };
+    if status != 0 || written != clear.len() as u64 {
+        return Err(FAILURE);
+    }
+    Ok(())
+}
+
+pub(crate) fn seal_into(
+    key: &[u8; KEY],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    body: &[u8],
+    output: &mut [u8],
+) -> Result<()> {
+    if !(1..=LIMIT).contains(&body.len()) || output.len() != body.len() + TAG {
+        return Err(UNSUPPORTED);
+    }
+    let mut written = 0;
+    // SAFETY: the separate output slice has room for the message and tag.
+    let status = unsafe {
+        crypto_aead_xchacha20poly1305_ietf_encrypt(
+            output.as_mut_ptr(),
+            &mut written,
+            body.as_ptr(),
+            body.len() as u64,
+            aad.as_ptr(),
+            aad.len() as u64,
+            ptr::null(),
+            nonce.as_ptr(),
+            key.as_ptr(),
+        )
+    };
+    if status != 0 || written != (body.len() + TAG) as u64 {
+        return Err(FAILURE);
+    }
+    Ok(())
 }
 
 pub(crate) struct Sealed {

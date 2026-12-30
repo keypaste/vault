@@ -156,7 +156,7 @@ fn authenticate<I>(
     Ok((clear, identity))
 }
 
-fn load<T: DeserializeOwned, I>(
+pub(crate) fn load<T: DeserializeOwned, I>(
     path: &Path,
     prefix: &[u8; 8],
     password: &[u8],
@@ -247,7 +247,7 @@ impl Drop for Staged {
     }
 }
 
-fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
+pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
     let temp = path.with_file_name(format!(".vault-{}.pending", crypto::identifier()));
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -302,7 +302,7 @@ pub(crate) fn check_destination(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn save_new<I>(
+pub(crate) fn save_new<I>(
     path: &Path,
     value: &impl Serialize,
     prefix: &[u8; 8],

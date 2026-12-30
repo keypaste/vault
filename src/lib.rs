@@ -9,6 +9,8 @@ pub mod batch;
 mod buffer;
 mod catalog;
 mod crypto;
+#[cfg(feature = "grouped-experiment")]
+pub mod grouped;
 pub mod history;
 pub mod index;
 mod inspect;
