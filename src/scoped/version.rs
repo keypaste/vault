@@ -126,6 +126,11 @@ impl Ticket {
         Ok(writer.0)
     }
 
+    // Compare the complete decoded ticket without retaining every descriptor in a record.
+    pub(super) fn fingerprint(&self) -> Result<[u8; 32]> {
+        crypto::sha256(&serde_json::to_vec(self).map_err(|_| INVALID)?)
+    }
+
     pub(super) fn writer(&self) -> [u8; 32] {
         let Proof::Ed25519(proof) = &self.proof;
         proof.writer.0
@@ -328,6 +333,47 @@ mod tests {
         ticket.proof = Proof::new(key.scope, &ticket.descriptor, &ticket.wrapped, &signer)?;
         assert_eq!(ticket.verify_author(key.scope)?, signer.writer());
         assert!(matches!(key.version_key(&ticket), Err(INVALID)));
+        Ok(())
+    }
+
+    #[test]
+    fn full_inspection_matches_shared_file_tickets_across_revisions() -> Result<()> {
+        use crate::scoped::{Group, Record, Search, testing::keys};
+
+        let (key, writers, signer) = keys()?;
+        let mut group = Group::new(key.clone(), writers);
+        let store = Memory::default();
+        let mut row = Record::new(Search::new("Example"))?;
+        let file = group.attach(&store, &signer, &mut row, "sample", b"retained")?;
+        group.put(&store, &signer, &row)?;
+        let mut row = group.read(&store, row.id())?;
+        group.put(&store, &signer, &row)?;
+        group.verify_all(&store)?;
+        row = group.read(&store, row.id())?;
+
+        // A writer resealed a retained key instead of copying the immutable ticket.
+        let ticket = &mut row.files_mut()[0].ticket;
+        let original = key.version_key(ticket)?;
+        let aad = ticket.descriptor.binding(key.scope);
+        let fresh = key.key.seal(&aad, original.key.0.as_slice())?;
+        ticket.wrapped = Bytes(fresh.try_into().unwrap());
+        ticket.proof = Proof::new(key.scope, &ticket.descriptor, &ticket.wrapped, &signer)?;
+        let revision = group.put(&store, &signer, &row)?;
+        group.save(&store, &signer)?;
+        let current = group.read(&store, row.id())?;
+        assert_eq!(
+            group.read_file(&store, &current, file)?.as_slice(),
+            b"retained"
+        );
+
+        let mut issues = Vec::new();
+        let counts = group.check_all(&store, |issue| issues.push(issue))?;
+        assert_eq!(counts.files, 3);
+        assert_eq!(counts.issues, 1);
+        assert_eq!(issues[0].revision, revision);
+        assert_eq!(issues[0].file, Some(file));
+        assert_eq!(issues[0].reason, INVALID);
+        assert_eq!(group.verify_all(&store), Err(INVALID));
         Ok(())
     }
 

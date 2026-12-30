@@ -198,7 +198,7 @@ impl Group {
     ) -> Result<()> {
         for index in 0..row.files().len() {
             let old = &row.files()[index].ticket;
-            let digest = crate::crypto::sha256(&serde_json::to_vec(old).map_err(|_| INVALID)?)?;
+            let digest = old.fingerprint()?;
             let ticket = if let Some((existing, copy)) = renewed.get(&old.version()) {
                 if *existing != digest {
                     return Err(INVALID);

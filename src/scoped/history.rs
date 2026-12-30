@@ -144,16 +144,8 @@ impl Group {
     }
 
     pub(super) fn verify_all(&self, store: &dyn Store) -> Result<()> {
-        self.ensure_current(store)?;
-        for entry in &self.rows {
-            for ticket in entry.versions() {
-                let row = self.read_version(store, ticket.id(), ticket.version())?;
-                for file in row.files() {
-                    self.read_file(store, &row, file.ticket.id())?;
-                }
-            }
-        }
-        self.ensure_current(store)
+        self.inspect_versions(store, |issue| Err(issue.reason))
+            .map(drop)
     }
 
     /// Best-effort full inspection of this version. A changed head invalidates the report.
@@ -163,12 +155,25 @@ impl Group {
         store: &dyn Store,
         mut report: impl FnMut(Issue),
     ) -> Result<Inspection> {
+        self.inspect_versions(store, |issue| {
+            report(issue);
+            Ok(())
+        })
+    }
+
+    fn inspect_versions(
+        &self,
+        store: &dyn Store,
+        mut report: impl FnMut(Issue) -> Result<()>,
+    ) -> Result<Inspection> {
         self.ensure_current(store)?;
         let mut counts = Inspection {
             records: self.len(),
             ..Default::default()
         };
         for entry in &self.rows {
+            // Rotation reuses each immutable file version within this record.
+            let mut files = std::collections::HashMap::new();
             for ticket in entry.versions() {
                 let record = ticket.id();
                 let revision = ticket.version();
@@ -182,7 +187,7 @@ impl Group {
                             revision,
                             file: None,
                             reason,
-                        });
+                        })?;
                         counts.issues += 1;
                         continue;
                     }
@@ -190,14 +195,21 @@ impl Group {
                 for file in contents.files() {
                     counts.files += 1;
                     let id = file.ticket.id();
-                    if let Err(reason) = self.read_file(store, &contents, id) {
+                    let digest = file.ticket.fingerprint()?;
+                    let known = files.entry(file.ticket.version()).or_insert(digest);
+                    let result = if *known == digest {
+                        self.read_file(store, &contents, id).map(drop)
+                    } else {
+                        Err(INVALID)
+                    };
+                    if let Err(reason) = result {
                         self.ensure_current(store)?;
                         report(Issue {
                             record,
                             revision,
                             file: Some(id),
                             reason,
-                        });
+                        })?;
                         counts.issues += 1;
                     }
                 }
