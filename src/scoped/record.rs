@@ -107,7 +107,6 @@ impl Record {
     }
     #[cfg(feature = "keepass-exchange")]
     pub(super) fn imported(id: Id, base: Option<Id>, search: Search) -> Result<Self> {
-        id.check()?;
         let mut row = Self::new(search)?;
         row.data.id = id;
         row.base = base;
@@ -422,7 +421,6 @@ impl Record {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        self.data.id.check()?;
         self.data.search.validate()?;
         self.data.metadata.validate(self.id())?;
         files::check(&self.data.files)?;
@@ -435,7 +433,6 @@ impl Record {
             if former.labels.len() > MAX_ALIASES {
                 return Err(UNSUPPORTED);
             }
-            former.id.check()?;
             if !name_ids.insert(former.id)
                 || former.labels.is_empty()
                 || former.labels.iter().any(|s| !valid_label(s))
@@ -460,7 +457,6 @@ impl Record {
             {
                 return Err(INVALID);
             }
-            field.id.check()?;
             if !ids.insert(field.id)
                 || !names.insert(field.label.as_str())
                 || !valid_label(&field.label)

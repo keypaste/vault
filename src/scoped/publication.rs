@@ -50,6 +50,18 @@ mod tests {
     }
 
     #[test]
+    fn zero_namespace_is_never_a_missing_first_publication() {
+        let zero = "00".repeat(16);
+        let fields = serde_json::json!({
+            "namespace": zero,
+            "candidate": Checkpoint::from_parts([2; 32], [3; 32]),
+        });
+        assert!(serde_json::from_value::<Prepared>(fields).is_err());
+        assert!(Id::parse(&zero).is_err());
+        assert!(Id::from_bytes([0; 16]).is_err());
+    }
+
+    #[test]
     fn failed_journal_never_publishes_and_only_either_exact_checkpoint_can_recover() -> Result<()> {
         let store = Memory::default();
         let (key, writers, signer) = keys()?;

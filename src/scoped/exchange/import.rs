@@ -1,8 +1,5 @@
 use super::{MAX_DEPTH, MAX_FILES, MAX_NODES, MAX_XML, Report};
-use crate::{
-    INVALID, Result, UNSUPPORTED,
-    scoped::{envelope::Bytes, *},
-};
+use crate::{INVALID, Result, UNSUPPORTED, scoped::*};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::DateTime;
 use roxmltree::{Document, Node, ParsingOptions};
@@ -95,18 +92,19 @@ fn flag(value: Option<&str>) -> Result<bool> {
     }
 }
 
-fn uuid(s: &str) -> Result<Id> {
+// KeePass uses an all-zero UUID for absent folder references.
+fn uuid(s: &str) -> Result<Option<Id>> {
     let mut bytes = [0; 16];
     if STANDARD.decode_slice(s, &mut bytes).map_err(|_| INVALID)? != 16 {
         return Err(INVALID);
     }
-    Ok(Bytes(bytes))
+    (bytes != [0; 16])
+        .then(|| Id::from_bytes(bytes))
+        .transpose()
 }
 
 fn identity(node: Node<'_, '_>) -> Result<Id> {
-    let id = uuid(text(required(node, "UUID")?)?)?;
-    id.check()?;
-    Ok(id)
+    uuid(text(required(node, "UUID")?)?)?.ok_or(INVALID)
 }
 
 fn timestamp(node: Node<'_, '_>, name: &str) -> Result<Option<i64>> {
@@ -143,7 +141,7 @@ fn metadata(
         let original_folder = value(node, "PreviousParentGroup")?
             .map(uuid)
             .transpose()?
-            .filter(|id| id.bytes() != &[0; 16]);
+            .flatten();
         meta.trash = Some(Trash {
             deleted_at: changed.filter(|_| moved_to_bin),
             original_folder: original_folder.filter(|_| moved_to_bin),
@@ -294,7 +292,7 @@ fn visit(
         value(meta, "RecycleBinUUID")?
             .map(uuid)
             .transpose()?
-            .filter(|id| id.bytes() != &[0; 16])
+            .flatten()
     } else {
         None
     };

@@ -298,7 +298,6 @@ impl Group {
         }
         let body = key.open_update(&expected.writer.0, packet)?;
         let index: Index = serde_json::from_slice(&body).map_err(|_| INVALID)?;
-        index.operation.check()?;
         if index.authority != writers.stamp {
             return Err(WRONG_WRITER);
         }

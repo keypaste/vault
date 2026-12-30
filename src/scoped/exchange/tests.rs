@@ -34,6 +34,17 @@ fn preview_refuses_ambiguous_content_and_unexportable_tags() -> Result<()> {
 }
 
 #[test]
+fn absent_recycle_bin_is_distinct_from_an_invalid_entry_id() -> Result<()> {
+    let xml = format!("{START}{END}").replace(
+        "<Meta/>",
+        "<Meta><RecycleBinEnabled>True</RecycleBinEnabled><RecycleBinUUID>AAAAAAAAAAAAAAAAAAAAAA==</RecycleBinUUID></Meta>",
+    );
+    drop(Import::preview(&xml)?);
+    assert!(Import::preview(&xml.replace("AAAAAg==", "AAAAAA==")).is_err());
+    Ok(())
+}
+
+#[test]
 fn protected_titles_and_values_never_reach_search_or_the_report() -> Result<()> {
     let xml = format!(
         r#"{START}<String><Key>Title</Key><Value ProtectInMemory="True">Hidden name</Value></String>

@@ -53,8 +53,6 @@ pub struct Session {
 
 impl Session {
     pub fn new(owner: Id, vault: Id) -> Result<Self> {
-        owner.check()?;
-        vault.check()?;
         if owner == vault {
             return Err(INVALID);
         }

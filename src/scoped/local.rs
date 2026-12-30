@@ -119,8 +119,6 @@ pub struct PersonalKey {
 
 impl PersonalKey {
     fn check_ids(owner: Id, vault: Id) -> Result<()> {
-        owner.check()?;
-        vault.check()?;
         if owner == vault {
             return Err(INVALID);
         }

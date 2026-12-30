@@ -96,15 +96,8 @@ impl Drop for FieldInfo {
 
 impl FieldInfo {
     pub(super) fn validate(&self) -> Result<()> {
-        if let Some(target) = self.reference {
-            if self.kind != FieldType::Reference {
-                return Err(INVALID);
-            }
-            target.group.check()?;
-            target.record.check()?;
-            if let Some(field) = target.field {
-                field.check()?;
-            }
+        if self.reference.is_some() && self.kind != FieldType::Reference {
+            return Err(INVALID);
         }
         if self.external_id.as_deref().is_some_and(|s| !valid_label(s))
             || self
@@ -166,7 +159,6 @@ impl Metadata {
         .into_iter()
         .flatten()
         {
-            target.check()?;
             if target == id {
                 return Err(INVALID);
             }

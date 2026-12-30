@@ -53,10 +53,6 @@ impl<const N: usize> Bytes<N> {
     pub fn hex(&self) -> String {
         crypto::hex(&self.0)
     }
-
-    pub fn bytes(&self) -> &[u8; N] {
-        &self.0
-    }
 }
 
 impl<const N: usize> Serialize for Bytes<N> {
@@ -84,27 +80,43 @@ impl<'de, const N: usize> Deserialize<'de> for Bytes<N> {
     }
 }
 
-/// A stable 16-byte object identity. Knowing an ID gives no access.
-pub type Id = Bytes<16>;
+/// A nonzero 16-byte identity. Knowing it gives no access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Id(Bytes<16>);
 
 impl Id {
-    /// Parse one raw, nonzero 16-byte object identity.
     pub fn from_bytes(bytes: [u8; 16]) -> Result<Self> {
-        let id = Self(bytes);
-        id.check()?;
-        Ok(id)
+        if bytes == [0; 16] {
+            return Err(INVALID);
+        }
+        Ok(Self(Bytes(bytes)))
+    }
+
+    /// Parse exactly 32 lowercase hexadecimal digits.
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::from_bytes(Bytes::parse(text)?.0)
+    }
+
+    pub fn hex(&self) -> String {
+        self.0.hex()
+    }
+
+    pub fn bytes(&self) -> &[u8; 16] {
+        &self.0.0
     }
 
     pub fn random() -> Result<Self> {
         crypto::init()?;
-        let mut id = Self([0; 16]);
-        crypto::random(&mut id.0);
-        id.check()?;
-        Ok(id)
+        let mut id = [0; 16];
+        crypto::random(&mut id);
+        Self::from_bytes(id)
     }
+}
 
-    pub(super) fn check(&self) -> Result<()> {
-        (self.0 != [0; 16]).then_some(()).ok_or(INVALID)
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        Self::from_bytes(Bytes::deserialize(de)?.0).map_err(serde::de::Error::custom)
     }
 }
 
@@ -121,9 +133,6 @@ object! {
 
 impl Scope {
     pub(super) fn check(self) -> Result<()> {
-        self.owner.check()?;
-        self.vault.check()?;
-        self.group.check()?;
         if self.generation == 0
             || self.owner == self.vault
             || self.group == self.owner
@@ -138,9 +147,9 @@ impl Scope {
         let mut aad = Vec::with_capacity(128);
         aad.extend_from_slice(b"VLTSCP\x01\x01");
         aad.push(purpose);
-        aad.extend_from_slice(&self.owner.0);
-        aad.extend_from_slice(&self.vault.0);
-        aad.extend_from_slice(&self.group.0);
+        aad.extend_from_slice(self.owner.bytes());
+        aad.extend_from_slice(self.vault.bytes());
+        aad.extend_from_slice(self.group.bytes());
         aad.extend_from_slice(&self.generation.to_be_bytes());
         aad
     }

@@ -245,11 +245,10 @@ pub(super) fn join(base: &[Entry], left: &[Entry], right: &[Entry]) -> Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scoped::envelope::Bytes;
     use std::slice::from_ref;
 
     fn ticket(version: usize) -> Ticket {
-        let layout = Ticket::record_layout(Bytes([99; 16]), 1).unwrap();
+        let layout = Ticket::record_layout(Id::from_bytes([99; 16]).unwrap(), 1).unwrap();
         let mut json = serde_json::to_value(layout).unwrap();
         json["descriptor"]["version"] = format!("{version:032x}").into();
         serde_json::from_value(json).unwrap()

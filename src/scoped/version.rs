@@ -92,8 +92,8 @@ impl Descriptor {
             ObjectKind::Record => 1,
             ObjectKind::File => 2,
         });
-        aad.extend_from_slice(&self.id.0);
-        aad.extend_from_slice(&self.version.0);
+        aad.extend_from_slice(self.id.bytes());
+        aad.extend_from_slice(self.version.bytes());
         aad.extend_from_slice(&(self.length as u64).to_be_bytes());
         aad
     }
@@ -175,8 +175,6 @@ impl Ticket {
     }
 
     pub(super) fn check(&self) -> Result<()> {
-        self.id().check()?;
-        self.version().check()?;
         let (_, count) = dimensions(self.kind(), self.length())?;
         if self.id() == self.version() || self.descriptor.parts.len() != count {
             return Err(INVALID);
@@ -213,7 +211,6 @@ impl GroupKey {
         id: Id,
         bytes: &[u8],
     ) -> Result<Ticket> {
-        id.check()?;
         let (width, count) = dimensions(kind, bytes.len())?;
         let key = Secret::random()?;
         let mut descriptor = Descriptor {
@@ -304,8 +301,8 @@ mod tests {
 
     #[test]
     fn ticket_json_requires_named_members() {
-        let mut ticket = Ticket::record_layout(Bytes([1; 16]), 1).unwrap();
-        ticket.descriptor.version = Bytes([2; 16]);
+        let mut ticket = Ticket::record_layout(Id::from_bytes([1; 16]).unwrap(), 1).unwrap();
+        ticket.descriptor.version = Id::from_bytes([2; 16]).unwrap();
         let array = serde_json::to_vec(&(ticket.descriptor, ticket.wrapped, ticket.proof)).unwrap();
         assert!(serde_json::from_slice::<Ticket>(&array).is_err());
     }
