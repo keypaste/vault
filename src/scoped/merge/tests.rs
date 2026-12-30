@@ -1,5 +1,5 @@
 use crate::{
-    IO, Result, crypto, platform,
+    INVALID, IO, Result, crypto, platform,
     recovery::STALE,
     scoped::{
         testing::{Memory, keys},
@@ -337,6 +337,33 @@ fn duplicate(source: &Memory) -> Memory {
     *store.heads.borrow_mut() = source.heads.borrow().clone();
     *store.objects.borrow_mut() = source.objects.borrow().clone();
     store
+}
+
+#[test]
+fn equal_tips_must_retain_the_base_record_and_version() -> Result<()> {
+    let original = Memory::default();
+    let (key, writers, signer) = keys()?;
+    let mut group = Group::new(key.clone(), writers.clone());
+    let item = insert(&mut group, &original, &signer, "initial")?;
+    let base = group.save(&original, &signer)?;
+
+    let check = |edit: fn(&mut Group), expected| -> Result<()> {
+        let store = duplicate(&original);
+        let mut copy = Group::open(&store, key.clone(), writers.clone(), base)?;
+        change(&mut copy, &store, &signer, item, "edited")?;
+        edit(&mut copy);
+        let tip = copy.save(&store, &signer)?;
+        let peer = duplicate(&store);
+        assert_eq!(copy.merge_saved(&store, base, &peer, tip), expected);
+        assert!(!copy.is_dirty());
+        assert_eq!(copy.checkpoint(), Some(tip));
+        assert_eq!(store.heads, peer.heads);
+        assert!(store.objects == peer.objects);
+        Ok(())
+    };
+    check(|_| {}, Ok(MergeReport::default()))?;
+    check(|copy| copy.rows[0].history.clear(), Err(INVALID))?;
+    check(|copy| copy.rows.clear(), Err(INVALID))
 }
 
 #[test]

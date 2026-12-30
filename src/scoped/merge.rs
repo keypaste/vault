@@ -146,6 +146,10 @@ impl Group {
         )?;
         self.descends(&combined, saved, base)?;
         if saved == incoming {
+            // Matching tips can share an omission from an earlier base.
+            if saved != base {
+                order::join(&ancestor.rows, &self.rows, &remote.rows)?;
+            }
             self.verify_all(&combined)?;
             remote.ensure_current(peer)?;
             return self.review(local);
