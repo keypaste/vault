@@ -8,6 +8,7 @@
 mod codec;
 mod projection;
 
+use std::io::Write;
 use std::path::Path;
 
 use crate::batch::{BatchResult, NewField};
@@ -20,19 +21,30 @@ const ID_LENGTH: usize = 32;
 
 // Slot zero names the first revision. Initial fields use slots 1 through 256.
 fn initial_id(owner: &str, slot: usize) -> Result<String> {
-    if owner.len() != ID_LENGTH {
+    const CAPACITY: usize = b"VLTCPX/1/".len() + ID_LENGTH + b"/256".len();
+    if owner.len() != ID_LENGTH || slot > model::MAX_FIELDS {
         return Err(INVALID);
     }
-    let mut id = crypto::fingerprint(format!("VLTCPX/1/{owner}/{slot}").as_bytes())?;
-    id.truncate(ID_LENGTH);
-    Ok(id)
+    let mut input = [0; CAPACITY];
+    let mut rest = &mut input[..];
+    write!(rest, "VLTCPX/1/{owner}/{slot}").map_err(|_| INVALID)?;
+    let length = CAPACITY - rest.len();
+    let digest = crypto::sha256(&input[..length])?;
+    Ok(crypto::hex(&digest[..ID_LENGTH / 2]))
+}
+
+#[derive(Clone, Copy)]
+enum Markers {
+    Literal,
+    // Every history-free record has only slot-derived IDs. Pruning would require rechecking them.
+    Initial,
+    Compare,
 }
 
 /// A compact draft can publish only through the compact writer.
 pub struct CompactVault {
     inner: Vault,
-    // Converted snapshots need no slot calculations until a native record is added.
-    derived: bool,
+    markers: Markers,
 }
 
 impl CompactVault {
@@ -45,7 +57,7 @@ impl CompactVault {
     pub fn convert(vault: Vault) -> Self {
         Self {
             inner: vault,
-            derived: false,
+            markers: Markers::Literal,
         }
     }
 
@@ -68,7 +80,7 @@ impl CompactVault {
         model::validate(doc)?;
         let expanded = self.inner.snapshot.compact_size()?;
         let writer = Writer::fresh(PREFIX, password)?;
-        let body = codec::encode(doc, expanded, self.derived)?;
+        let body = codec::encode(doc, expanded, self.markers)?;
         let sealed = writer.seal(&body)?;
         super::publish(path, sealed, &body)
     }
@@ -83,7 +95,13 @@ impl CompactVault {
         let result = self
             .inner
             .create_record_with_ids(title, fields, initial_id)?;
-        self.derived = true;
+        if matches!(self.markers, Markers::Literal) {
+            self.markers = if self.inner.snapshot.vault.records.len() == 1 {
+                Markers::Initial
+            } else {
+                Markers::Compare
+            };
+        }
         Ok(result)
     }
 

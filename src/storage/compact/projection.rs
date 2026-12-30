@@ -1,5 +1,5 @@
 //! Borrow the expanded model so the writer never clones a password, blob or opaque value.
-use super::{INVALID, Result, initial_id, model};
+use super::{INVALID, Markers, Result, initial_id, model};
 use serde::Serialize;
 use std::io::Write;
 
@@ -40,7 +40,7 @@ struct Field<'a> {
 
 struct Writer<'a, 'b> {
     table: &'a mut &'b mut [u8],
-    derived: bool,
+    markers: Markers,
 }
 
 impl Writer<'_, '_> {
@@ -54,10 +54,10 @@ impl Writer<'_, '_> {
 
     // A moved field keeps its literal ID unless the new slot reconstructs it exactly.
     fn marker(&mut self, owner: &str, slot: usize, id: &str) -> Result<&'static str> {
-        if self.derived && initial_id(owner, slot)? == id {
-            Ok("")
-        } else {
-            self.literal(id)
+        match self.markers {
+            Markers::Initial => Ok(""),
+            Markers::Compare if initial_id(owner, slot)? == id => Ok(""),
+            _ => self.literal(id),
         }
     }
 
@@ -101,9 +101,8 @@ impl Writer<'_, '_> {
 pub(super) fn project<'a>(
     doc: &'a model::Vault,
     table: &mut &mut [u8],
-    derived: bool,
+    markers: Markers,
 ) -> Result<Document<'a>> {
-    let mut out = Writer { table, derived };
     let model::Vault {
         id,
         required,
@@ -120,6 +119,14 @@ pub(super) fn project<'a>(
         extras,
     } in records
     {
+        // Every compact edit retains the displaced revision, including same-slot replacements.
+        let mut out = Writer {
+            table,
+            markers: match markers {
+                Markers::Initial if !history.is_empty() => Markers::Compare,
+                _ => markers,
+            },
+        };
         projected.push(Record {
             id: out.literal(id)?,
             current: out.revision(id, current)?,

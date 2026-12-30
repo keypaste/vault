@@ -43,6 +43,8 @@ The JSON follows the v1 model except for the record, revision and field ID strin
 
 For example, record ID `00000000000000000000000000000000` and slot zero produce `b1f7249a6fe4cb8bcfdf3760cb4c92e0`. The [codec tests](../src/storage/compact/tests.rs) cover fixed ID examples, conversion of the complete Shop fixture, a moved field, a deleted binding target, malformed tables, tampering and both sides of the expansion limit.
 
+The writer can skip regenerating IDs on records without history when it knows that every such record was created with slot IDs or decoded entirely from slot markers. Every compact edit retains history. Mixed inputs with literal IDs in an untouched record require exact comparisons. Converted files can keep every ID literal. These choices affect [processing cost](performance.md#compact-id-processing) and introduce no new markers.
+
 ## Run the checks
 
 With the [build prerequisites](../README.md#desktop-build) and locked dependencies cached, run from the repository root.

@@ -76,7 +76,7 @@ fn random(bytes: &mut [u8]) {
     unsafe { randombytes_buf(bytes.as_mut_ptr().cast(), bytes.len()) }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8] = b"0123456789abcdef";
     let mut result = String::with_capacity(2 * bytes.len());
     for &byte in bytes {
@@ -93,12 +93,16 @@ pub(crate) fn identifier() -> String {
 }
 
 pub(crate) fn fingerprint(bytes: &[u8]) -> Result<String> {
+    Ok(hex(&sha256(bytes)?))
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
     let mut digest = [0; 32];
     // SAFETY: SHA-256 writes 32 bytes and reads only the provided slice.
     if unsafe { crypto_hash_sha256(digest.as_mut_ptr(), bytes.as_ptr(), bytes.len() as u64) } != 0 {
         return Err(FAILURE);
     }
-    Ok(hex(&digest))
+    Ok(digest)
 }
 
 pub(crate) struct Reader {
@@ -228,6 +232,16 @@ impl Sealed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprints_keep_the_full_sha256_digest() -> Result<()> {
+        init()?;
+        assert_eq!(
+            fingerprint(b"abc")?,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        Ok(())
+    }
 
     #[test]
     fn publication_requires_exact_bytes_and_authenticated_read_back() -> Result<()> {

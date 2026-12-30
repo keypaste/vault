@@ -1,42 +1,50 @@
 # Measure a read and a login edit
 
-This comparison measures one operation on an encrypted file in a newly started process. It uses the public Vault API and the installed KeePassXC CLI. For repeated reads inside an unlocked Vault, see [binding lookup](index.md#measure-a-read-session).
+This comparison measures one operation on an encrypted file in a newly started process. It uses the public Vault API and the installed KeePassXC CLI. For repeated reads inside an unlocked vault, see [title and binding lookups](index.md#measure-a-read-session).
 
 ## A measured run
 
-**New compact records saved space.** After one edit at 1,000 logins, the native compact file was 28.6% smaller than the KDBX file. Converting an existing v1 file cut its size by 77.9% while preserving the IDs, leaving it 50.9% larger than KDBX. The 4,000 random record, revision and field IDs in the original fixture occupy 64,000 bytes in the compact table alone.
+**New compact records saved space.** After one edit at 1,000 logins, the native compact file was 28.8% smaller than the KDBX file. Converting an existing v1 file cut its size by 77.9% while preserving the IDs, leaving it 50.5% larger than KDBX. The 4,000 random record, revision and field IDs in the original fixture occupy 64,000 bytes in the compact table alone.
 
-**Read wall times at 1,000 logins were close.** Vault v1 finished first in four of eight read pairs against KeePassXC. KeePassXC had lower median CPU time and peak resident memory for reads and edits at both sizes. It finished every edit sooner. The [different password settings](#what-the-comparison-can-establish) matter when interpreting these results.
+**KeePassXC edited faster and used less peak memory** at both sizes. With 1,000 logins, median read times ranged from 49.57 to 55.14 ms. The [different password settings](#what-the-comparison-can-establish) matter when interpreting these results.
 
 These are medians of eight samples on Apple Silicon running macOS 26.6, with Vault 0.1.0 built in release mode using Rust 1.99.1, libsodium 1.0.22 and KeePassXC 2.7.12. **Vault** uses v1. **Converted** and **Native** use the same [experimental compact format](compact.md). Converted starts from the exact v1 fixture. Native creates the same logins with reconstructible initial IDs. Creation and conversion take place outside the timed operations.
 
 | Logins | Program | Operation | Wall (ms) | CPU (ms) | Peak RSS (MiB) | File (bytes) |
 |---:|---|---|---:|---:|---:|---:|
-|  | Vault | Version | 1.45 | 1.09 | 1.69 |  |
-|  | Compact | Version | 1.56 | 1.14 | 1.69 |  |
-|  | KeePassXC | Version | 16.13 | 13.83 | 22.61 |  |
-| 10 | Vault | Read | 46.96 | 46.34 | 66.05 | 4,288 |
-| 10 | Converted | Read | 46.37 | 45.72 | 66.03 | 1,232 |
-| 10 | Native | Read | 45.96 | 45.14 | 66.03 | 755 |
-| 10 | KeePassXC | Read | 26.84 | 23.94 | 25.12 | 2,574 |
-| 10 | Vault | Edit | 94.12 | 89.78 | 66.22 | 4,622 |
-| 10 | Converted | Edit | 95.11 | 90.66 | 66.27 | 1,316 |
-| 10 | Native | Edit | 94.34 | 90.28 | 66.30 | 811 |
-| 10 | KeePassXC | Edit | 34.77 | 31.85 | 25.38 | 2,574 |
-| 1,000 | Vault | Read | 47.97 | 47.08 | 66.05 | 412,168 |
-| 1,000 | Converted | Read | 47.65 | 46.61 | 66.03 | 91,079 |
-| 1,000 | Native | Read | 48.02 | 47.34 | 66.03 | 43,084 |
-| 1,000 | KeePassXC | Read | 48.16 | 44.84 | 29.74 | 60,446 |
-| 1,000 | Vault | Edit | 98.55 | 93.90 | 66.89 | 412,502 |
-| 1,000 | Converted | Edit | 96.18 | 91.86 | 67.05 | 91,168 |
-| 1,000 | Native | Edit | 98.66 | 94.17 | 67.14 | 43,146 |
-| 1,000 | KeePassXC | Edit | 73.47 | 70.08 | 30.16 | 60,430 |
+|  | Vault | Version | 1.58 | 1.16 | 1.72 |  |
+|  | Compact | Version | 1.44 | 1.05 | 1.70 |  |
+|  | KeePassXC | Version | 15.81 | 13.69 | 22.61 |  |
+| 10 | Vault | Read | 46.13 | 45.38 | 66.06 | 4,288 |
+| 10 | Converted | Read | 46.78 | 45.90 | 66.05 | 1,231 |
+| 10 | Native | Read | 47.90 | 46.92 | 66.05 | 755 |
+| 10 | KeePassXC | Read | 26.96 | 23.94 | 25.11 | 2,158 |
+| 10 | Vault | Edit | 95.14 | 89.91 | 66.23 | 4,622 |
+| 10 | Converted | Edit | 97.35 | 92.20 | 66.27 | 1,320 |
+| 10 | Native | Edit | 98.10 | 92.52 | 66.30 | 812 |
+| 10 | KeePassXC | Edit | 35.68 | 32.63 | 25.40 | 2,758 |
+| 1,000 | Vault | Read | 50.83 | 49.35 | 66.06 | 412,168 |
+| 1,000 | Converted | Read | 49.57 | 48.24 | 66.05 | 91,079 |
+| 1,000 | Native | Read | 55.14 | 53.00 | 66.05 | 43,084 |
+| 1,000 | KeePassXC | Read | 52.46 | 48.59 | 29.90 | 60,094 |
+| 1,000 | Vault | Edit | 107.08 | 99.98 | 66.89 | 412,502 |
+| 1,000 | Converted | Edit | 103.44 | 97.58 | 67.02 | 91,167 |
+| 1,000 | Native | Edit | 106.36 | 100.13 | 67.00 | 43,145 |
+| 1,000 | KeePassXC | Edit | 81.09 | 76.41 | 30.35 | 60,590 |
+
+## Compact ID processing
+
+The writer now reuses what it knows about [initial IDs](compact.md#how-the-experiment-stores-a-snapshot). On the same edited 1,000-login native file, compact encoding used 1.46 ms of CPU on `2325a22` and 0.76 ms with the change. ID strings in the original unlocked file reserved 128,000 bytes, down from 224,000. The string capacities exclude allocation overhead and other parts of the vault.
+
+These are separate diagnostic measurements. A temporary probe encoded an authenticated document in memory, including projection and compression. It excluded key derivation and disk access. The CPU figures are medians of three runs, each taking the median of seven four-encode batches and dividing by four. Both builds produced matching digests of the expanded document and packed body.
+
+Full edits showed a small memory saving and no consistent speedup. In 16 paired edits of the same native file, peak resident memory fell in 15 pairs, with a median reduction of 0.14 MiB. Elapsed time fell in seven pairs. Six rounds rotated the two builds and KeePassXC through all orders. Ten further rounds alternated the two builds alone. Each build reopened the other's output and checked the current and previous logins. The optional title index stays off for these single queries.
 
 ## What changed in v1
 
-The helper formerly copied the metadata of every record and historical revision into a JSON tree. The new [title lookup](catalog.md#reading-and-saving) scans current titles for a unique exact match and borrows the selected fields. It leaves the file format, revision checks and encryption profile unchanged.
+The helper formerly copied the metadata of every record and historical revision into a JSON tree. The direct [title lookup](catalog.md#reading-and-saving) scans current titles for a unique exact match and borrows the selected fields. It leaves the file format, revision checks and encryption profile unchanged.
 
-These separate measurements compare commit `46dad82` on the left with the updated default build on the right. Both used the same v1 input files. After one untimed round, five rounds alternated launch order. The earlier executable reopened and checked each edited output. File sizes stayed identical. Compare each pair within this run because system load differed from the four-way run.
+These earlier measurements compare commit `46dad82` on the left with the introduction of direct title lookup on the right. Both used the same v1 input files. After one untimed round, five rounds alternated launch order. The earlier executable reopened and checked each edited output. File sizes stayed identical. Compare each pair within this run because system load differed from the four-way run.
 
 | Logins | Task | Wall (ms) | CPU (ms) | Peak RSS (MiB) |
 |---:|---|---:|---:|---:|

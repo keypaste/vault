@@ -1,22 +1,22 @@
 //! One encrypted body holds a table of literal IDs and a zlib stream of projected JSON.
-use super::{CompactVault, ID_LENGTH, initial_id, projection};
+use super::{CompactVault, ID_LENGTH, Markers, initial_id, projection};
 use crate::buffer::Buffer;
 use crate::catalog::check_length;
 use crate::storage::{EncodingSize, encoded_size};
-use crate::{INVALID, LIMIT, Result, UNSUPPORTED, Vault, model};
+use crate::{INVALID, LIMIT, Result, UNSUPPORTED, Vault, crypto, model};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 const LENGTHS: usize = 8;
-const LITERAL: usize = 16;
+const LITERAL: usize = ID_LENGTH / 2;
 
-pub(super) fn encode(doc: &model::Vault, expanded: usize, derived: bool) -> Result<Buffer> {
+pub(super) fn encode(doc: &model::Vault, expanded: usize, markers: Markers) -> Result<Buffer> {
     let mut raw = false;
     let packed = Buffer::fill(expanded, |remaining| {
         let (header, mut output) = std::mem::take(remaining)
             .split_at_mut_checked(LENGTHS)
             .ok_or(INVALID)?;
         let available = output.len();
-        let view = projection::project(doc, &mut output, derived)?;
+        let view = projection::project(doc, &mut output, markers)?;
         let json = EncodingSize::UpperBound(expanded).encode(&view)?;
         drop(view);
         let table = available - output.len();
@@ -84,7 +84,7 @@ impl Ids<'_> {
                     .split_first_chunk::<LITERAL>()
                     .ok_or(INVALID)?;
                 self.remaining = rest;
-                *id = format!("{:032x}", u128::from_be_bytes(*bytes));
+                *id = crypto::hex(bytes);
             }
             "" => {
                 let (owner, slot) = recipe.ok_or(INVALID)?;
@@ -114,14 +114,20 @@ pub(super) fn decode(body: Buffer) -> Result<CompactVault> {
         size: encoded_size(&doc)?,
         derived: false,
     };
+    let mut initial = true;
     if table.is_some() {
         for record in &mut doc.records {
             ids.restore(&mut record.id, None)?;
+            let before = ids.remaining.len();
             for row in std::iter::once(&mut record.current).chain(&mut record.history) {
                 ids.restore(&mut row.id, Some((&record.id, 0)))?;
                 for (slot, field) in row.fields.iter_mut().enumerate() {
                     ids.restore(&mut field.id, Some((&record.id, slot + 1)))?;
                 }
+            }
+            // Only literal markers consume table bytes. Edited records are always checked on save.
+            if record.history.is_empty() && ids.remaining.len() != before {
+                initial = false;
             }
         }
         if !ids.remaining.is_empty() {
@@ -131,8 +137,12 @@ pub(super) fn decode(body: Buffer) -> Result<CompactVault> {
     model::validate(&doc)?;
     let mut inner = Vault::from_document(doc);
     inner.snapshot.counted(ids.size);
-    Ok(CompactVault {
-        inner,
-        derived: ids.derived,
-    })
+    let markers = if !ids.derived {
+        Markers::Literal
+    } else if initial {
+        Markers::Initial
+    } else {
+        Markers::Compare
+    };
+    Ok(CompactVault { inner, markers })
 }

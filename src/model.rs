@@ -333,14 +333,12 @@ object! {
 }
 
 fn check_id(value: &str) -> Result<()> {
-    if value.len() != 32
-        || !value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(INVALID);
-    }
-    Ok(())
+    let bytes: &[u8; 32] = value.as_bytes().try_into().map_err(|_| INVALID)?;
+    // Check both ranges for every byte so the compiler can process the fixed array in parallel.
+    let valid = bytes.iter().fold(true, |valid, &b| {
+        valid & (b.is_ascii_digit() | (b'a'..=b'f').contains(&b))
+    });
+    valid.then_some(()).ok_or(INVALID)
 }
 
 pub(crate) fn check_name(value: &str) -> Result<()> {
@@ -541,6 +539,21 @@ pub(crate) fn validate(doc: &Vault) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_require_exactly_32_lowercase_hex_digits() {
+        for i in 0..32 {
+            let mut bytes = *b"0123456789abcdef0123456789abcdef";
+            for byte in 0..=127 {
+                bytes[i] = byte;
+                let id = std::str::from_utf8(&bytes).unwrap();
+                assert_eq!(check_id(id).is_ok(), b"0123456789abcdef".contains(&byte));
+            }
+        }
+        for bad in ["0".repeat(31), "0".repeat(33), "é".repeat(16)] {
+            assert_eq!(check_id(&bad), Err(INVALID));
+        }
+    }
 
     #[test]
     fn members_are_required_once_by_decoded_name() {

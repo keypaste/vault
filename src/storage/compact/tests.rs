@@ -10,17 +10,22 @@ use std::fs;
 use std::io::Write;
 
 fn encode(doc: &model::Vault) -> Result<Buffer> {
-    codec::encode(doc, encoded_size(doc)?, true)
+    codec::encode(doc, encoded_size(doc)?, Markers::Compare)
 }
 
-fn round_trip(doc: &model::Vault) -> Result<()> {
-    let restored = decode(encode(doc)?)?;
+fn round_trip(vault: &CompactVault) -> Result<CompactVault> {
+    let doc = &vault.inner.snapshot.vault;
+    let body = codec::encode(doc, encoded_size(doc)?, vault.markers)?;
+    if matches!(vault.markers, Markers::Initial) {
+        assert!(body[..] == encode(doc)?[..]);
+    }
+    let restored = decode(body)?;
     assert!(restored.inner.snapshot.vault == *doc);
     assert_eq!(
         restored.inner.snapshot.compact_size()?,
         crate::storage::encoded_size(doc)?
     );
-    Ok(())
+    Ok(restored)
 }
 
 #[test]
@@ -42,7 +47,7 @@ fn encrypted_conversion_preserves_the_complete_shop_document() -> Result<()> {
     ));
     let reopened = CompactVault::open(&output, shop::PASSWORD)?;
     assert!(reopened.inner.snapshot.vault == vault.inner.snapshot.vault);
-    assert!(!reopened.derived);
+    assert!(matches!(reopened.markers, Markers::Literal));
     assert!(matches!(
         CompactVault::open(&output, b"different"),
         Err("authentication_or_crypto_failed")
@@ -61,11 +66,21 @@ fn encrypted_conversion_preserves_the_complete_shop_document() -> Result<()> {
 }
 
 #[test]
-fn only_exact_initial_id_matches_use_markers_across_edits_and_history() -> Result<()> {
+fn all_slots_use_the_decimal_recipe_and_first_half_of_the_digest() -> Result<()> {
     crypto::init()?;
     let owner = "0".repeat(32);
     assert_eq!(initial_id(&owner, 0)?, "b1f7249a6fe4cb8bcfdf3760cb4c92e0");
     assert_eq!(initial_id(&owner, 256)?, "fbe1c879d9e1d4043d100c5aa19ca71c");
+    for slot in 0..=model::MAX_FIELDS {
+        let full = crypto::fingerprint(format!("VLTCPX/1/{owner}/{slot}").as_bytes())?;
+        assert_eq!(initial_id(&owner, slot)?, &full[..ID_LENGTH]);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_exact_initial_id_matches_use_markers_across_edits_and_history() -> Result<()> {
+    crypto::init()?;
     let mut vault = CompactVault::convert(Vault::from_document(shop::shop()));
     let first = NewField {
         label: "first",
@@ -91,7 +106,7 @@ fn only_exact_initial_id_matches_use_markers_across_edits_and_history() -> Resul
         created.new_ids,
         [initial_id(owner, 1)?, initial_id(owner, 2)?]
     );
-    round_trip(&vault.inner.snapshot.vault)?;
+    let mut vault = round_trip(&vault)?;
     vault.inner.snapshot.vault.projects[0]
         .bindings
         .push(Binding {
@@ -129,7 +144,29 @@ fn only_exact_initial_id_matches_use_markers_across_edits_and_history() -> Resul
             .all(|field| field.id.is_empty())
     );
     // The binding to the deleted field stays broken and its historical target survives.
-    round_trip(doc)
+    round_trip(&vault)?;
+    Ok(())
+}
+
+#[test]
+fn one_literal_field_prevents_assuming_a_whole_row_is_derived() -> Result<()> {
+    let mut vault = CompactVault::new()?;
+    vault.create_record_with_fields("other", &[])?;
+    vault.create_record_with_fields(
+        "mixed",
+        &[NewField {
+            kind: FieldKind::Text,
+            label: "first",
+            value: "text",
+        }],
+    )?;
+    let mut doc = vault.inner.snapshot.vault;
+    doc.records[1].current.fields[0].id = "000000000000000000000000000000ab".into();
+    let mixed = decode(encode(&doc)?)?;
+    assert!(matches!(mixed.markers, Markers::Compare));
+    assert!(mixed.inner.snapshot.vault == doc);
+    round_trip(&mixed)?;
+    Ok(())
 }
 
 fn buffer(bytes: &[u8]) -> Result<Buffer> {
@@ -192,7 +229,9 @@ fn one_complete_bounded_stream_or_raw_json_is_required() -> Result<()> {
     assert!(matches!(decode(buffer(duplicate)?), Err(INVALID)));
     let doc = shop::shop();
     let raw = crate::storage::encode(&doc)?;
-    assert!(decode(raw)?.inner.snapshot.vault == doc);
+    let restored = decode(raw)?;
+    assert!(restored.inner.snapshot.vault == doc);
+    assert!(matches!(restored.markers, Markers::Literal));
     let body = encode(&doc)?;
     let length = u32::from_be_bytes(body[..4].try_into().unwrap());
     for wrong in [0, length - 1, length + 1, LIMIT as u32 + 1] {
@@ -223,6 +262,10 @@ fn compact_draft_selects_and_edits_through_its_own_interface() -> Result<()> {
             value: "initial",
         }],
     )?;
+    vault.create_record_with_fields("unchanged", &[])?;
+    assert!(matches!(vault.markers, Markers::Initial));
+    let mut vault = round_trip(&vault)?;
+    assert!(matches!(vault.markers, Markers::Initial));
     let (target, mut fields) = vault.record_by_title("test")?;
     assert!(target == initial.target);
     assert_eq!(fields.next().unwrap().id, initial.new_ids[0]);
@@ -236,7 +279,25 @@ fn compact_draft_selects_and_edits_through_its_own_interface() -> Result<()> {
     assert_eq!(previous.field_value(id)?.expose(), "initial");
     let inspection = serde_json::to_value(vault.inspect()).unwrap();
     assert_eq!(inspection["records"][0]["current"]["id"], current.current);
-    round_trip(&vault.inner.snapshot.vault)
+    vault.edit(&current, id, Edit::Replace("replacement"))?;
+    assert!(matches!(vault.markers, Markers::Initial));
+    let reopened = round_trip(&vault)?;
+    assert!(matches!(reopened.markers, Markers::Initial));
+    let (latest, mut fields) = reopened.title_index().record_by_title("test")?;
+    let replacement = fields.next().unwrap().id;
+    assert_ne!(replacement, id);
+    assert_eq!(
+        reopened.field_value(&latest, replacement)?.expose(),
+        "replacement"
+    );
+    assert!(matches!(
+        reopened.field_value(&latest, id),
+        Err("broken_field")
+    ));
+    let old = reopened.historical(&latest, &current.current)?;
+    assert_eq!(old.field_value(id)?.expose(), "updated");
+    round_trip(&reopened)?;
+    Ok(())
 }
 
 #[test]
