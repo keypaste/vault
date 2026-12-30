@@ -230,6 +230,60 @@ fn an_intentional_history_grant_names_exact_records_and_optional_file_versions()
 }
 
 #[test]
+fn selected_history_restore_requires_current_ownership_of_active_external_ids() -> Result<()> {
+    let store = Memory::default();
+    let (key, writers, signer) = keys()?;
+    let mut group = Group::new(key, writers.clone());
+    let mut row = Record::new(Search::new("Synthetic item"))?;
+    let id = row.id();
+    let stable = row.add_field("One", b"prior")?;
+    let other = row.add_field("Two", b"")?;
+    for (field, name) in [(stable, "stable"), (other, "retired")] {
+        let mut info = FieldInfo::default();
+        info.external_id = Some(name.into());
+        row.set_field_info(field, info)?;
+    }
+    let before = group.put(&store, &signer, &row)?;
+    let mut row = group.read(&store, id)?;
+    row.set_field_info(other, FieldInfo::default())?;
+    let after = group.put(&store, &signer, &row)?;
+    let mut row = group.read(&store, id)?;
+    row.set_value(stable, b"current")?;
+    group.put(&store, &signer, &row)?;
+    group.save(&store, &signer)?;
+
+    let selected = [before, after].map(|revision| SelectedRevision {
+        record: id,
+        revision,
+        files: vec![],
+    });
+    let access = Disclosure::Selected(&selected);
+    let mut next = group.rotated(&store, &signer, writers, &signer, access)?;
+    next.save(&store, &signer)?;
+    let history = next.history(&store, id)?;
+    let live = next.current(&store, id)?;
+    let current = next.read(&store, id)?;
+    assert!(current.names_withheld());
+    assert!(current.metadata().retired_ids.is_empty());
+    assert_eq!(
+        next.restore(&store, &signer, id, live, history[0]),
+        Err("external_id_history_withheld")
+    );
+    assert_eq!(next.current(&store, id)?, live);
+    assert!(!next.is_dirty());
+
+    next.restore(&store, &signer, id, live, history[1])?;
+    let restored = next.read(&store, id)?;
+    assert_eq!(restored.value(stable)?, b"prior");
+    assert_eq!(
+        restored.field_info(stable)?.external_id.as_deref(),
+        Some("stable")
+    );
+    assert!(restored.field_info(other)?.external_id.is_none());
+    Ok(())
+}
+
+#[test]
 fn rewrapping_a_shared_grant_expressly_leaves_the_previous_group_key_usable() -> Result<()> {
     let mut s = sample()?;
     let scope = s.key.scope();

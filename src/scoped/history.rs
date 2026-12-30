@@ -121,15 +121,19 @@ impl Group {
         drop(present);
         let mut chosen = self.read_version(store, id, prior)?;
         chosen.retain_names(&aliases, withheld)?;
-        let restored = chosen
+        let mut restored = chosen
             .imported_ids()
             .collect::<std::collections::HashMap<_, _>>();
         if existing.iter().any(|(name, field)| {
             restored
-                .get(name.as_str())
+                .remove(name.as_str())
                 .is_none_or(|prior| prior.as_ref().map(Id::bytes) != field.as_ref())
         }) {
             return Err("external_id_conflict");
+        }
+        // An unmatched active ID could have been retired in the withheld history.
+        if withheld && restored.values().any(Option::is_some) {
+            return Err("external_id_history_withheld");
         }
         drop(restored);
         for attachment in chosen.files() {
