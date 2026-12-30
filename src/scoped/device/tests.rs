@@ -12,6 +12,29 @@ fn committed() -> Result<(GroupKey, Checkpoint, Memory, Writers)> {
 }
 
 #[test]
+fn receives_the_independent_device_transfer_vector() -> Result<()> {
+    fn ascending<const N: usize>(start: u8) -> [u8; N] {
+        std::array::from_fn(|i| start + i as u8)
+    }
+
+    let packet = include_bytes!("../../../vectors/scoped/transfer.bin");
+    let scope = Scope {
+        owner: Id::from_bytes(ascending(0x20))?,
+        vault: Id::from_bytes(ascending(0x30))?,
+        group: Id::from_bytes(ascending(0x40))?,
+        generation: 0x0102_0304_0506_0708,
+    };
+    let device = DeviceKey::from_seed(&ascending(0x50))?;
+    let writer = SigningKey::from_seed(&ascending(0x70))?.writer();
+    let approver = SigningKey::from_seed(&ascending(0x90))?.writer();
+    let pin = Checkpoint::from_parts(ascending(0x00), writer);
+    let received = device.receive(packet, scope, pin, approver)?;
+    assert_eq!(received.scope(), scope);
+    assert_eq!(**received.key.0, ascending(0xb0));
+    Ok(())
+}
+
+#[test]
 fn restored_device_opens_the_committed_group_with_separate_approval() -> Result<()> {
     let (key, pin, store, writers) = committed()?;
     let approver = SigningKey::generate()?;

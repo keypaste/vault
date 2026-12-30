@@ -11,7 +11,7 @@ name = "vault_ffi"
 crate-type = ["cdylib"]
 
 [dependencies]
-vault = { path = "../..", features = ["scoped-experiment"] }
+vault = { path = "../..", features = ["scoped"] }
 zeroize = "1.9"
 
 [[example]]

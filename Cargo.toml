@@ -3,13 +3,14 @@ name = "vault"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Experimental encrypted vault library for scoped groups and portable v1 snapshots"
+description = "Encrypted vault library for scoped groups and portable v1 snapshots"
 repository = "https://github.com/keypaste/vault"
 publish = false
 
 [features]
-scoped-experiment = []
-keepass-exchange = ["scoped-experiment", "dep:chrono", "dep:roxmltree", "dep:flate2"]
+scoped = []
+scoped-experiment = ["scoped"]
+keepass-exchange = ["scoped", "dep:chrono", "dep:roxmltree", "dep:flate2"]
 
 [dependencies]
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std"] }
@@ -37,6 +38,10 @@ harness = false
 [[example]]
 name = "scoped_exchange"
 required-features = ["keepass-exchange"]
+
+[[example]]
+name = "scoped_conformance"
+required-features = ["scoped"]
 
 [workspace]
 members = ["bindings/c"]

@@ -1,1 +1,4 @@
 *.vault binary
+/vectors/scoped/** binary
+/vectors/scoped/*.md text eol=lf
+/vectors/scoped/**/identity.json text eol=lf

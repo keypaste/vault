@@ -1,5 +1,5 @@
-//! Use synthetic data while this engine is experimental. Enable the
-//! scoped-experiment feature for separately locked groups and signed versions.
+//! Use synthetic data pending production review. Enable the `scoped` feature
+//! for separately locked groups and signed versions.
 //!
 //! A trusted host owns an unlocked v1 vault.
 //!
@@ -19,12 +19,12 @@ mod model;
 mod operations;
 mod platform;
 pub mod recovery;
-#[cfg(feature = "scoped-experiment")]
+#[cfg(feature = "scoped")]
 pub mod scoped;
 #[cfg(test)]
 mod shop;
 mod storage;
-#[cfg(feature = "scoped-experiment")]
+#[cfg(feature = "scoped")]
 mod store;
 
 use std::path::Path;

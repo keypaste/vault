@@ -255,13 +255,13 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
         .open(&temp)
         .map_err(|_| IO)?;
     let pending = Staged::new(temp);
-    #[cfg(all(test, feature = "scoped-experiment"))]
+    #[cfg(all(test, feature = "scoped"))]
     crate::scoped::crash::hit("create");
     file.write_all(bytes).map_err(|_| IO)?;
-    #[cfg(all(test, feature = "scoped-experiment"))]
+    #[cfg(all(test, feature = "scoped"))]
     crate::scoped::crash::hit("write");
     file.sync_all().map_err(|_| IO)?;
-    #[cfg(all(test, feature = "scoped-experiment"))]
+    #[cfg(all(test, feature = "scoped"))]
     crate::scoped::crash::hit("file sync");
     platform::close(file)?;
     Ok(pending)
