@@ -1,0 +1,117 @@
+name: Scoped format conformance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [format-conformance]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Check on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    env:
+      RUSTDOCFLAGS: -Dwarnings
+      CARGO_TERM_COLOR: never
+      SODIUM_RELEASE: https://github.com/jedisct1/libsodium/releases/download/1.0.23-RELEASE
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build pinned libsodium for Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+            "$SODIUM_RELEASE/libsodium-1.0.23.tar.gz" -o sodium.tar.gz
+          echo '7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4  sodium.tar.gz' | shasum -a 256 -c -
+          mkdir source
+          tar -xf sodium.tar.gz -C source --strip-components=1
+          cd source
+          ./configure --quiet --prefix="$RUNNER_TEMP/sodium" --disable-static
+          make -s -j 3
+          make -s install
+          lib="$RUNNER_TEMP/sodium/lib"
+          echo "SODIUM_LIB_DIR=$lib" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            echo "SODIUM_LIBRARY=$lib/libsodium.dylib" >> "$GITHUB_ENV"
+          else
+            echo "LD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+            echo "SODIUM_LIBRARY=$lib/libsodium.so" >> "$GITHUB_ENV"
+          fi
+      - name: Install pinned libsodium for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'sodium.zip'
+          Invoke-WebRequest "$env:SODIUM_RELEASE/libsodium-1.0.23-msvc.zip" -OutFile $archive
+          $expected = '99500269599821142ec2391ee5b455c3b2a376b22a8230a5ba7e0da5443e5669'
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $expected) { throw 'Unexpected archive digest' }
+          $root = Join-Path $env:RUNNER_TEMP 'sodium'
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $dll = @(Get-ChildItem $root -Filter libsodium.dll -File -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\Release\\v143\\dynamic\\libsodium\.dll$' })
+          if ($dll.Count -ne 1) { throw 'Expected one x64 Visual Studio 2022 release DLL' }
+          $dir = $dll[0].DirectoryName
+          Get-Item (Join-Path $dir 'libsodium.lib') -ErrorAction Stop
+          "SODIUM_LIB_DIR=$dir" >> $env:GITHUB_ENV
+          "SODIUM_LIBRARY=$($dll[0].FullName)" >> $env:GITHUB_ENV
+          $dir >> $env:GITHUB_PATH
+      - name: Record environment and fetch locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          cargo --version
+          dotnet --list-sdks
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            echo "PYTHON=python" >> "$GITHUB_ENV"
+          else
+            echo "PYTHON=python3" >> "$GITHUB_ENV"
+          fi
+          cargo fetch --locked
+      - name: Build and lint default and scoped engines
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --frozen --release --all-targets -- -D warnings
+          cargo clippy --frozen --release --workspace --all-features --all-targets -- -D warnings
+          cargo build --frozen --release --features scoped --example scoped_conformance
+          cargo check --frozen --release --features scoped-experiment --lib
+      - name: Check fixed vectors and cross-language exchange
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=target/release/examples/scoped_conformance
+          if [[ "$RUNNER_OS" == "Windows" ]]; then exe="$exe.exe"; fi
+          "$PYTHON" -I -B tools/check_scoped.py "$exe"
+          "$PYTHON" -I -B tools/scoped_transfer.py
+      - name: Run Rust tests including process interruption and restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --frozen --release --workspace --all-features -- --test-threads=1
+          cargo doc --frozen --release --workspace --all-features --no-deps
+      - name: Run the native C and .NET probes
+        shell: bash
+        run: '"$PYTHON" -I -B bindings/c/tests/check.py --release'
+      - name: Check default v1 and the optional KeePassXC exchange
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --frozen --release -- --test-threads=1
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends keepassxc
+          cargo build --frozen --release --features keepass-exchange --example scoped_exchange
+          KEEPASSXC_CLI="$(command -v keepassxc-cli)" python3 -I -B tools/check_scoped_exchange.py target/release/examples/scoped_exchange
