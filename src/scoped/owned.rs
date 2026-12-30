@@ -462,4 +462,6 @@ mod merge;
 pub use merge::OwnedMerge;
 mod portable;
 #[cfg(test)]
+mod reliability;
+#[cfg(test)]
 mod tests;
