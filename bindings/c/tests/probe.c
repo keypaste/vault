@@ -3,6 +3,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 static void cleared(const uint8_t *bytes, size_t length) {
     for (size_t i = 0; i < length; ++i) {
@@ -10,16 +13,18 @@ static void cleared(const uint8_t *bytes, size_t length) {
     }
 }
 
-static uint64_t open_group(const char *root, const char *file) {
-    char path[VLT_MAX_PATH + 1];
-    int length = snprintf(path, sizeof(path), "%s/%s", root, file);
-    assert(length > 0 && length <= VLT_MAX_PATH);
-    FILE *input = fopen(path, "rb");
+static uint64_t open_group(const char *path, const char *file) {
+    FILE *input;
+#ifdef _WIN32
+    assert(fopen_s(&input, file, "rb") == 0);
+#else
+    input = fopen(file, "rb");
+#endif
     assert(input != NULL);
     uint8_t scope[VLT_SCOPE];
     assert(fread(scope, 1, sizeof(scope), input) == sizeof(scope));
     assert(fgetc(input) == EOF && fclose(input) == 0);
-    length = snprintf(path, sizeof(path), "%s/store", root);
+    size_t length = strlen(path);
     assert(length > 0 && length <= VLT_MAX_PATH);
     uint8_t password[] = "synthetic password";
     uint64_t handle = 0;
@@ -37,10 +42,11 @@ static int32_t find(uint64_t handle, const char *term, uint8_t out[VLT_SELECTION
                     label, sizeof(label) - 1, out);
 }
 
-int main(int argc, char **argv) {
-    assert(argc == 2 && vlt_abi_version() == 1);
-    uint64_t first = open_group(argv[1], "scope.bin");
-    uint64_t second = open_group(argv[1], "other.bin");
+/* The driver runs in the fixture directory and supplies the absolute store path. */
+static int probe(const char *store) {
+    assert(vlt_abi_version() == 1);
+    uint64_t first = open_group(store, "scope.bin");
+    uint64_t second = open_group(store, "other.bin");
     assert(first != second);
     uint8_t selected[VLT_SELECTION], other[VLT_SELECTION], draft[VLT_SELECTION];
     assert(find(first, "Separate login", selected) == VLT_MISSING);
@@ -73,7 +79,7 @@ int main(int argc, char **argv) {
     assert(vlt_clear(output, sizeof(output)) == VLT_OK);
     cleared(output, sizeof(output));
 
-    uint64_t reopened = open_group(argv[1], "scope.bin");
+    uint64_t reopened = open_group(store, "scope.bin");
     assert(reopened != first && reopened != second);
     assert(vlt_read(reopened, selected, output, sizeof(output), &count) == VLT_OK);
     const uint8_t original[] = {65, 0, 66, 255};
@@ -83,3 +89,18 @@ int main(int argc, char **argv) {
     puts("Synthetic C header and isolation checks passed.");
     return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv) {
+    assert(argc == 2);
+    char store[VLT_MAX_PATH + 1];
+    assert(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[1], -1,
+                               store, sizeof(store), NULL, NULL) > 0);
+    return probe(store);
+}
+#else
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    return probe(argv[1]);
+}
+#endif
