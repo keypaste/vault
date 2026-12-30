@@ -2,8 +2,46 @@
 
 use std::collections::HashMap;
 
+use crate::catalog::{record_info, unique_title};
+use crate::model::{self, Record};
 use crate::operations::{Resolved, resolve, resolve_direct};
-use crate::{Lookup, Result, Vault};
+use crate::{FieldInfo, Lookup, Result, Target, Vault};
+
+/// Records borrowed from one unlocked snapshot, sorted by current title.
+pub struct TitleIndex<'a> {
+    doc: &'a model::Vault,
+    records: Box<[&'a Record]>,
+}
+
+impl Vault {
+    /// Index current titles for repeated [Vault::record_by_title] queries.
+    /// Sorting in place uses one heap array of one reference per record.
+    /// Finish using the index before editing or locking the vault.
+    pub fn title_index(&self) -> TitleIndex<'_> {
+        let doc = &self.snapshot.vault;
+        let mut records: Box<[_]> = doc.records.iter().collect();
+        records.sort_unstable_by_key(|&record| record.current.title.as_ref());
+        TitleIndex { doc, records }
+    }
+}
+
+impl<'a> TitleIndex<'a> {
+    /// Return the same target, fields or error as [Vault::record_by_title].
+    /// The field iterator borrows the vault and can outlive the index.
+    pub fn record_by_title(
+        &self,
+        title: &str,
+    ) -> Result<(Target, impl Iterator<Item = FieldInfo<'a>> + use<'a>)> {
+        let first = self
+            .records
+            .partition_point(|r| r.current.title.as_ref() < title);
+        let matches = self.records[first..]
+            .iter()
+            .copied()
+            .take_while(|r| r.current.title.as_ref() == title);
+        Ok(record_info(self.doc, unique_title(matches)?))
+    }
+}
 
 // A few scans avoid building a temporary map of every record in a sparse vault.
 const SCAN_LIMIT: usize = 8;
@@ -75,7 +113,53 @@ impl<'a> BindingIndex<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Edit, FieldKind, crypto, model, shop};
+    use crate::{Edit, FieldKind, crypto, shop};
+
+    #[test]
+    fn title_index_matches_exact_scans_at_boundaries_and_between_duplicates() -> Result<()> {
+        let mut vault = Vault::new()?;
+        assert_eq!(
+            vault.title_index().record_by_title("").err(),
+            Some("missing_title")
+        );
+        for title in ["M", "Z", "A", "Café", "A", "M", "Cafe\u{301}", "Z", "M"] {
+            vault.create_record(title)?;
+        }
+        let index = vault.title_index();
+        for title in ["", "B", "café", "Café ", "ZZ"] {
+            assert_eq!(index.record_by_title(title).err(), Some("missing_title"));
+        }
+        for title in ["A", "M", "Z"] {
+            assert_eq!(index.record_by_title(title).err(), Some("ambiguous_title"));
+        }
+        for title in ["Café", "Cafe\u{301}"] {
+            let (target, fields) = index.record_by_title(title)?;
+            assert!(target == vault.record_by_title(title)?.0);
+            assert_eq!(fields.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_fields_outlive_the_index_and_rebuilding_excludes_history() -> Result<()> {
+        let mut vault = Vault::new()?;
+        let original = vault.create_record("Build")?;
+        vault.add_field(&original, FieldKind::Text, "User", "synthetic-user")?;
+        let current = vault.target(&original.owner)?;
+        vault.add_field(&current, FieldKind::Secret, "Token", "synthetic-token")?;
+        let (target, fields) = vault.title_index().record_by_title("Build")?;
+        let (direct, expected) = vault.record_by_title("Build")?;
+        assert!(target == direct);
+        fn metadata(field: FieldInfo<'_>) -> (&str, &str, Result<FieldKind>) {
+            (field.id, field.label, field.kind())
+        }
+        assert!(fields.map(metadata).eq(expected.map(metadata)));
+        vault.retitle(&target, "Release")?;
+        let index = vault.title_index();
+        assert_eq!(index.record_by_title("Build").err(), Some("missing_title"));
+        assert!(index.record_by_title("Release")?.0 == vault.target(&target.owner)?);
+        Ok(())
+    }
 
     fn metadata(hit: Lookup<'_>) -> [&str; 6] {
         [

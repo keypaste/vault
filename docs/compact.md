@@ -17,6 +17,8 @@ The Cargo feature `compact-experiment` enables `vault::compact::CompactVault`. T
 
 The experiment covers creation, conversion, inspection, selected reads, edits and fresh saves. The v1 recovery, receipt and merge interfaces stay separate. The writer uses the same authenticated read-back and no-overwrite publication as v1. That check verifies the bytes written. The benchmark separately reopens each output to check its contents.
 
+For repeated reads, `CompactVault::title_index` uses the same [current-title lookup](index.md#find-records-by-title) as v1. The index lives only in memory.
+
 File length is visible. With compression, the length can reflect similarities between values. The encoder borrows values and attachments while preparing the document. The compression library can retain internal copies outside the engine’s buffer clearing. These tradeoffs need review before any real use.
 
 ## How the experiment stores a snapshot

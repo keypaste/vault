@@ -63,7 +63,8 @@ The 8 MiB plaintext limit includes JSON overhead, history and encoded attachment
 |---|---|---|
 | Import a record with its initial fields | [`create_record_with_fields`](docs/batch.md) | Creates one current revision with no empty predecessor. |
 | Change several fields on one record | [`edit_fields`](docs/batch.md) | Checks the complete result, then applies every change together and retains one prior revision. A refusal leaves the draft unchanged. |
-| Resolve project variables | [`lookup` or `binding_index`](docs/index.md) | Use a direct lookup for occasional queries. Build an optional in-memory index for repeated reads of one snapshot. |
+| Find a record by title | [`record_by_title` or `title_index`](docs/index.md#find-records-by-title) | Select one exact current title. Duplicate titles require a different way to identify the record. |
+| Resolve project variables | [`lookup` or `binding_index`](docs/index.md#resolve-project-variables) | Look up an assignment by project ID, stage and variable. |
 | Examine an older version | [`historical`](docs/history.md) | Reads a selected revision and its attachments without restoring it. |
 | Make room at the 256-revision history limit | [`review_prune`](docs/history.md) | Shows the exact versions and attachment bytes affected. Only `apply()` removes them. Dropping the review cancels the change. |
 | Combine offline edits | [`sync::merge`](docs/sync.md) | Returns a separate draft or explicit conflicts. Concurrent edits to the same record can require review. The three inputs stay intact. |

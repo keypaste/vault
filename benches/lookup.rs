@@ -31,10 +31,10 @@ unsafe impl GlobalAlloc for Meter {
     }
 }
 
-fn heap(vault: &Vault) -> (usize, usize) {
+fn heap<T>(build: impl FnOnce() -> T) -> (usize, usize) {
     let before = LIVE.load(Relaxed);
     PEAK.store(before, Relaxed);
-    let index = black_box(vault.binding_index());
+    let index = black_box(build());
     let kept = LIVE.load(Relaxed) - before;
     let peak = PEAK.load(Relaxed) - before;
     drop(index);
@@ -119,6 +119,46 @@ fn batch<'a>(
     }
 }
 
+fn title_batch<T>(titles: &[String], count: usize, lookup: impl Fn(&str) -> Result<T>) {
+    for i in 0..count {
+        let title = black_box(&titles[i * 317 % titles.len()]);
+        let _ = black_box(lookup(title));
+    }
+}
+
+fn title_sessions(records: usize) -> Result<()> {
+    let mut vault = Vault::new()?;
+    let titles: Vec<_> = (0..records).map(|i| format!("Title {i:04}")).collect();
+    // Both strides visit each title once per cycle, in different orders.
+    for i in 0..records {
+        let record = vault.create_record(&titles[i * 173 % records])?;
+        vault.add_field(&record, FieldKind::Text, "Field", "")?;
+    }
+    let (kept, peak) = heap(|| vault.title_index());
+    let build = median_ns(|| drop(black_box(vault.title_index())));
+    println!("titles {records}  build+drop {build:.0} ns  kept {kept} B  peak {peak} B");
+    let index = vault.title_index();
+    for title in &titles {
+        assert!(vault.record_by_title(title)?.0 == index.record_by_title(title)?.0);
+    }
+    let hot = median_ns(|| title_batch(&titles, 1024, |s| index.record_by_title(s))) / 1024.0;
+    println!("existing index {hot:.1} ns per hit");
+    println!("hits   direct/index us including build+drop");
+    for count in [1, 8, 32, 1024] {
+        let scan = median_ns(|| title_batch(&titles, count, |s| vault.record_by_title(s)));
+        let built = median_ns(|| {
+            let fresh = vault.title_index();
+            title_batch(&titles, count, |s| fresh.record_by_title(s));
+        });
+        println!(
+            "{count:4} {direct:10.2}/{indexed:.2}",
+            direct = scan / 1000.0,
+            indexed = built / 1000.0
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     for (name, records, projects, per_project, shared) in [
         ("small", 4, 1, 8, false),
@@ -127,7 +167,7 @@ fn main() -> Result<()> {
         ("shared", 512, 8, 128, true),
     ] {
         let (vault, queries) = fixture(records, projects, per_project, shared)?;
-        let (kept, peak) = heap(&vault);
+        let (kept, peak) = heap(|| vault.binding_index());
         let build = median_ns(|| drop(black_box(vault.binding_index())));
         println!("{name}  build+drop {build:.0} ns  kept {kept} B  peak {peak} B");
         println!(
@@ -164,6 +204,9 @@ fn main() -> Result<()> {
                 "{path:7} {scan:10.1}/{hot:<10.1} {short:14.2}/{short_built:<10.2} {long:12.2}/{long_built:.2}"
             );
         }
+    }
+    for records in [10, 1000] {
+        title_sessions(records)?;
     }
     Ok(())
 }

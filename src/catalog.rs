@@ -174,6 +174,24 @@ fn record_target(doc: &model::Vault, record: &Record) -> Target {
     }
 }
 
+pub(crate) fn unique_title<'a>(
+    mut matches: impl Iterator<Item = &'a Record>,
+) -> Result<&'a Record> {
+    let record = matches.next().ok_or("missing_title")?;
+    if matches.next().is_some() {
+        return Err("ambiguous_title");
+    }
+    Ok(record)
+}
+
+pub(crate) fn record_info<'a>(
+    doc: &model::Vault,
+    record: &'a Record,
+) -> (Target, impl Iterator<Item = FieldInfo<'a>> + use<'a>) {
+    let fields = record.current.fields.iter().map(crate::inspect::field_info);
+    (record_target(doc, record), fields)
+}
+
 pub(crate) fn new_record(
     doc: &model::Vault,
     title: &str,
@@ -239,21 +257,17 @@ impl Vault {
     /// Select one exact current title and borrow its field metadata in stored order.
     /// Returns `missing_title` for no match or `ambiguous_title` for multiple matches.
     /// Keep the returned target and field ID to read or edit the selected revision.
+    /// For repeated queries on one snapshot, see [Vault::title_index].
     pub fn record_by_title<'a>(
         &'a self,
         title: &str,
     ) -> Result<(Target, impl Iterator<Item = FieldInfo<'a>> + use<'a>)> {
         let doc = &self.snapshot.vault;
-        let mut matches = doc
+        let matches = doc
             .records
             .iter()
             .filter(|r| r.current.title.as_ref() == title);
-        let record = matches.next().ok_or("missing_title")?;
-        if matches.next().is_some() {
-            return Err("ambiguous_title");
-        }
-        let fields = record.current.fields.iter().map(crate::inspect::field_info);
-        Ok((record_target(doc, record), fields))
+        Ok(record_info(doc, unique_title(matches)?))
     }
 
     /// Create an empty record and return its first editable revision.

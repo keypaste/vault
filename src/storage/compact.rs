@@ -100,6 +100,11 @@ impl CompactVault {
         self.inner.record_by_title(title)
     }
 
+    /// Index current titles for repeated lookups until the next edit.
+    pub fn title_index(&self) -> crate::index::TitleIndex<'_> {
+        self.inner.title_index()
+    }
+
     /// Select a record's current revision by its owner ID.
     pub fn target(&self, owner: &str) -> Result<Target> {
         self.inner.target(owner)
