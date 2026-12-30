@@ -141,12 +141,8 @@ impl DeviceKey {
         if status != 0 {
             return Err(FAILURE);
         }
-        let mut key = Secret::empty();
         let aad = &message[..message.len() - SEALED];
-        shared.open(aad, sealed, key.0.as_mut_slice())?;
-        if **key.0 == [0; 32] {
-            return Err(INVALID);
-        }
+        let key = shared.open_key(aad, sealed)?;
         Ok(GroupKey {
             scope: expected,
             key: key.into(),

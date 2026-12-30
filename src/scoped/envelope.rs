@@ -172,6 +172,15 @@ impl Secret {
         Ok(key)
     }
 
+    pub(super) fn open_key(&self, aad: &[u8], packet: &[u8]) -> Result<Self> {
+        let mut key = Self::empty();
+        self.open(aad, packet, key.0.as_mut_slice())?;
+        if **key.0 == [0; 32] {
+            return Err(INVALID);
+        }
+        Ok(key)
+    }
+
     pub(super) fn seal(&self, aad: &[u8], bytes: &[u8]) -> Result<Vec<u8>> {
         if !(1..=LIMIT).contains(&bytes.len()) {
             return Err(UNSUPPORTED);

@@ -251,12 +251,9 @@ impl GroupKey {
     pub fn version_key(&self, ticket: &Ticket) -> Result<VersionKey> {
         let author = ticket.verify_author(self.scope)?;
         let descriptor = &ticket.descriptor;
-        let mut key = Secret::empty();
-        self.key.open(
-            &descriptor.binding(self.scope),
-            &ticket.wrapped.0,
-            key.0.as_mut_slice(),
-        )?;
+        let key = self
+            .key
+            .open_key(&descriptor.binding(self.scope), &ticket.wrapped.0)?;
         Ok(VersionKey {
             author,
             scope: self.scope,
@@ -318,6 +315,20 @@ mod tests {
         for input in [r#"{"record":null}"#, "0", r#""Record""#] {
             assert!(serde_json::from_str::<ObjectKind>(input).is_err());
         }
+    }
+
+    #[test]
+    fn unwrapping_a_version_rejects_the_reserved_zero_key() -> Result<()> {
+        let signer = SigningKey::generate()?;
+        let key = GroupKey::generate(Id::random()?, Id::random()?)?;
+        let mut ticket = Ticket::file_layout(Id::random()?, 0)?;
+        ticket.descriptor.version = Id::random()?;
+        let aad = ticket.descriptor.binding(key.scope);
+        ticket.wrapped = Bytes(key.key.seal(&aad, &[0; 32])?.try_into().unwrap());
+        ticket.proof = Proof::new(key.scope, &ticket.descriptor, &ticket.wrapped, &signer)?;
+        assert_eq!(ticket.verify_author(key.scope)?, signer.writer());
+        assert!(matches!(key.version_key(&ticket), Err(INVALID)));
+        Ok(())
     }
 
     #[test]

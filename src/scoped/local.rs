@@ -189,12 +189,7 @@ impl PersonalKey {
 
     /// The caller supplies the expected group and current generation from trusted state.
     pub fn open_group(&self, bytes: &[u8], expected: Scope) -> Result<GroupKey> {
-        let mut key = Secret::empty();
-        self.key
-            .open(&self.group_context(expected)?, bytes, key.0.as_mut_slice())?;
-        if **key.0 == [0; 32] {
-            return Err(INVALID);
-        }
+        let key = self.key.open_key(&self.group_context(expected)?, bytes)?;
         Ok(GroupKey {
             scope: expected,
             key: key.into(),
