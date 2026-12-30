@@ -1,24 +1,39 @@
 //! Terminate a real child writer between syscalls. Nothing in this module is present in a library build.
 use super::{Checkpoint, DirectoryStore, Factors, Id, OwnedVault, Prepared, Record, Search, Store};
-use crate::{IO, Result, crypto, platform};
+use crate::{IO, Result, platform};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::{
     cell::Cell,
-    fs::{self, File},
-    os::unix::process::ExitStatusExt,
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
 
 thread_local! {static REMAINING: Cell<Option<usize>> = const {Cell::new(None)};}
 
+#[cfg(unix)]
+fn interrupt(point: &str) -> ! {
+    // SAFETY: this isolated child terminates only itself without running Rust destructors.
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGKILL);
+    }
+    panic!("failed to stop at {point}");
+}
+
+#[cfg(windows)]
+const INTERRUPTED: i32 = 73;
+
+#[cfg(windows)]
+fn interrupt(_: &str) -> ! {
+    // Skip Rust destructors and distinguish this stop from a test failure.
+    std::process::exit(INTERRUPTED)
+}
+
 pub(crate) fn hit(point: &str) {
     if let Some(n) = REMAINING.get() {
         if n == 1 {
-            // SAFETY: this isolated child terminates only itself without running Rust destructors.
-            unsafe {
-                libc::kill(libc::getpid(), libc::SIGKILL);
-            }
-            panic!("failed to stop at {point}");
+            interrupt(point);
         }
         REMAINING.set(Some(n - 1));
     }
@@ -70,7 +85,7 @@ fn fixture(store: &dyn Store) -> Result<Fixture> {
     })
 }
 
-fn child(path: &Path) -> Result<()> {
+fn child(path: &Path, at: usize) -> Result<()> {
     let src: Fixture = serde_json::from_slice(&fs::read(path.join("fixture")).unwrap()).unwrap();
     let store = DirectoryStore::open(&path.join("vault"))?;
     let journal = |prepared: Prepared| {
@@ -81,9 +96,12 @@ fn child(path: &Path) -> Result<()> {
         hit("checked proposal");
         staged.replace(&final_path).map_err(|_| IO)?;
         hit("published proposal");
-        File::open(path)
+        #[cfg(unix)]
+        fs::File::open(path)
             .and_then(|d| d.sync_all())
             .map_err(|_| IO)?;
+        #[cfg(windows)]
+        assert_eq!(fs::read(&final_path).unwrap(), bytes);
         hit("saved proposal");
         Ok(())
     };
@@ -94,10 +112,6 @@ fn child(path: &Path) -> Result<()> {
     let mut row = group.read(&root, src.record)?;
     row.set_value(src.field, b"changed")?;
     row.set_search(Search::new("changed"))?;
-    let at = std::env::var("VAULT_TEST_BOUNDARY")
-        .unwrap()
-        .parse()
-        .unwrap();
     REMAINING.set(Some(at));
     group.replace_file(&root, &writer, &mut row, src.file, b"changed")?;
     group.put(&root, &writer, &row)?;
@@ -149,19 +163,28 @@ fn verify(s: &dyn Store, src: &Fixture, pin: Checkpoint) -> Result<()> {
 
 #[test]
 fn whole_save_survives_each_process_termination() -> Result<()> {
-    if let Some(path) = std::env::var_os("VAULT_TEST_WRITER") {
-        return child(Path::new(&path));
+    // Replacement precedes directory sync on Unix and destination readback on Windows.
+    const STEPS: usize = 6;
+    // File, record, index and catalog precede the journal, backup and head.
+    const JOURNAL_REPLACED: usize = 5 * STEPS - 1;
+    const BACKUP_REPLACED: usize = 6 * STEPS - 1;
+    const HEAD_REPLACED: usize = 7 * STEPS - 1;
+    const CUTS: usize = 7 * STEPS;
+    let directory = |id: Id| std::env::temp_dir().join(format!("save-{}", id.hex()));
+    if let Ok(writer) = std::env::var("VAULT_TEST_WRITER") {
+        let at: usize = std::env::var("VAULT_TEST_BOUNDARY")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=CUTS + 1).contains(&at));
+        return child(&directory(Id::parse(&writer)?).join(at.to_string()), at);
     }
-    crypto::init()?;
-    let dir = Scratch(std::env::temp_dir().join(format!("save-{}", crypto::identifier())));
+    let id = Id::random()?;
+    let dir = Scratch(directory(id));
     platform::create_test_dir(&dir.0);
     let original = dir.0.join("original");
     platform::create_test_dir(&original);
     let src = fixture(&DirectoryStore::open(&original)?)?;
-    let mut old = 0;
-    let mut new = 0;
-    // Six durability boundaries each for file, record, index, catalog, host journal, backup and head.
-    const CUTS: usize = 7 * 6;
     for boundary in 1..=CUTS + 1 {
         let trial = dir.0.join(boundary.to_string());
         let path = trial.join("vault");
@@ -178,14 +201,21 @@ fn whole_save_survives_each_process_termination() -> Result<()> {
                 "scoped::crash::whole_save_survives_each_process_termination",
                 "--test-threads=1",
             ])
-            .env("VAULT_TEST_WRITER", &trial)
+            .env("VAULT_TEST_WRITER", id.hex())
             .env("VAULT_TEST_BOUNDARY", boundary.to_string())
             .output()
             .unwrap();
         if boundary <= CUTS {
+            #[cfg(unix)]
             assert_eq!(
                 run.status.signal(),
                 Some(libc::SIGKILL),
+                "cut {boundary}: {run:?}"
+            );
+            #[cfg(windows)]
+            assert_eq!(
+                run.status.code(),
+                Some(INTERRUPTED),
                 "cut {boundary}: {run:?}"
             );
         } else {
@@ -194,34 +224,30 @@ fn whole_save_survives_each_process_termination() -> Result<()> {
 
         let store = DirectoryStore::open(&path)?;
         let proposal = trial.join("proposal");
-        let pin = if proposal.try_exists().unwrap() {
+        let published = proposal.try_exists().unwrap();
+        assert_eq!(published, boundary >= JOURNAL_REPLACED, "cut {boundary}");
+        let pin = if published {
             let prepared: Prepared = serde_json::from_slice(&fs::read(proposal).unwrap()).unwrap();
             assert_eq!(
                 (prepared.namespace, prepared.base),
                 (src.vault, Some(src.old))
             );
+            assert!(![src.first, src.old].contains(&prepared.candidate));
             prepared.observed(&store)?.unwrap()
         } else {
             src.old
         };
+        assert_eq!(pin == src.old, boundary < HEAD_REPLACED, "cut {boundary}");
         verify(&store, &src, pin)?;
         let backup = store.backup(&src.vault.hex())?.ok_or(IO)?;
-        let previous = if backup.head(&src.vault.hex())? == Some(src.old.address()) {
+        let previous = if boundary >= BACKUP_REPLACED {
             src.old
         } else {
             src.first
         };
         verify(&backup, &src, previous)?;
-        if pin == src.old {
-            old += 1;
-        } else {
-            new += 1;
-            assert_eq!(previous, src.old);
-        }
         fs::remove_dir_all(&trial).unwrap();
     }
-    // Only head replacement, the final directory flush and the normal completion see the successor.
-    assert_eq!((old, new), (CUTS - 2, 3));
     Ok(())
 }
 

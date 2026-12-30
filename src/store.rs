@@ -95,13 +95,15 @@ fn verify(path: &Path, bytes: &[u8]) -> Result<()> {
 fn publish(path: &Path, bytes: &[u8], uncertain: &'static str) -> Result<()> {
     let staged = storage::stage(path, bytes)?;
     verify(&staged.path, bytes)?;
-    #[cfg(all(test, unix, feature = "scoped-experiment"))]
+    #[cfg(all(test, feature = "scoped-experiment"))]
     crate::scoped::crash::hit("read back");
     staged.replace(path).map_err(|_| uncertain)?;
-    #[cfg(all(test, unix, feature = "scoped-experiment"))]
+    #[cfg(all(test, feature = "scoped-experiment"))]
     crate::scoped::crash::hit("replace");
     #[cfg(windows)]
     verify(path, bytes).map_err(|_| uncertain)?;
+    #[cfg(all(test, windows, feature = "scoped-experiment"))]
+    crate::scoped::crash::hit("destination read back");
     Ok(())
 }
 
@@ -114,7 +116,7 @@ fn sync_directory(_: &File) -> Result<()> {
 #[cfg(unix)]
 fn sync_directory(lock: &File) -> Result<()> {
     lock.sync_all().map_err(|_| IO)?;
-    #[cfg(all(test, unix, feature = "scoped-experiment"))]
+    #[cfg(all(test, feature = "scoped-experiment"))]
     crate::scoped::crash::hit("directory sync");
     Ok(())
 }

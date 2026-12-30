@@ -3,7 +3,7 @@
 //! The host controls permission to open or delegate data. One version of a
 //! record contains all its fields. A version key opens that entire version.
 mod archive;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod crash;
 mod device;
 mod envelope;
