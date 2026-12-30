@@ -20,11 +20,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install libsodium on Linux
+      - name: Install libsodium and KeePassXC on Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libsodium-dev
+          sudo apt-get install -y --no-install-recommends libsodium-dev keepassxc
       - name: Install libsodium on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -43,3 +43,8 @@ jobs:
         run: cargo test --locked --release -- --test-threads=1
       - name: Run the offline merge example
         run: cargo run --locked --release --example merge
+      - name: Verify the comparison fixtures and edits
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release --example bench_vault
+          python3 -I -B tools/compare.py --samples 1

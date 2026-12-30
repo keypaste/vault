@@ -32,6 +32,8 @@ python3 tools/compare.py
 
 If the CLI is outside your search path, pass `--keepassxc /path/to/keepassxc-cli`. On macOS the application bundle usually contains `/Applications/KeePassXC.app/Contents/MacOS/keepassxc-cli`. Pass `--vault /path/to/bench_vault` for a nonstandard build location. The driver uses three samples per operation by default. Use `--samples 1` to check the setup quickly.
 
+The [Linux check](../.github/workflows/desktop.yml) uses one sample to verify the fixtures and results. It has no performance threshold. Collect repeated measurements on the same machine for timing comparisons.
+
 The [driver](../tools/compare.py) generates 10 and 1,000 distinct synthetic logins. Each has a title, a username and a reproducible 24-character password. It imports the same data through KeePassXC XML and Vault field batches. The [Rust helper](../examples/bench_vault.rs) accepts only the public test key. Passwords travel over standard input. A private temporary directory holds the plaintext fixture and encrypted files and is removed on exit. Never supply real data.
 
 ## What each row measures
