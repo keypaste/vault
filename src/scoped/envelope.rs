@@ -1,8 +1,31 @@
-use crate::{INVALID, LIMIT, Result, UNSUPPORTED, crypto};
+use crate::{INVALID, LIMIT, Result, UNSUPPORTED, crypto, model::object};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
 pub(super) const OVERHEAD: usize = 24 + crypto::TAG;
+
+// Serde also accepts {"variant":null} for a unit enum. A JSON variant identifier is a string.
+macro_rules! string_kind {
+    ($(#[$attr:meta])* pub enum $name:ident { $($(#[$member:meta])* $variant:ident),+ $(,)? }) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($(#[$member])* $variant),+ }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+                #[derive(serde::Deserialize)]
+                #[serde(variant_identifier, rename_all = "snake_case")]
+                enum Name { $($variant),+ }
+
+                Ok(match serde::Deserialize::deserialize(de)? {
+                    $(Name::$variant => Self::$variant),+
+                })
+            }
+        }
+    };
+}
+pub(super) use string_kind;
 
 // Fixed-width, lowercase hex for public IDs, digests and ciphertext only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,14 +108,15 @@ impl Id {
     }
 }
 
-/// A key belongs to one owner, vault, group and generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Scope {
-    pub owner: Id,
-    pub vault: Id,
-    pub group: Id,
-    pub generation: u64,
+object! {
+    /// A key belongs to one owner, vault, group and generation.
+    #[derive(Copy, Debug)]
+    pub struct Scope {
+        owner: Id,
+        vault: Id,
+        group: Id,
+        generation: u64,
+    }
 }
 
 impl Scope {
@@ -193,5 +217,17 @@ impl GroupKey {
 
     pub fn scope(&self) -> Scope {
         self.scope
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_json_requires_named_members() {
+        let array =
+            serde_json::to_vec(&(Bytes([1; 16]), Bytes([2; 16]), Bytes([3; 16]), 1)).unwrap();
+        assert!(serde_json::from_slice::<Scope>(&array).is_err());
     }
 }

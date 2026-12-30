@@ -150,11 +150,11 @@ macro_rules! object {
     ($(#[$attr:meta])* $name:ident $body:tt) => {
         $crate::model::object! { $(#[$attr])* pub(crate) struct $name $body }
     };
-    ($(#[$attr:meta])* $vis:vis struct $name:ident { $($(#[$member:meta])* $field:ident: $ty:ty),+ $(,)? }) => {
+    (#[fields($fields:vis)] $(#[$attr:meta])* $vis:vis struct $name:ident { $($(#[$member:meta])* $field:ident: $ty:ty),+ $(,)? }) => {
         $(#[$attr])*
         #[derive(serde::Serialize, Clone, PartialEq, Eq)]
         $vis struct $name {
-            $($vis $field: $ty),+
+            $($fields $field: $ty),+
         }
 
         impl<'de> serde::Deserialize<'de> for $name {
@@ -169,6 +169,9 @@ macro_rules! object {
                 Ok(Self { $($field),+ })
             }
         }
+    };
+    ($(#[$attr:meta])* $vis:vis struct $name:ident $body:tt) => {
+        $crate::model::object! { #[fields($vis)] $(#[$attr])* $vis struct $name $body }
     };
 }
 pub(crate) use object;

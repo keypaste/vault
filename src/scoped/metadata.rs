@@ -1,5 +1,5 @@
 //! Portable item data. Operational choices and account preferences belong to the host.
-use super::{Id, record::valid_label};
+use super::{Id, envelope::string_kind, record::valid_label};
 use crate::{
     INVALID, Result, UNSUPPORTED,
     model::{bounded, object},
@@ -9,44 +9,46 @@ use zeroize::Zeroize;
 pub(super) const MAX_ALIASES: usize = 256;
 pub(super) const MAX_RETIRED: usize = 4096;
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ItemKind {
-    #[default]
-    Unclassified,
-    Login,
-    ApiKey,
-    Database,
-    Server,
-    SecureNote,
-    Card,
-    Identity,
-    SshKey,
-    Wifi,
-    Project,
-    Folder,
-    TrashFolder,
-    ProjectDefinition,
-    Environment,
+string_kind! {
+    #[derive(Default)]
+    pub enum ItemKind {
+        #[default]
+        Unclassified,
+        Login,
+        ApiKey,
+        Database,
+        Server,
+        SecureNote,
+        Card,
+        Identity,
+        SshKey,
+        Wifi,
+        Project,
+        Folder,
+        TrashFolder,
+        ProjectDefinition,
+        Environment,
+    }
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FieldType {
-    #[default]
-    Text,
-    Secret,
-    Url,
-    Email,
-    Date,
-    Note,
-    Otp,
-    Checkbox,
-    File,
-    Passkey,
-    PrivateKey,
-    Certificate,
-    Reference,
+string_kind! {
+    #[derive(Default)]
+    pub enum FieldType {
+        #[default]
+        Text,
+        Secret,
+        Url,
+        Email,
+        Date,
+        Note,
+        Otp,
+        Checkbox,
+        File,
+        Passkey,
+        PrivateKey,
+        Certificate,
+        Reference,
+    }
 }
 
 object! {
@@ -245,5 +247,26 @@ impl super::Group {
                 .field_info(field)?;
         }
         Ok(revision)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_kind_json_requires_a_string() {
+        let input = r#"{"retired_ids":[],"kind":"api\u005fkey","former_names":[]}"#;
+        let metadata: Metadata = serde_json::from_str(input).unwrap();
+        assert!(metadata == Metadata::new(ItemKind::ApiKey));
+        assert!(serde_json::from_str::<ItemKind>(r#"{"api_key":null}"#).is_err());
+    }
+
+    #[test]
+    fn field_type_json_requires_a_string() {
+        let input = r#"{"kind":"private_key","protected":false,"inferred":false}"#;
+        let info: FieldInfo = serde_json::from_str(input).unwrap();
+        assert!(info == FieldInfo::new(FieldType::PrivateKey));
+        assert!(serde_json::from_str::<FieldType>(r#"{"private_key":null}"#).is_err());
     }
 }

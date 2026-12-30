@@ -1,6 +1,6 @@
 use super::{
     GroupKey, Id, Scope, SigningKey, Store,
-    envelope::{Bytes, OVERHEAD, Secret},
+    envelope::{Bytes, OVERHEAD, Secret, string_kind},
     sign,
 };
 use crate::{
@@ -12,11 +12,11 @@ use zeroize::Zeroizing;
 const PART: usize = 1024 * 1024;
 const PARTS: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ObjectKind {
-    Record,
-    File,
+string_kind! {
+    pub enum ObjectKind {
+        Record,
+        File,
+    }
 }
 
 object! {
@@ -35,10 +35,14 @@ object! {
 #[serde(deny_unknown_fields)]
 enum Proof {
     #[serde(rename = "ed25519-v1")]
-    Ed25519 {
+    Ed25519(Ed25519Proof),
+}
+
+object! {
+    struct Ed25519Proof {
         writer: Bytes<32>,
         signature: Bytes<64>,
-    },
+    }
 }
 
 impl Proof {
@@ -54,21 +58,22 @@ impl Proof {
     fn new(scope: Scope, d: &Descriptor, wrapped: &Bytes<72>, signer: &SigningKey) -> Result<Self> {
         let writer = signer.writer();
         let signature = signer.sign(&Self::message(scope, d, wrapped, &writer))?;
-        Ok(Self::Ed25519 {
+        Ok(Self::Ed25519(Ed25519Proof {
             writer: Bytes(writer),
             signature: Bytes(signature),
-        })
+        }))
     }
 }
 
-/// References to encrypted bytes and the wrapped secret for one version.
-/// Store inside an authenticated, encrypted group index.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Ticket {
-    descriptor: Descriptor,
-    wrapped: Bytes<72>,
-    proof: Proof,
+object! {
+    #[fields(pub(self))]
+    /// References to encrypted bytes and the wrapped secret for one version.
+    /// Store inside an authenticated, encrypted group index.
+    pub struct Ticket {
+        descriptor: Descriptor,
+        wrapped: Bytes<72>,
+        proof: Proof,
+    }
 }
 
 fn dimensions(kind: ObjectKind, length: usize) -> Result<(usize, usize)> {
@@ -112,7 +117,7 @@ impl Ticket {
     pub fn verify_author(&self, scope: Scope) -> Result<[u8; 32]> {
         self.check()?;
         scope.check()?;
-        let Proof::Ed25519 { writer, signature } = self.proof;
+        let Proof::Ed25519(Ed25519Proof { writer, signature }) = self.proof;
         sign::verify(
             &writer.0,
             &Proof::message(scope, &self.descriptor, &self.wrapped, &writer.0),
@@ -122,8 +127,8 @@ impl Ticket {
     }
 
     pub(super) fn writer(&self) -> [u8; 32] {
-        let Proof::Ed25519 { writer, .. } = self.proof;
-        writer.0
+        let Proof::Ed25519(proof) = &self.proof;
+        proof.writer.0
     }
 
     pub fn id(&self) -> Id {
@@ -151,10 +156,10 @@ impl Ticket {
                 parts: vec![Bytes([0; 32]); count],
             },
             wrapped: Bytes([0; 72]),
-            proof: Proof::Ed25519 {
+            proof: Proof::Ed25519(Ed25519Proof {
                 writer: Bytes([0; 32]),
                 signature: Bytes([0; 64]),
-            },
+            }),
         })
     }
 
@@ -298,6 +303,27 @@ mod tests {
     use crate::scoped::testing::Memory;
 
     #[test]
+    fn ticket_json_requires_named_members() {
+        let mut ticket = Ticket::record_layout(Bytes([1; 16]), 1).unwrap();
+        ticket.descriptor.version = Bytes([2; 16]);
+        let array = serde_json::to_vec(&(ticket.descriptor, ticket.wrapped, ticket.proof)).unwrap();
+        assert!(serde_json::from_slice::<Ticket>(&array).is_err());
+    }
+
+    #[test]
+    fn proof_json_requires_named_members_in_the_payload() {
+        let proof = serde_json::json!({"ed25519-v1": [Bytes([1; 32]), Bytes([2; 64])]});
+        assert!(serde_json::from_str::<Proof>(&proof.to_string()).is_err());
+    }
+
+    #[test]
+    fn object_kind_json_requires_a_string() {
+        for input in [r#"{"record":null}"#, "0", r#""Record""#] {
+            assert!(serde_json::from_str::<ObjectKind>(input).is_err());
+        }
+    }
+
+    #[test]
     fn one_key_opens_exactly_one_record_or_file_version() -> Result<()> {
         let store = Memory::default();
         let signer = SigningKey::generate()?;
@@ -387,14 +413,12 @@ mod tests {
                 }
                 6 => changed.wrapped.0[0] ^= 1,
                 7 => {
-                    let Proof::Ed25519 { ref mut writer, .. } = changed.proof;
-                    writer.0 = SigningKey::generate()?.writer();
+                    let Proof::Ed25519(proof) = &mut changed.proof;
+                    proof.writer.0 = SigningKey::generate()?.writer();
                 }
                 _ => {
-                    let Proof::Ed25519 {
-                        ref mut signature, ..
-                    } = changed.proof;
-                    signature.0[0] ^= 1;
+                    let Proof::Ed25519(proof) = &mut changed.proof;
+                    proof.signature.0[0] ^= 1;
                 }
             }
             assert!(changed.verify_author(key.scope).is_err());

@@ -1,15 +1,16 @@
 //! The host can retain both trusted possibilities before publishing the new head.
 use super::{Checkpoint, Id, Store};
-use crate::{Result, recovery::COMMIT_UNCERTAIN};
+use crate::{Result, model::object, recovery::COMMIT_UNCERTAIN};
 
-/// Save in the host's independent, protected checkpoint store before replacing
-/// a group or root. Serialize competing writes and keep the previous backup pin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Prepared {
-    pub namespace: Id,
-    pub base: Option<Checkpoint>,
-    pub candidate: Checkpoint,
+object! {
+    /// Save in the host's independent, protected checkpoint store before replacing
+    /// a group or root. Serialize competing writes and keep the previous backup pin.
+    #[derive(Debug, Copy)]
+    pub struct Prepared {
+        namespace: Id,
+        base: Option<Checkpoint>,
+        candidate: Checkpoint,
+    }
 }
 
 impl Prepared {
@@ -36,6 +37,17 @@ mod tests {
         testing::{Memory, keys},
     };
     use std::cell::Cell;
+
+    #[test]
+    fn prepared_json_requires_named_members_and_allows_an_omitted_base() {
+        let namespace = Id::from_bytes([1; 16]).unwrap();
+        let candidate = Checkpoint::from_parts([2; 32], [3; 32]);
+        let object = serde_json::json!({"namespace": namespace, "candidate": candidate});
+        let entry: Prepared = serde_json::from_str(&object.to_string()).unwrap();
+        assert_eq!(entry.base, None);
+        let array = serde_json::to_vec(&(namespace, entry.base, candidate)).unwrap();
+        assert!(serde_json::from_slice::<Prepared>(&array).is_err());
+    }
 
     #[test]
     fn failed_journal_never_publishes_and_only_either_exact_checkpoint_can_recover() -> Result<()> {

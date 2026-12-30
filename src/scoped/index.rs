@@ -54,12 +54,14 @@ impl Writers {
     }
 }
 
-/// Retain the accepted version and signer independently of the object store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Checkpoint {
-    head: Bytes<32>,
-    writer: Bytes<32>,
+object! {
+    #[fields(pub(self))]
+    /// Retain the accepted version and signer independently of the object store.
+    #[derive(Copy, Debug)]
+    pub struct Checkpoint {
+        head: Bytes<32>,
+        writer: Bytes<32>,
+    }
 }
 
 impl Checkpoint {
@@ -618,6 +620,12 @@ impl Group {
 mod tests {
     use super::*;
     use crate::scoped::testing::{Memory, keys};
+
+    #[test]
+    fn checkpoint_json_requires_named_members() {
+        let array = serde_json::to_vec(&(Bytes([1; 32]), Bytes([2; 32]))).unwrap();
+        assert!(serde_json::from_slice::<Checkpoint>(&array).is_err());
+    }
 
     #[test]
     fn an_index_over_budget_never_stages_the_new_record() -> Result<()> {
