@@ -22,8 +22,8 @@ from struct import pack
 MIB = 1 << 20
 CATALOG = b"VLTOWN\x01\x01"
 UPDATE = b"VLTUPD\x03\x01" + pack(">HI", 1, 64)
-PERSONAL = b"VLTLK\x01\x01\x01"
 PASSWORD = b"scoped conformance only"
+KEY_FILE = b"\x00\xffKEY\r\n"
 SAMPLE = b"\x00\x7f\x80\xff\x0a"
 SEARCH = dict(title="Café ☕", sites=[], usernames=[], tags=["demo"], places=[])
 
@@ -159,6 +159,11 @@ def identifier(text):
     return data
 
 
+def personal_prefix(mask):
+    require(1 <= mask <= 7, "invalid factor mask")
+    return b"VLTLK\x01\x01" + bytes([mask])
+
+
 def sample_bytes(multipart):
     if multipart:
         return b"\x55" * MIB + b"\xaa" * MIB + SAMPLE
@@ -190,11 +195,18 @@ class Group:
         return (b"VLTSCP\x01\x01" + bytes([purpose]) + self.owner + self.vault
                 + self.group + pack(">Q", 1))
 
-    def password_key(self, salt):
-        require(len(salt) == 16, "wrong salt size")
-        slots = (pack(">BI", 1, len(PASSWORD)) + PASSWORD
-                 + pack(">BI", 2, 0) + pack(">BI", 4, 0))
-        factors = PERSONAL + self.owner + self.vault + bytes(32) + slots
+    def factor_key(self, prefix, salt, challenge):
+        require(len(salt) == 16 and len(challenge) == 32, "wrong salt or challenge size")
+        mask = prefix[-1]
+        require(mask & 4 or challenge == bytes(32), "challenge without hardware")
+
+        def slot(tag, value):
+            data = value if mask & tag else b""
+            return pack(">BI", tag, len(data)) + data
+
+        # The reversed challenge is a public test double for the hardware response.
+        slots = slot(1, PASSWORD) + slot(2, KEY_FILE) + slot(4, challenge[::-1])
+        factors = prefix + self.owner + self.vault + challenge + slots
         return output(sodium().crypto_pwhash, 32, 32, factors, len(factors), salt, 2, 64 * MIB, 2)
 
     def signer_aad(self):
@@ -250,10 +262,11 @@ def record(record_id, field_ids, empty, sample=None):
                 names=[], names_withheld=False, files=files)
 
 
-def write(directory: Path, *, vector=False, encode=None, multipart=False):
+def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1):
     """Create the public fixture. Tests may supply an encoder to exercise wire rules."""
-    require(not vector or (encode is None and not multipart),
+    require(not vector or (encode is None and not multipart and mask == 1),
             "fixed inputs are exclusive to the published vector")
+    prefix = personal_prefix(mask)
     directory.mkdir(mode=0o700)
     store = directory / "store"
     store.mkdir(mode=0o700)
@@ -312,9 +325,10 @@ def write(directory: Path, *, vector=False, encode=None, multipart=False):
     update = put(UPDATE + encrypted + sign(signing_key, aad + digest(encrypted)))
 
     salt, nonce = draw(16), draw(24)
-    header = PERSONAL + salt + nonce
-    sealed = seal(group.password_key(salt), header, personal_key, nonce)
-    personal = PERSONAL + salt + sealed + bytes(32)
+    challenge = draw() if mask & 4 else bytes(32)
+    header = prefix + salt + nonce
+    key = group.factor_key(prefix, salt, challenge)
+    personal = prefix + salt + seal(key, header, personal_key, nonce) + challenge
     signer = seal(personal_key, group.signer_aad(), seed, draw(24))
     wrapped = seal(personal_key, group.prefix(4), group_key, draw(24))
     catalog = group.catalog(personal, signer, wrapped, update)
@@ -340,7 +354,7 @@ def get(store, address, limit=8 * MIB):
     return packet
 
 
-def open_catalog(group, packet):
+def open_catalog(group, packet, mask):
     require(packet.startswith(CATALOG), "unexpected catalog header")
     verify(group.writer, packet[:-64], packet[-64:])
     encoded = packet[len(CATALOG):-64]
@@ -352,8 +366,9 @@ def open_catalog(group, packet):
     wrapped = raw(grant["wrapped"], 72)
     expected = group.catalog(personal, signer, wrapped, head)
     require(encoded == compact(expected), "unexpected catalog contents or encoding")
-    require(personal.startswith(PERSONAL) and personal[96:] == bytes(32), "wrong factors")
-    key = group.password_key(personal[8:24])
+    prefix = personal_prefix(mask)
+    require(personal.startswith(prefix), "wrong factors")
+    key = group.factor_key(prefix, personal[8:24], personal[96:])
     personal_key = unseal(key, personal[:48], personal[24:96])
     seed = unseal(personal_key, group.signer_aad(), signer)
     require(keypair(seed)[0] == group.writer, "signing seed does not match the pinned writer")
@@ -429,7 +444,7 @@ class Checked:
     versions: list
 
 
-def check(directory: Path, prior=None, *, multipart=False):
+def check(directory: Path, prior=None, *, multipart=False, mask=1):
     """Verify the public fixture, optionally after one independently authored edit."""
     identity = parse(read(directory / "identity.json", 4096))
     require(set(identity) == {"owner", "vault", "group", "head", "writer"}, "wrong identity")
@@ -439,7 +454,7 @@ def check(directory: Path, prior=None, *, multipart=False):
     store = directory / "store"
     head = read(store / (group.vault.hex() + ".head"), 64)
     require(head == identity["head"].encode("ascii"), "unexpected catalog head")
-    update, key, wrappers = open_catalog(group, get(store, identity["head"]))
+    update, key, wrappers = open_catalog(group, get(store, identity["head"]), mask)
     index = open_index(group, get(store, update), key)
     row = index["rows"][0]
     versions = row["history"] + [row["current"]]

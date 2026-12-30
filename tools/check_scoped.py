@@ -23,11 +23,14 @@ def snapshot(directory):
             if p.is_file() and p.name != ".vault.lock"}
 
 
-def engine(binary, action, directory, expected=None, *, source=None):
+def engine(binary, action, directory, expected=None, *, source=None, mask=None):
     args = [binary, action]
     if source is not None:
         args.append(source)
-    result = subprocess.run([*args, directory], capture_output=True, text=True, timeout=60)
+    args.append(directory)
+    if mask is not None:
+        args.append(str(mask))
+    result = subprocess.run(args, capture_output=True, text=True, timeout=60)
     observed = (result.returncode, result.stderr.strip())
     wanted = (1, expected) if expected else (0, "")
     require(observed == wanted, f"{action} {directory.name} expected {wanted}, got {observed}")
@@ -67,6 +70,17 @@ def round_trip(binary, work):
     require(snapshot(rust) == original_files, "refused creation changed the fixture")
     require(snapshot(fixture) == snapshot(VECTOR), "reading changed the fixture")
     print("Fixed bytes, both writer directions, retained history after edit and reopen passed.")
+
+
+def factor_round_trip(binary, work):
+    # The ordinary round trip already covers password alone (mask 1).
+    for mask in range(2, 8):
+        public = work / f"python-factors-{mask}"
+        write(public, mask=mask)
+        engine(binary, "check", public, mask=mask)
+        rust = work / f"rust-factors-{mask}"
+        engine(binary, "write", rust, mask=mask)
+        check(rust, mask=mask)
 
 
 def multipart_round_trip(binary, work):
@@ -154,6 +168,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="scoped-check-") as tmp:
         work = Path(tmp)
         round_trip(binary, work)
+        factor_round_trip(binary, work)
         multipart_round_trip(binary, work)
         passed = 0
         for name, encode, reason in cases():

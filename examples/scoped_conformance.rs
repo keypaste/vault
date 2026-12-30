@@ -1,22 +1,46 @@
 //! Public synthetic fixtures for scoped format interoperability checks.
 //! Only the test harness keeps the trusted identity alongside the private store.
 use serde::{Deserialize, Serialize};
-use std::{env, fs, path::Path, process::ExitCode};
+use std::{env, ffi::OsStr, fs, path::Path, process::ExitCode};
 use vault::{
     IO, Result,
     scoped::{
-        Checkpoint, DirectoryStore, Factors, FieldInfo, FieldType, Group, Id, ItemKind, Metadata,
-        OwnedVault, Record, Search, Store,
+        Checkpoint, DirectoryStore, Factors, FieldInfo, FieldType, Group, Hardware, Id, ItemKind,
+        Metadata, OwnedVault, Record, Search, Store,
     },
 };
+use zeroize::Zeroizing;
 
 const PASSWORD: &[u8] = b"scoped conformance only";
+const KEY_FILE: &[u8] = b"\0\xffKEY\r\n";
 const OLD_TOKEN: &[u8] = &[0, 1, 2, 0xff];
 const NEW_TOKEN: &[u8] = b"\0A\xff\nB";
 const NOTE: &[u8] = "line 1\n雪".as_bytes();
 const EMPTY_NAME: &str = "empty.bin";
 const SAMPLE_NAME: &str = "sample.bin";
 const SAMPLE: &[u8] = &[0, 0x7f, 0x80, 0xff, 0x0a];
+
+/// Public test double only. Reversing the challenge provides no secrecy.
+struct PublicHardware;
+
+impl Hardware for PublicHardware {
+    fn respond(&self, challenge: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(Zeroizing::new(challenge.iter().rev().copied().collect()))
+    }
+}
+
+fn fixture_factors(mask: &OsStr) -> Result<Factors<'static>> {
+    let mask = mask
+        .to_str()
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|m| (1..=7).contains(m))
+        .ok_or("invalid_factor_mask")?;
+    Ok(Factors {
+        password: (mask & 1 != 0).then_some(PASSWORD),
+        key_file: (mask & 2 != 0).then_some(KEY_FILE),
+        hardware: (mask & 4 != 0).then_some(&PublicHardware),
+    })
+}
 
 fn multipart_sample() -> Vec<u8> {
     const MIB: usize = 1 << 20;
@@ -72,14 +96,13 @@ fn write_identity(dir: &Path, identity: &Identity) -> Result<()> {
     fs::write(dir.join("identity.json"), bytes).map_err(|_| IO)
 }
 
-fn write(dir: &Path, sample: &[u8]) -> Result<()> {
+fn write(dir: &Path, sample: &[u8], factors: &Factors<'_>) -> Result<()> {
     let store = fresh_store(dir)?;
     let owner = Id::random()?;
     let vault = Id::random()?;
-    let factors = Factors::password(PASSWORD);
-    let (mut owned, group) = OwnedVault::create(&store, owner, vault, &factors)?;
+    let (mut owned, group) = OwnedVault::create(&store, owner, vault, factors)?;
     owned.publish()?;
-    let (signer, mut groups) = owned.unlock(&factors, &[group])?;
+    let (signer, mut groups) = owned.unlock(factors, &[group])?;
     let mut opened = groups.pop().ok_or("missing_group")?;
 
     let mut record = Record::new(search())?;
@@ -174,7 +197,7 @@ enum Action<'a> {
     Edit(&'a Path),
 }
 
-fn read(dir: &Path, action: Action<'_>) -> Result<()> {
+fn read(dir: &Path, action: Action<'_>, factors: &Factors<'_>) -> Result<()> {
     let bytes = fs::read(dir.join("identity.json")).map_err(|_| IO)?;
     let mut identity: Identity = serde_json::from_slice(&bytes).map_err(|_| "invalid_identity")?;
     let store = DirectoryStore::open(&dir.join("store"))?;
@@ -186,8 +209,7 @@ fn read(dir: &Path, action: Action<'_>) -> Result<()> {
             .map(|s| s.group)
             .filter(|&id| id != identity.group),
     );
-    let factors = Factors::password(PASSWORD);
-    let (signer, mut groups) = vault.unlock(&factors, &selected)?;
+    let (signer, mut groups) = vault.unlock(factors, &selected)?;
     for group in &groups {
         let mut failure = None;
         let report = group.check_all(&vault, |issue| failure = Some(issue.reason))?;
@@ -215,32 +237,40 @@ fn read(dir: &Path, action: Action<'_>) -> Result<()> {
             return Err("output_inside_source");
         }
         let destination = fresh_store(out)?;
-        let checkpoint = vault.copy_to(&destination, &factors)?;
+        let checkpoint = vault.copy_to(&destination, factors)?;
         let mut copy = OwnedVault::open(&destination, identity.owner, identity.vault, checkpoint)?;
         current.set_value(note, b"edited by Rust")?;
         group.put(&copy, &signer, &current)?;
         identity.checkpoint = copy.save(group, &signer)?;
         write_identity(out, &identity)?;
-        read(out, Action::Validate)?;
+        read(out, Action::Validate, factors)?;
     }
     Ok(())
 }
 
 fn run() -> Result<()> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    match args.as_slice() {
-        [action, dir] if action == "write" => write(Path::new(dir), SAMPLE),
-        [action, dir] if action == "check" => read(Path::new(dir), Action::Check(SAMPLE)),
-        [action, dir] if action == "write-multipart" => write(Path::new(dir), &multipart_sample()),
-        [action, dir] if action == "check-multipart" => {
-            read(Path::new(dir), Action::Check(&multipart_sample()))
+    let (args, factors) = match args.as_slice() {
+        [action, _, mask] if action == "write" || action == "check" => {
+            (&args[..2], fixture_factors(mask)?)
         }
-        [action, dir] if action == "validate" => read(Path::new(dir), Action::Validate),
+        args => (args, Factors::password(PASSWORD)),
+    };
+    match args {
+        [action, dir] if action == "write" => write(Path::new(dir), SAMPLE, &factors),
+        [action, dir] if action == "check" => read(Path::new(dir), Action::Check(SAMPLE), &factors),
+        [action, dir] if action == "write-multipart" => {
+            write(Path::new(dir), &multipart_sample(), &factors)
+        }
+        [action, dir] if action == "check-multipart" => {
+            read(Path::new(dir), Action::Check(&multipart_sample()), &factors)
+        }
+        [action, dir] if action == "validate" => read(Path::new(dir), Action::Validate, &factors),
         [action, dir, out] if action == "edit" => {
-            read(Path::new(dir), Action::Edit(Path::new(out)))
+            read(Path::new(dir), Action::Edit(Path::new(out)), &factors)
         }
         _ => Err(
-            "usage: scoped_conformance write|check|write-multipart|check-multipart|validate DIR | edit IN OUT",
+            "usage: scoped_conformance write|check DIR [MASK] | write-multipart|check-multipart|validate DIR | edit IN OUT",
         ),
     }
 }
