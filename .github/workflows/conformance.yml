@@ -99,6 +99,8 @@ jobs:
       - name: Create v1, Scoped 3 and CompactLogin file and directory samples
         shell: bash
         run: |
+          set -euo pipefail
+          "$PYTHON" -I -B .github/scripts/desktop-environment.py "target/release/examples/$EXE" --bridge
           "$PYTHON" -I -B tools/check_portability.py publish "target/release/examples/$EXE" \
             "${{ matrix.target }}" "$RUNNER_TEMP/outgoing"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -134,6 +136,8 @@ jobs:
       - name: Verify vaults from the five other desktops
         shell: bash
         run: |
+          set -euo pipefail
+          "$PYTHON" -I -B .github/scripts/desktop-environment.py "target/release/examples/$EXE"
           "$PYTHON" -I -B tools/check_portability.py receive "target/release/examples/$EXE" \
             "${{ matrix.target }}" "$RUNNER_TEMP/incoming"
 

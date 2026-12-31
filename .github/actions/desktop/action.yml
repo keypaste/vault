@@ -26,6 +26,3 @@ runs:
           echo "EXE=scoped_conformance" >> "$GITHUB_ENV"
         fi
         cargo fetch --locked
-    - name: Record the test filesystem and the loaded Python library
-      shell: bash
-      run: '"$PYTHON" -I -B .github/scripts/desktop-environment.py'
