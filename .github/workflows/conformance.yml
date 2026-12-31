@@ -2,6 +2,11 @@ name: Scoped format conformance
 
 on:
   workflow_dispatch:
+    inputs:
+      desktop_only:
+        description: Run the six desktop targets and their exchanges only
+        type: boolean
+        default: false
   push:
     branches: [format-conformance, platform-reliability]
 
@@ -49,12 +54,35 @@ jobs:
           exe="target/release/examples/$EXE"
           "$PYTHON" -I -B tools/check_scoped.py "$exe"
           "$PYTHON" -I -B tools/scoped_transfer.py "$exe"
+          "$PYTHON" -I -B tools/check_paged.py "$exe"
+      - name: Validate the CBOR schemas and deterministic examples
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/schema"
+          python="$RUNNER_TEMP/schema/bin/python"
+          echo "cddl-verifier==1.5.3 --hash=sha256:8b7a78ddd4db6bd43e878c3f28c4ba239931b5e7db60e9168de3fd345d3f068b" > "$RUNNER_TEMP/schema.txt"
+          "$python" -m pip install --only-binary=:all: --require-hashes --no-deps -r "$RUNNER_TEMP/schema.txt"
+          "$python" -I -B tools/check_schema.py
       - name: Run Rust tests including process interruption and restart
         shell: bash
         run: |
           set -euo pipefail
           cargo test --frozen --release --workspace --all-features -- --test-threads=1
           cargo doc --frozen --release --workspace --all-features --no-deps
+      - name: Recover from storage exhaustion on a dedicated 1 MiB filesystem
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          VAULT_TEST_VOLUME=$(mktemp -d "$RUNNER_TEMP/capacity.XXXXXXXX")
+          export VAULT_TEST_VOLUME
+          sudo mount -t tmpfs -o "size=1m,mode=0700,uid=$(id -u),gid=$(id -g),nodev,nosuid,noexec" tmpfs "$VAULT_TEST_VOLUME"
+          trap 'sudo umount "$VAULT_TEST_VOLUME" && rmdir "$VAULT_TEST_VOLUME"' EXIT
+          mkdir "$VAULT_TEST_VOLUME/directory"
+          cargo test --frozen --release -p vault --all-features --test limited_space -- --ignored --test-threads=1
       - name: Run the native C and .NET probes
         shell: bash
         run: '"$PYTHON" -I -B bindings/c/tests/check.py --release'
@@ -68,7 +96,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends keepassxc
           cargo build --frozen --release --features keepass-exchange --example scoped_exchange
           KEEPASSXC_CLI="$(command -v keepassxc-cli)" python3 -I -B tools/check_scoped_exchange.py target/release/examples/scoped_exchange
-      - name: Create fresh public v1 and Scoped 3 vaults
+      - name: Create v1, Scoped 3 and CompactLogin file and directory samples
         shell: bash
         run: |
           "$PYTHON" -I -B tools/check_portability.py publish "target/release/examples/$EXE" \
@@ -95,8 +123,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/desktop
-      - name: Build a fresh reader
-        run: cargo build --frozen --features scoped --example scoped_conformance
+      - name: Build a fresh release reader
+        run: cargo build --frozen --release --features scoped --example scoped_conformance
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: vault-*
@@ -106,10 +134,11 @@ jobs:
       - name: Verify vaults from the five other desktops
         shell: bash
         run: |
-          "$PYTHON" -I -B tools/check_portability.py receive "target/debug/examples/$EXE" \
+          "$PYTHON" -I -B tools/check_portability.py receive "target/release/examples/$EXE" \
             "${{ matrix.target }}" "$RUNNER_TEMP/incoming"
 
   emulated:
+    if: ${{ !inputs.desktop_only }}
     name: Emulate ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -154,6 +183,7 @@ jobs:
             ${{ matrix.cpu }} ${{ matrix.expected }}
 
   mobile:
+    if: ${{ !inputs.desktop_only }}
     name: Link ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -176,6 +206,7 @@ jobs:
         run: bash .github/scripts/link-mobile.sh ${{ matrix.target }}
 
   freebsd:
+    if: ${{ !inputs.desktop_only }}
     name: Compile FreeBSD libraries
     runs-on: ubuntu-24.04
     timeout-minutes: 8
