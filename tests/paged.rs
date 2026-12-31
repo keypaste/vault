@@ -153,7 +153,7 @@ struct PrivateDir(PathBuf);
 impl PrivateDir {
     fn new() -> Result<Self> {
         let path = std::env::temp_dir().join(format!("vault-paged-{}", Id::random()?.hex()));
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

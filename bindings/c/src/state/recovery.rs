@@ -217,7 +217,7 @@ impl Drop for Scratch {
 #[test]
 fn lost_reply_requires_lock_and_reopen_with_the_published_pin() -> Result<()> {
     let path = std::env::temp_dir().join(format!("vault-abi-{}", Id::random()?.hex()));
-    let mut create = fs::DirBuilder::new();
+    let create = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

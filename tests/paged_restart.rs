@@ -247,7 +247,7 @@ fn paged_replicas_merge_across_restarts() -> Result<()> {
     }
 
     let path = env::temp_dir().join(format!("vault-restart-{}", Id::random()?.hex()));
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
