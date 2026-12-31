@@ -1,0 +1,1022 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Follow a secret from an application to a field in a Keypaste Vault group. Inspect the record layout and fixed CBOR examples.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Keypaste Vault · Field guide</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --paper:#fcfcfa; --panel:#fff; --rail:#f4f5f2; --soft:#f5f6f4; --ink:#172c31; --quiet:#53656a;
+  --rule:#d9e0dd; --wire:#8ba19e; --jade:#006659; --mint:#e1f3ec; --blue:#305794; --ice:#eaf0fc;
+  --amber:#844516; --honey:#fff2db; --red:#a13527; --rose:#ffebe5; --accent:#007367;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+}
+@media(prefers-color-scheme:dark){
+  :root{--paper:#111a1e;--panel:#172428;--soft:#1c2b30;--rail:#131f23;--ink:#edf6f2;--quiet:#afc2c6;--rule:#32464b;--wire:#839e9f;--jade:#8ae3c6;--mint:#183f39;--blue:#aecaff;--ice:#21365a;--amber:#ffc78f;--honey:#412f20;--red:#ffa799;--rose:#462b29;--accent:#68dac3}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 var(--font);-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}
+button{background:none;text-align:inherit;border:0;padding:0}
+a{color:var(--jade);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+[hidden]{display:none!important}
+h1,h2,h3,p,dl,dd,pre,ol,ul{margin:0}
+h1,h2,h3{line-height:1.18;text-wrap:balance}
+h1{font-size:clamp(30px,3vw,42px);font-weight:650;letter-spacing:-.045em}
+h2{font-size:22px;letter-spacing:-.028em}
+h3{font-size:16px;letter-spacing:-.012em}
+code,.mono,kbd{font: .91em/1.5 var(--mono);overflow-wrap:anywhere}
+small,.small{font-size:13px;line-height:1.48}
+p{max-width:68ch;overflow-wrap:anywhere}
+strong,b{font-weight:620}
+svg{display:block;flex-shrink:0}
+.ico{width:19px;height:19px;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.label{font:600 11px/1.35 var(--mono);text-transform:uppercase;letter-spacing:.095em}
+.muted,small{color:var(--quiet)}
+.green{color:var(--jade)}.blue{color:var(--blue)}
+.flex,.split,.tag,.source,.link,.navItem,.brand,.searchBtn,.crumb,.legend,.foot a{display:flex;align-items:center;gap:9px}
+.split{justify-content:space-between;flex-wrap:wrap}
+.stack{display:grid;gap:16px;align-content:start;min-width:0}
+.stack>*{min-width:0}.tight{gap:8px}.space{gap:24px}
+hr{border:0;border-top:1px solid var(--rule);margin:0}
+.skip{position:fixed;top:-120px;left:10px;z-index:9;background:var(--panel);padding:12px}.skip:focus{top:10px}
+#rail{position:fixed;inset:0 auto 0 0;width:244px;z-index:4;background:var(--rail);border-right:1px solid var(--rule);padding:28px 18px 20px;display:flex;flex-direction:column;overflow:auto;gap:24px}
+.brand{color:var(--ink);text-decoration:none;font-size:18px;letter-spacing:-.04em;font-weight:670;padding:0 7px;gap:11px}
+.brand span{display:grid;line-height:1.3}.brand small{font-size:12px;font-weight:500;letter-spacing:0}
+.logo{color:var(--jade);width:34px;height:38px}
+.searchBtn{border:1px solid var(--rule);border-radius:9px;background:var(--panel);padding:9px 11px;color:var(--quiet);font-size:14px;width:100%}
+kbd{border-radius:4px;background:var(--soft);padding:0 6px;margin-left:auto;color:var(--quiet)}
+#chapters{display:grid;gap:3px}
+#chapters .label{padding:0 11px 7px;color:var(--quiet)}
+#chapters .label:not(:first-child){margin-top:21px}
+.navItem{font-size:14px;line-height:1.35;text-decoration:none;font-weight:500;color:var(--quiet);border-radius:8px;padding:10px 11px;gap:11px;position:relative}
+.navItem[aria-current=page]{background:var(--mint);color:var(--jade);font-weight:650}
+.navItem[aria-current=page]::after{content:"";margin-left:auto;border-radius:50%;width:6px;height:6px;background:currentColor}
+.navItem:hover,.searchBtn:hover,.result:hover,.foot a:hover{background:var(--panel);color:var(--jade)}
+.railNote{border-top:1px solid var(--rule);padding:16px 9px 0;margin-top:auto;display:grid;gap:5px;font-size:13px}
+.railNote .ico{width:16px}
+#content{padding-left:244px}
+#page{max-width:1210px;padding:30px clamp(24px,4.4vw,72px) 34px;margin:auto}
+.crumb{font-size:13px;color:var(--quiet);gap:11px}.crumb .ico{width:14px}
+.source{color:var(--quiet);text-decoration:none;font-size:13px;gap:5px;min-height:30px}.source .ico,.link .ico,.foot .ico{width:16px}
+.source:hover,.link:hover{color:var(--jade);text-decoration:underline}
+.intro{display:grid;gap:11px;margin:26px 0 25px}
+.intro p{font-size:16px;color:var(--quiet);max-width:72ch}
+.surface{border-radius:15px;border:1px solid var(--rule);background:var(--panel);min-width:0}
+.pad{padding:clamp(16px,2vw,26px)}
+.tag{font:550 12px/1.3 var(--font);padding:5px 9px;border-radius:6px;gap:5px;color:var(--quiet);background:var(--soft);width:fit-content}
+.tag .ico{width:14px;height:14px}
+.good{background:var(--mint);color:var(--jade)}.info{background:var(--ice);color:var(--blue)}.caution{background:var(--honey);color:var(--amber)}.bad{background:var(--rose);color:var(--red)}
+.legend{font-size:12px;color:var(--quiet);gap:16px;flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend i{width:10px;height:10px;border-radius:3px;background:var(--jade)}.legend .other{background:transparent;border:1px dashed var(--quiet)}
+.foot{margin-top:32px;border-top:1px solid var(--rule);padding-top:16px;display:flex;justify-content:space-between;gap:15px}
+.foot a,.link{font-weight:560;font-size:14px;text-decoration:none;width:fit-content;min-height:36px}
+.foot a:last-child{margin-left:auto;text-align:right}
+.segments{display:flex;gap:6px;flex-wrap:wrap}
+.segments a{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border:1px solid var(--rule);border-radius:8px;background:var(--panel);font:550 14px/1.35 var(--font);text-decoration:none;color:var(--quiet);min-height:37px}
+.segments a:hover,.node:hover,.part:hover{border-color:var(--jade);color:var(--jade)}
+.segments a[aria-current]{border-color:var(--jade);background:var(--mint);color:var(--jade);font-weight:650}
+.note{background:var(--soft);border-radius:10px;display:flex;align-items:flex-start;padding:14px 16px;gap:10px;font-size:14px}
+.note p{max-width:none}.note .ico{margin-top:2px}
+.note.warn{color:var(--amber);background:var(--honey)}
+.grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(260px,1fr);gap:20px;align-items:start}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.inspector{display:grid;align-content:start;gap:16px;min-width:0}
+.inspector p{font-size:15px}
+.facts{display:grid;gap:12px;font-size:14px}
+.facts dt{color:var(--quiet);font-size:12px;font-weight:550;margin-bottom:3px}
+.facts dd{overflow-wrap:anywhere}
+.canvas{background-color:var(--soft);background-image:radial-gradient(var(--rule) .8px,transparent 1px);background-size:15px 15px;min-width:0}
+.exhibit{display:grid;grid-template-columns:minmax(0,1.48fr) minmax(276px,1fr)}
+.exhibit>.canvas{border-radius:14px 0 0 14px;border-right:1px solid var(--rule)}
+.map{padding:21px clamp(16px,2vw,35px) 23px;display:flex;flex-direction:column;justify-content:center}
+.node,.part{display:flex;align-items:center;gap:12px;font-size:14px;line-height:1.35;background:var(--panel);border:1px solid var(--rule);padding:11px 13px;border-radius:10px;color:var(--ink);text-decoration:none;min-width:0}
+.node{position:relative;box-shadow:0 2px 1px color-mix(in srgb,var(--ink) 4%,transparent)}
+.node b{font-size:15px;display:block}
+.node small{display:block;font-size:12px;margin-top:2px}
+.node[aria-current],.part[aria-current]{border-color:var(--jade);box-shadow:inset 0 0 0 1px var(--jade);background:var(--mint);color:var(--jade)}
+.node[aria-current] small{color:inherit}
+.node>span:nth-child(2),.part>*{min-width:0;overflow-wrap:anywhere}
+.drawing{width:46px;height:40px;flex:none;color:var(--jade)}
+.map .node>i{margin-left:auto;align-self:center;font-style:normal;font-family:var(--mono);font-size:11px;color:var(--quiet)}
+.map .node.later{border-style:dashed;border-color:var(--wire);box-shadow:none;background:var(--soft);padding:8px 10px;gap:7px}
+.map .node.later b{font-size:13px;color:var(--quiet)}
+.map .node.later .ico{color:var(--quiet);width:16px}
+.map .node.later[aria-current]{outline:2px solid var(--blue);background:var(--ice)}
+.arrow{height:25px;color:var(--jade);display:flex;gap:8px;align-items:center;font-size:11px;font-weight:550;margin-left:33px}
+.arrow svg{height:100%;width:10px}
+.branch{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(106px,1fr);align-items:center;gap:26px}
+.branch>.later::before{content:"";position:absolute;left:-27px;width:26px;top:50%;border-top:1px dashed var(--wire)}
+.map>.split{margin-bottom:16px}.map .node:not(.later){min-height:62px}
+#mobile{display:none}
+.dataLabel{display:block;font-size:11px;text-align:center;font-weight:500;line-height:1.25}
+#finder{color:var(--ink);background:var(--panel);border-radius:14px;border:1px solid var(--rule);padding:0;width:min(590px,94vw);max-height:80vh;margin:10vh auto 0}
+#finder::backdrop{background:rgb(8 25 29/.38)}
+#finder .query{display:flex;align-items:center;padding:10px 17px;gap:10px;border-bottom:1px solid var(--rule)}
+#query{flex:1;min-width:0;background:none;border:none;font-size:16px;padding:10px 3px;outline-offset:1px}
+#results{padding:9px;overflow:auto;max-height:55vh}
+.result{display:flex;gap:10px;padding:10px 12px;align-items:center;text-decoration:none;border-radius:7px;font-size:14px;color:var(--ink)}
+.result small{margin-left:auto;text-align:right}
+.result:hover,.result:focus-visible{background:var(--mint)}
+.iconBtn{padding:9px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center}
+.iconBtn:hover{background:var(--soft)}
+
+.trail{display:grid;grid-template-columns:1fr 26px 1fr 26px 1fr;gap:8px;align-items:center}
+.sheet{border:1px solid var(--rule);border-radius:12px;padding:16px;background:var(--panel);min-height:192px;align-self:stretch;grid-template-rows:auto 1fr auto;gap:14px}
+.sheet .ico,.hop,.bridge{color:var(--jade)}
+.sheet h2{font-size:clamp(17px,1.55vw,21px);margin-top:4px;overflow-wrap:anywhere}
+.slot,.verdict{padding:13px;border-radius:8px;font-size:14px}
+.slot{display:grid;gap:3px;font-size:13px;overflow-wrap:anywhere}
+.verdict{display:flex;align-items:flex-start;gap:10px}.verdict .ico{margin-top:2px}
+.verdict p{max-width:none}.hop{justify-self:center}
+.recordGrid{display:grid;grid-template-columns:185px minmax(0,1fr);gap:22px}
+.structs{display:flex;flex-direction:column;gap:3px;align-self:start}
+.structs a{display:flex;align-items:center;justify-content:space-between;color:var(--quiet);text-decoration:none;font-size:14px;font-weight:520;padding:7px 11px;border-radius:6px}
+.structs a .ico{width:14px;visibility:hidden}
+.structs a[aria-current],.structs a:hover{background:var(--mint);color:var(--jade)}
+.structs a[aria-current]{font-weight:650}.structs a[aria-current] .ico{visibility:visible}
+.exampleMap{background:var(--soft);border-radius:10px;padding:13px;display:grid;gap:7px}
+.exampleLine{display:flex;flex-wrap:wrap;gap:7px}
+.exampleLine a{background:var(--panel);border:1px solid var(--rule);font-size:13px;min-height:36px;color:var(--jade);border-radius:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 10px;text-decoration:none}
+.exampleLine a:hover{border-color:var(--jade)}
+.exampleLine span{color:var(--quiet)}
+@media(pointer:coarse){.exampleLine a{min-height:44px}}
+.row{display:grid;align-items:center;grid-template-columns:26px minmax(0,1fr) 18px;gap:10px;padding:12px 6px;border-top:1px solid var(--rule);text-decoration:none}
+.row .flex,.flex{flex-wrap:wrap}
+.row code{font-weight:620}.row .flex{gap:4px 14px}
+.row p{margin-top:2px}
+a.row:hover{background:var(--soft)}
+.ordinal{background:var(--soft);border-radius:5px;color:var(--quiet);min-width:24px;display:inline-flex;align-items:center;justify-content:center;font:12px/24px var(--mono)}
+.values{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:4px 14px}
+.value{display:flex;gap:14px;align-items:center;border-bottom:1px solid var(--rule);padding:10px;font-weight:520;font-size:14px}
+.value code{width:20px;color:var(--quiet)}
+.graphWrap{align-content:center}
+#graph{display:grid;grid-template-columns:1fr 1fr;gap:86px 32px;position:relative;padding:0 21px}
+#wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#graph .node{padding:15px 8px;text-align:center;justify-content:center;min-height:78px}
+#graph .node .mono{font-size:14px;font-weight:600}
+h2.mono{font:620 20px/1.3 var(--mono);letter-spacing:-.035em}
+h1:focus-visible{outline:none;box-shadow:-3px 0 var(--jade);padding-left:10px}
+#guide .good.row,#guide .good.value{box-shadow:inset 3px 0 var(--jade)}
+#guide .good.value{font-weight:700}
+#guide .good.row .ordinal{background:var(--jade);color:var(--panel)}
+[id],a,button,h1{scroll-margin-block:70px 20px}
+#graph .node span{min-width:0;overflow-wrap:anywhere}
+.strip{display:grid;grid-template-columns:1fr 1.25fr 1.5fr;gap:3px;overflow:hidden;border-radius:10px}
+.strip>div{background:var(--soft);padding:17px 13px;display:grid;align-content:start;gap:4px;overflow-wrap:anywhere}
+.strip>div:first-child{background:var(--mint);color:var(--jade)}
+.strip>div:last-child{background:var(--ice);color:var(--blue)}
+.strip small{color:inherit}.strip b{font-size:15px}
+.packet{border-radius:10px;padding:0 14px;background:var(--soft)}
+.packet summary{padding:12px 0;color:var(--jade);font-size:14px;cursor:pointer;font-weight:600}
+.packet .stack{padding:5px 0 14px;gap:12px}
+.packetBar,.packetKey{display:flex;gap:3px;border-radius:4px;overflow:hidden;min-height:16px}
+.packetKey{flex-wrap:wrap;gap:6px 16px;padding:0;list-style:none;font-size:13px}
+.packetKey li{display:flex;align-items:center;gap:6px}
+.packetKey li:before{content:"";width:10px;height:10px;border-radius:2px}
+.packetBar i:first-child,.packetKey li:first-child:before{background:var(--blue)}
+.packetBar i:nth-child(2),.packetKey li:nth-child(2):before{background:var(--jade)}
+.packetBar i:last-child,.packetKey li:last-child:before{background:var(--amber)}
+.ruler{display:flex;gap:2px;height:15px;border-radius:4px;overflow:hidden}
+.ruler span{background:var(--rule);min-width:2px}
+.ruler span:nth-child(even){background:var(--wire)}
+.ruler .selected:nth-child(n){background:var(--accent)}
+.part{font-size:14px;padding:9px 12px;gap:10px;min-height:40px}
+.part code{font-size:12px;min-width:62px;color:var(--quiet)}
+.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:14px}
+.crumbs .ico{width:14px;color:var(--quiet)}
+.crumbs a[aria-current]{font-weight:620;color:var(--ink);text-decoration:none}
+.bytePart{display:grid;grid-template-columns:auto minmax(0,1fr) auto 14px;gap:7px}
+.bytePart code{min-width:auto}
+.bytePart .ico{width:14px}.byteInfo{align-content:start;min-width:0;overflow-wrap:anywhere}
+.hex{background:var(--soft);color:var(--ink);padding:14px;display:block;line-height:1.8;font-size:13px;border-radius:9px;max-height:270px;overflow:auto;scrollbar-width:thin}
+.flow{display:flex;align-items:center;justify-content:center;gap:3%;padding:28px 20px;border-block:1px solid var(--rule)}
+.version{flex:1;display:grid;justify-items:center;text-align:center;gap:6px;border:1px solid var(--rule);border-radius:10px;background:var(--panel);padding:20px 9px;max-width:230px;font-size:13px}
+.forkMap{display:grid;align-items:center;grid-template-columns:1fr 9% 1fr 9% 1fr;width:min(700px,100%)}
+.forkMap .fork{width:100%;height:140px;color:var(--jade)}
+.forkMap .fork:nth-child(4){transform:scaleX(-1)}
+.forkMap .version{line-height:1.2;margin:0;width:100%;padding:9px 3px;align-items:center;justify-content:center}
+.forkMap .version .mono{font-size:18px}
+.forkMap .version b{font-size:12px}
+.forkChoices{display:grid;gap:8px}
+@media(max-width:535px){.forkMap .version{flex-direction:column}.forkMap .version b{font-size:11px}}
+.version.good{background:var(--mint);border-color:var(--jade)}
+.version .mono{font-size:23px;letter-spacing:-.04em}
+.choices nav{display:grid;grid-template-columns:1fr 1fr;gap:4px 24px;align-items:start}
+.choices nav>.choice{grid-column:1}
+.choice{display:grid;grid-template-columns:minmax(0,1fr) auto 15px;align-items:center;gap:8px;padding:10px 11px;border-radius:8px;border:1px solid transparent;text-decoration:none;font-size:14px;color:var(--ink)}
+.choice:hover{background:var(--soft)}
+.choice[aria-current]{background:var(--mint);border-color:var(--jade);color:var(--jade)}
+.choice .ico{width:15px;color:var(--quiet)}
+.choiceDetail{position:sticky;top:20px;grid-column:2;grid-row:1 / span 13}
+@media(min-width:761px) and (max-width:980px){.choiceDetail{top:70px}}
+@media(max-width:1150px){
+  #rail{width:210px;padding:23px 12px 16px}#content{padding-left:210px}
+  #page{padding:24px}.brand{font-size:17px}.map{padding:18px}
+  .branch{gap:15px}.branch>.later::before{left:-16px;width:15px}.node{padding:10px;gap:8px}
+  .map .node i{display:none}.drawing{width:33px}.map .node.later{padding:7px}
+  .recordGrid{grid-template-columns:161px minmax(0,1fr);gap:14px}
+  .sheet{padding:12px}.trail{gap:6px;grid-template-columns:1fr 17px 1fr 17px 1fr}
+  #graph{column-gap:12px;padding:0 15px}
+}
+@media(max-width:980px){
+  #mobile{display:flex;align-items:center;justify-content:space-between;background:var(--rail);border-bottom:1px solid var(--rule);padding:6px 12px;position:sticky;top:0;z-index:5}
+  .iconBtn{min-height:44px;min-width:44px}
+  #rail{display:none;inset:57px 0 0;width:auto;padding:14px 20px;gap:10px}
+  #rail.open{display:flex}#rail .brand,#rail #find{display:none}
+  #content{padding:0}#page{max-width:910px;padding:19px 24px 32px}
+  .navItem{min-height:44px}.intro{margin:20px 0}
+}
+@media(max-width:760px){
+  .choices nav{display:flex;flex-direction:column;align-items:stretch;gap:4px}.choiceDetail{position:static;width:100%}
+  .choiceDetail{margin-bottom:7px}
+  .choice[aria-current] .ico{transform:rotate(90deg)}
+  .exhibit,.grid{grid-template-columns:1fr}
+  .exhibit>.canvas{border-radius:14px 14px 0 0;border-right:none;border-bottom:1px solid var(--rule)}
+  .map{padding:18px}.map .node i{display:inline}.branch{grid-template-columns:1.7fr 1fr;gap:25px}
+  .branch>.later::before{left:-26px;width:25px}
+  #graph{row-gap:66px;padding:0 18px}
+  .sheet{padding:12px;min-height:auto;gap:10px}.slot{padding:10px}
+  .trail{grid-template-columns:1fr;gap:5px}.hop{transform:rotate(90deg)}
+  .sheet{grid-template-columns:1fr minmax(138px,1fr);grid-template-rows:auto auto;align-items:center}
+  .sheet>.split{grid-column:1/-1}.sheet h2{font-size:18px}
+  .pair{grid-template-columns:1fr;gap:21px}
+  .recordGrid{grid-template-columns:1fr}
+  .structs{flex-wrap:wrap;flex-direction:row;gap:4px}
+  .structs a{padding:7px 9px;font-size:13px;background:var(--soft)}
+  .structs a .ico{display:none}.structs a[aria-current]{box-shadow:inset 0 0 0 1px var(--jade)}
+  .flow{gap:8px;padding:18px 12px}.version{padding:13px 6px}
+  .version .mono{font-size:19px}
+}
+@media(max-width:535px){
+  #page{padding:12px 14px 24px}.intro p{font-size:15px}
+  .crumb{gap:5px}.crumb .mono{display:none}.crumb .ico{display:none}
+  .crumb,.source{font-size:12px}.label{font-size:10px}.legend{gap:9px;font-size:11px}
+  .map{padding:12px}.map .node i{display:none}
+  .node b{font-size:14px}.map .node.later .ico{display:none}.map .node.later b{font-size:12px}
+  .branch{grid-template-columns:minmax(0,1.68fr) minmax(0,1fr);gap:13px}
+  .branch>.later::before{width:13px;left:-14px}
+  .node{gap:6px;padding:8px}.drawing{width:28px}
+  .arrow{height:18px;margin-left:19px}.map .node small{font-size:11px}
+  .segments a{font-size:13px;padding:9px;min-height:40px}
+  .strip{grid-template-columns:1fr}.strip>div{padding:10px 12px}
+
+  .sheet{grid-template-columns:1fr}.sheet h2{font-size:17px}
+  .sheet>.split{display:none}
+  .flow{flex-direction:column}.version{display:flex;justify-content:space-between;width:100%;max-width:none;flex-wrap:wrap;padding:12px}
+  .bridge{transform:rotate(90deg)}
+  .row .flex{display:grid;gap:4px}
+  .graphWrap{padding:10px}#graph{padding:0 12px;column-gap:9px}#graph .node{padding:10px 5px}#graph .node .mono{font-size:13px}
+  .foot a{font-size:13px}.structs a{min-height:38px}
+}
+@media(pointer:coarse){.segments a,.structs a,.part,.link,.foot a,.result,.source,.crumbs a{min-height:44px;display:flex;align-items:center}.part.bytePart{display:grid}}
+@media print{#rail,#mobile,.foot,.skip,#finder{display:none!important}#content{padding:0}#page{padding:0}.surface{break-inside:avoid}.hex{max-height:none}a{text-decoration:none}body{background:white;color:black}}
+</style>
+</head>
+<body>
+<a class="skip" href="#guide">Skip navigation</a>
+<header id="mobile"><button type="button" class="iconBtn" id="menu" aria-label="Chapters" aria-controls="rail" aria-expanded="false"></button><strong>Keypaste Vault<small class="dataLabel">Synthetic data only</small></strong><button type="button" class="iconBtn" id="findMobile" aria-label="Search guide"></button></header>
+<aside id="rail">
+  <a class="brand" href="#map">
+    <svg class="logo" viewBox="0 0 36 40" fill="none" aria-hidden="true"><path d="M18 1 34 10v20l-16 9L2 30V10Z" fill="currentColor"/><path d="m10 15 8-4.5 8 4.5v10l-8 4.5-8-4.5ZM18 20v9m-8-14 8 5 8-5" stroke="var(--panel)" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    <span>Keypaste Vault<small>Field guide</small></span>
+  </a>
+  <button id="find" class="searchBtn" type="button" aria-haspopup="dialog">Search guide <kbd>/</kbd></button>
+  <nav id="chapters" aria-label="Guide chapters"></nav>
+  <div class="railNote"><b>Synthetic data only</b><span class="muted">The engine still needs independent security review.</span><a href="../SECURITY.md">Review status</a></div>
+</aside>
+<main id="content"><div id="page">
+  <noscript>This interactive guide requires JavaScript. Read the <a href="architecture.md">architecture</a> or the <a href="scoped5-format.md">format specification</a>.</noscript>
+  <div id="guide"></div>
+  <footer class="foot" id="foot"></footer>
+</div></main>
+<dialog id="finder" aria-label="Search guide">
+  <div class="query"><span id="lens"></span><input id="query" type="search" aria-label="Find a field, topic or code" placeholder="Find a field, topic or code" autocomplete="off"><button class="iconBtn" type="button" id="close" aria-label="Close search"></button></div>
+  <div id="results"></div>
+</dialog>
+<script>
+'use strict';
+
+const byId = id => document.getElementById(id);
+const escapeText = text => String(text).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const paths = {
+  decisions:'M9 5h12M9 12h12M9 19h12M2 4l2 2 3-4M2 11l2 2 3-4M2 18l2 2 3-4',
+  map:'M4 4h16v5H4zM6 15h12v5H6zM12 9v6M9 12l3 3 3-3',
+  code:'M8 6 2 12l6 6m8-12 6 6-6 6M14 3l-4 18',
+  trace:'M9 4H4v5h5zM20 15h-5v5h5zM9 6.5h5a3.5 3.5 0 0 1 3.5 3.5v5M14 12l3.5 3.5L21 12',
+  record:'M3 4h18v16H3zM3 9h18M9 9v11M3 14.5h18',
+  disk:'M4 5c0-4 16-4 16 0s-16 4-16 0v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0',
+  bytes:'M8 3H4v18h4M16 3h4v18h-4M9 9v6m4-6h2v6h-2z',
+  changes:'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l4 2',
+  compare:'M3 4h7v16H3zM14 4h7v16h-7zM3 9h7m4 0h7',
+  book:'M12 6Q7 2 2 5v15q5-3 10 .5 5-3.5 10-.5V5q-5-3-10 1v14',
+  lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 15v2',
+  clip:'M21 10 12 19A6 6 0 0 1 3.5 10.5L12 2a4 4 0 0 1 5.7 5.7l-8.5 8.5a2 2 0 0 1-2.8-2.8L14 6',
+  right:'M4 12h16m-6-6 6 6-6 6',left:'M20 12H4m6-6-6 6 6 6',next:'m9 6 6 6-6 6',
+  ext:'M7 17 18 6M8 6h10v10',menu:'M3 6h18M3 12h18M3 18h18',close:'M5 5l14 14M19 5 5 19',
+  find:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5',
+  info:'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0ZM12 11v5M12 7.5v.2',
+  check:'m4 12 5 5L20 6',key:'M14.5 3a6 6 0 0 0-5.6 8.2L3 17v4h4v-2h3v-3l2-2A6 6 0 1 0 14.5 3ZM16 7h.1',
+  folder:'M3 5h7l3 3h8v12H3zM3 11h18',split:'M12 21v-6c0-7-7-4-7-12M5 3l-3 4M5 3l4 3M12 16c0-7 7-5 7-13m-3 3 3-3 3 4',
+  file:'M5 2h9l5 5v15H5zM14 2v6h5M9 13h6m-6 4h6'
+};
+const icon = name => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
+const active = yes => yes ? ' aria-current="true"' : '';
+const code = value => `<code>${escapeText(value)}</code>`;
+const source = (path,label='Read the source') => `<a class="source" href="${path}">${label}${icon('ext')}</a>`;
+const link = (href,label) => `<a class="link" href="#${href}">${label}${icon('right')}</a>`;
+const tag = (text,style='') => `<span class="tag ${style}">${text}</span>`;
+const note = (text,warn=false) => `<div class="note${warn?' warn':''}">${icon('info')}<p>${text}</p></div>`;
+const facts = pairs => `<dl class="facts">${pairs.map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>`;
+const segments = (base,items,id,label) => `<nav class="segments" aria-label="${label}">${items.map(([key,name])=>`<a href="#${base}/${key}"${active(id===key)}>${name}</a>`).join('')}</nav>`;
+const choose = (list,key) => list.find(row=>row[0]===key) || list[0];
+const sections = [
+  ['map','Vault overview','What opens for one secret?','A trusted app needs the token for the billing service. Select a part of the diagram to see what it holds and when it opens.','candidate-review.md','Review brief',showMap],
+  ['trace','Follow a link','Which secret does a project use?','An environment selects a project variable. The variable points to a field. Change the target to see when the app must stop.','scoped-workflow.md','Two-writer example',showTrace],
+  ['record','Records & fields','What belongs in a record?','Select a structure to inspect its fields. Numbers show the positions in a full CBOR record, starting at zero.','../vectors/scoped5/scoped.cddl','CBOR schema',showRecord],
+  ['code','Engine layers','Which code depends on what?','Follow the arrows from a public interface to the code it uses. Select a module to see its direct connections.','architecture.md','Architecture',showCode],
+  ['disk','Storage layout','Where do the bytes go?','The engine can store the same group in a file or a directory. It can also export a backup of an editable file.','package-format.md','Package format',showDisk],
+  ['bytes','CBOR inspector','Inside the encoded data','CBOR is a binary format. Select a row to locate its bytes. Open an array to see the values it contains. These examples use invented data.','compact-login.md','Format guide',showBytes],
+  ['changes','Edits & recovery','What survives a change?','Follow a change to one record or the whole vault. Short names stand for full IDs. The app keeps the last accepted checkpoint outside the vault.','scoped.md#combining-saved-copies','Merge rules',showChanges],
+  ['compare','Format choices','Which format fits?','A profile sets the rules for reading and writing the data. The library keeps the selected profile when it opens or saves a vault.','size-lab.md','Tradeoffs and tests',showCompare],
+  ['decisions','Recommendations','What should we keep?','The candidate uses compact CBOR and keeps each version independent. Select a choice to see its benefit and cost. The defaults stay the same.','candidate-review.md','Review brief',showDecisions]
+];
+const menuHeadings = {map:'Explore',code:'Implementation',compare:'Design choices'};
+const symbols = {
+  host:'M5 4h36v25H5zM16 35h14M23 29v6M5 10h36M10 7h1m3 0h1M12 16l4 4-4 4m8 0h11',
+  catalog:'M8 5h26l5 5v25H8zM8 11h31M14 5v30M19 18h14m-14 6h14m-14 6h7M4 9v22',
+  group:'M3 9h14l4 4h21v21H3zM3 18h39M10 23h9v6h-9zM25 23h10m-10 5h6',
+  index:'M4 6h38v28H4zM4 14h38M4 21h38M4 28h38M13 14v20M20 17h14m-14 7h10',
+  record:'M7 3h25l7 7v27H7zM31 3v8h8M13 12h11M13 18h19M13 24h19M13 30h13'
+};
+function drawing(key){
+  return `<svg viewBox="0 0 46 40" class="drawing" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${symbols[key]}"/><path stroke-width="3" d="${({host:'M21 24h9',catalog:'M20 24h11',group:'M11 26h7',index:'M6 24h5',record:'M14 24h16'})[key]}"/></svg>`;
+}
+const mapParts = [
+  ['record','Record version','Billing API · TOKEN','Read on request','The engine checks the writer’s signature and opens one record version. The app can then use the requested field.','One version key opens all fields in that record. A field link does not grant access.','Group::with_value','record/field','Inspect the fields'],
+  ['host','Trusted app','Check the request','Outside the vault','The app checks who asked. It decides which groups to unlock. Permission to use a secret and permission to see it are separate.','The app keeps a trusted checkpoint to identify the accepted data and writer. Agent rules, activity logs, preferences and billing stay outside the shared vault.','Checkpoint','trace','Follow a request'],
+  ['catalog','Private catalog','Find the group key','Signed catalog','The app verifies the catalog against its checkpoint. The supplied factors unlock a personal key. That key can unlock the selected group keys.','The store can see IDs, group count and generations. The secret keys have separate protection. A standalone group can skip this catalog.','OwnedVault::unlock','bytes/catalog','Inspect the catalog'],
+  ['group','Selected group','Billing · G2','One group','A group holds records that share access. The engine verifies the signed root and opens it with the group key. The root lists the current index pages.','A holder of the group key can open every record in that group. Give different audiences separate groups.','Group::open','bytes/root','Inspect the root'],
+  ['index','Current index','Locate the record','All current pages','The engine opens all current pages of this group. It looks up a record and gets its ticket. The ticket identifies one version and contains its protected key.','The group can see titles, usernames, sites, tags and places. Other record bodies stay encrypted until a read needs them.','Group::search','bytes/current5','Inspect a current page'],
+  ['locked','Other groups','Stay locked','Outside this request','The app selected the billing group. The engine leaves other group indexes and records closed in this example.','Group names do not set permissions. The host chooses which keys to retain and which requests to allow.','Session::unlock_selected','code/scoped','See the group engine'],
+  ['history','History','Loads on request','Separate pages','The current row points to history pages for this record. A historical read checks the pages for this record and opens the selected version.','A successful current read does not check all past versions. A full inspection visits all reachable content.','Group::read_version','changes/restore','Follow a restore'],
+  ['files','Attachments','Load separately','Separate version','The record contains a name and a signed file ticket. The ticket identifies the encrypted file parts. A file read uses its own version key.','A read of the record does not load the file contents. One file can have up to 64 parts and 64 MiB of data.','Group::read_file','record/attachment','Inspect an attachment']
+];
+function showMap([id]){
+  const [selected,title,,status,what,limit,api,target,go] = choose(mapParts,id);
+  function node(key,sideIcon){
+    const [,name,sub]=choose(mapParts,key);
+    return `<a class="node${sideIcon?' later':''}" href="#map/${key}"${active(selected===key)}>${sideIcon?icon(sideIcon):drawing(key)}<span><b>${name}</b><small>${sub}</small></span>${!sideIcon?'<i>0'+(['host','catalog','group','index','record'].indexOf(key)+1)+'</i>':''}</a>`;
+  }
+  const arrow=`<div class="arrow" aria-hidden="true"><svg viewBox="0 0 10 25"><path d="M5 0v21m-4-5 4 5 4-5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></div>`;
+  const branch=(key,side,symbol)=>`<div class="branch">${node(key)}${node(side,symbol)}</div>`;
+  return `<div class="stack"><div class="surface exhibit">
+    <div class="canvas map">
+      <div class="split"><span class="label green">Scoped CBOR candidate</span><div class="legend"><span><i></i>Read path</span><span><i class="other"></i>Unopened</span></div></div>
+      ${node('host')}${arrow}${node('catalog')}${arrow}
+      ${branch('group','locked','lock')}${arrow}${branch('index','history','changes')}${arrow}${branch('record','files','clip')}
+    </div>
+    <section class="inspector pad" aria-live="polite">
+      <div class="split"><span class="label muted">Selected part</span>${tag(status,'good')}</div>
+      <h2>${title}</h2><p>${what}</p><p class="muted">${limit}</p>
+      <hr>${facts([['Rust interface',code(api)]])}${link(target,go)}
+    </section>
+  </div><div class="split">${link('compare','Compare all profiles')}${link('decisions','Review the recommendations')}</div></div>`;
+}
+
+const cases = [
+  ['saved','Saved','TOKEN','F1','Link valid','The stored field ID matches. The app still checks permission for the requested action.','good'],
+  ['rename','Rename','BILLING_TOKEN','F1','Link valid','The label changes. The field keeps its ID. The link still resolves. The app must check the new version before it uses the value.','good'],
+  ['replace','Delete and replace','TOKEN','F2','Broken link','The replacement has a new ID. The old link stops. The user must select a new target before the app can use it.','bad'],
+  ['conflict','Offline edits','TOKEN','F1','Conflict','Two edits created competing versions. A current read stops. Review both versions and choose one before use.','caution'],
+  ['trash','Move to Trash','TOKEN','F1','In Trash','The record still exists. The engine refuses a link to an item in Trash.','caution'],
+  ['locked','Lock group','Unknown','—','Group locked','The app has no open group for the target. It must obtain the required access before it can check the field.','caution']
+];
+function showTrace([key]){
+  const [id,,label,field,result,text,style] = choose(cases,key);
+  const edge=`<div class="hop" aria-hidden="true">${icon('right')}</div>`;
+  function sheet(step,kind,title,fieldName,data,status='info'){
+    return `<section class="sheet stack"><div class="split"><span class="label muted">0${step}</span>${icon(step===3?'key':'folder')}</div><div><small>${kind}</small><h2>${title}</h2></div><div class="slot ${status}"><strong>${fieldName}</strong><code>${data}</code></div></section>`;
+  }
+  return `<div class="stack space">${segments('trace',cases,id,'Change the target')}
+    <div class="surface canvas pad stack space">
+      <div class="split"><span class="label">Example · Shop</span>${tag('Short example IDs')}</div>
+      <div class="trail">${sheet(1,'Environment','Development','PAYMENTS_KEY','Points to G1 / P1 / V1')}${edge}${sheet(2,'Project definition · P1','Shop','Variable V1','Points to G2 / R1 / F1')}${edge}${sheet(3,id==='locked'?'Target group G2':'API key · G2 / R1',id==='locked'?'Locked':'Billing API',label,'Field '+field,style)}</div>
+      <div class="verdict ${style}" aria-live="polite">${icon(style==='good'?'check':'info')}<div><strong>${result}</strong><p>${text}</p></div></div>
+    </div>
+    <div class="pair"><div class="stack tight"><h3>What the link stores</h3><p>Each link names a group and a record. It can also name a field. The app checks one link at a time. Here the environment and project share group G1.</p>${link('record/reference','See the three IDs')}</div>
+    <div class="stack tight"><h3>What the app decides</h3><p>The app can use the token for a request without showing it to an agent. Permission to reveal the token is a separate decision. The vault stores the link.</p>${link('map/host','See the app boundary')}</div></div>
+  </div>`;
+}
+
+// Names and positions follow vectors/scoped5/scoped.cddl. Each entry describes a stored array.
+const kinds = ['Unclassified','Login','ApiKey','Database','Server','SecureNote','Card','Identity','SshKey','Wifi','Project','Folder','TrashFolder','ProjectDefinition','Environment'];
+const fieldKinds = ['Text','Secret','Url','Email','Date','Note','Otp','Checkbox','File','Passkey','PrivateKey','Certificate','Reference'];
+const shapes = {
+  record:['Record','The general form has seven positions. The engine encrypts all fields of one version together. Its ticket holds the version ID.',[
+    ['id','ID','Identifies the record across edits.'],
+    ['search','Search','Terms that the group can see after unlock.','search'],
+    ['metadata','Metadata or null','Type, dates, source and relationships.','metadata'],
+    ['fields','0–256 fields','Ordered fields with independent IDs.','field'],
+    ['names','0–4,096 lists','Earlier field labels, grouped by field ID.','names'],
+    ['names-withheld','Boolean','True if a transfer omitted some identity history.'],
+    ['files','0–256 attachments','Names and signed tickets for separate file versions.','attachment']
+  ]],
+  field:['Field','Each field has an ID, a label, a value and optional details. A rename keeps its ID. A new field gets a new ID.',[
+    ['id','ID','Identifies the field within this record.'],
+    ['label','Label','The name shown to a reader, such as TOKEN.'],
+    ['value','Bytes','The exact value. It can be empty or contain binary data.'],
+    ['info','Field info or null','Type, display hints, source and link target.','info']
+  ]],
+  info:['Field info','This information describes a field. The app decides what it can do with the value.',[
+    ['kind','Code 0–12','How to interpret the field.','field-types'],
+    ['protected','Boolean','A display hint. All fields share the record’s encryption.'],
+    ['inferred','Boolean','Indicates that the type was inferred.'],
+    ['origin','Origin or null','The stated supplier of the value.','origin'],
+    ['reference','Reference or null','A target for a Reference field.','reference'],
+    ['external-id','Label or null','An identifier from a host or another system.']
+  ]],
+  reference:['Reference','A link describes a target. The host checks access at each step. A current read also checks the reviewed revision.',[
+    ['group','ID','Group that holds the target.'],
+    ['record','ID','Record inside that group.'],
+    ['field','ID or null','Field in the record. Null selects the record itself.']
+  ]],
+  search:['Search','These terms appear in the index and the record. Keep secrets out of every term. Each term permits up to 4,096 UTF-8 bytes.',[
+    ['title','Text','Name of the record.'],['sites','0–256 terms','Site names for lookup.'],['usernames','0–256 terms','Account names visible in this group.'],['tags','0–256 terms','Labels used to find the record.'],['places','0–256 terms','Places used to find the record.']
+  ]],
+  metadata:['Metadata','The record type and its links travel with the data. The app stores its preferences and permissions separately.',[
+    ['kind','Code 0–14','What the record represents.','item-types'],
+    ['creator','Origin or null','Who the writer says created this record.','origin'],
+    ['folder','ID or null','Parent folder.'],
+    ['created-at','Time or null','Creation time.'],['modified-at','Time or null','Last change time.'],['expires-at','Time or null','Expiry time.'],
+    ['trash','Trash or null','Deletion details for an item in Trash.','trash'],
+    ['project','ID or null','Required for an environment. It points to the project definition. Other kinds use null.'],
+    ['external-id','Label or null','The item’s external identifier.'],
+    ['former-names','0–256 labels','Previous names of the item.'],
+    ['retired-ids','0–4,096 labels','External identifiers reserved against reuse.']
+  ]],
+  origin:['Origin','The writer records a claim about the source. A signature identifies the signing key. It does not verify a supplier’s identity.',[
+    ['supplier','Label','The stated source.'],['supplied-at','Time','When the source supplied the data.']
+  ]],
+  trash:['Trash','The host can display a deleted item separately. The engine refuses a current link to that item.',[
+    ['deleted-at','Time or null','Time of deletion, if known.'],['original-folder','ID or null','The folder before deletion.']
+  ]],
+  names:['Earlier labels','Earlier names remain associated with the original field. This helps the host identify a renamed or removed field.',[
+    ['field','ID','Field that had these labels.'],['labels','1–256 labels','Names the field used before.']
+  ]],
+  attachment:['Attachment','The record holds the name and ticket. The encrypted bytes live in separate parts in the same store.',[
+    ['name','Label','File name.'],['ticket','File ticket','Identifies one file version and its parts.','file-ticket']
+  ]],
+  'file-ticket':['File ticket','The record carries this full ticket. A file has its own key, version and signature.',[
+    ['file','ID','Stable file identity.'],['version','ID','This file version.'],['length','0–64 MiB','Total plaintext size.'],
+    ['parts','1–64 addresses','Ordered digests of the encrypted parts.'],['wrapped','72 bytes','The file version key protected with the group key.'],
+    ['proof-scheme','1','Ed25519.'],['writer','32 bytes','Full public signing key.'],['signature','64 bytes','Writer’s signature for this file version.']
+  ]],
+  ticket:['Record ticket','The index stores one ticket per record version. A ticket locates the body and binds the signing key to this version.',[
+    ['record','ID','Stable record identity.'],['version','ID','This particular version.'],['length','1 byte–8 MiB','Length of the encoded plaintext.'],
+    ['part','32 bytes','Address of the encrypted body.'],['wrapped','72 bytes','The version key protected with the group key.'],
+    ['proof-scheme','1','Ed25519.'],['writer','Key or index','Both Scoped 5 and CompactLogin store the full public key on first use. Later uses on that page give its position, starting at zero.'],['signature','64 bytes','Writer’s signature for this version.']
+  ]]
+};
+const typeLists = {
+  'item-types':['Record kinds','The kind describes the item. A project definition can name variables. An environment can select them by ID.',kinds],
+  'field-types':['Field types','A field type tells the app how to present its bytes. A link can point to another record or field.',fieldKinds]
+};
+const dictionaries={...shapes,...typeLists};
+function exampleMap(){
+  const root=readSample('record');
+  const title=root.kids[1].kids[0].value;
+  const fields=root.kids[3].kids.map((field,i)=>{
+    const [id,label,value,info]=field.kids;
+    const type=fieldKinds[Number(info.kids[0]?.value||0)];
+    return `<a href="#bytes/record/3/${i}"><b>${escapeText(label.value)}</b><span>${type} · ${value.value}</span></a>`;
+  });
+  const file=root.kids[6].kids[0];
+  return `<div class="exampleMap"><div class="split"><b>${escapeText(title)}</b><span class="small muted">Scoped 5 example · ${root.end} bytes</span></div>
+    <div class="exampleLine">${fields.join('')}<a href="#bytes/record/6/0">${icon('clip')}<b>${escapeText(file.kids[0].value)}</b><span>Attachment</span></a></div>
+  </div>`;
+}
+function showRecord([name,position]){
+  const key=Object.hasOwn(dictionaries,name)?name:'record';
+  const [title,desc,parts]=dictionaries[key];
+  const list=Object.hasOwn(typeLists,key);
+  const index=parts.findIndex((_,i)=>String(i)===position);
+  const example={record:'record',field:'record/3/0',info:'record/3/0/3',search:'record/1',metadata:'record/2',ticket:'current5/0/0',attachment:'record/6/0','file-ticket':'record/6/0/1'}[key];
+  const rows=list?`<div class="values">${parts.map((kind,i)=>`<div class="value ${index===i?'good':''}"><code>${i}</code>${kind}</div>`).join('')}</div>`:
+    `<div class="rows">${parts.map(([label,type,meaning,target],i)=>{
+      const body=`<span class="ordinal">${i}</span><div><div class="flex"><code>${label}</code><span class="muted small">${type}</span></div><p class="small muted">${meaning}</p></div>${target?icon('next'):''}`;
+      return target?`<a class="row ${index===i?'good':''}" href="#record/${target}">${body}</a>`:`<div class="row ${index===i?'good':''}">${body}</div>`;
+    }).join('')}</div>`;
+  return `<div class="recordGrid">
+    <nav class="structs" aria-label="Record structures">${Object.entries(dictionaries).map(([id,[label]])=>`<a href="#record/${id}"${active(id===key)}>${label}${icon('next')}</a>`).join('')}</nav>
+    <div class="stack"><div class="surface pad stack">
+      <div class="split"><h2>${title}</h2>${tag(parts.length+(list?' codes':' positions'),'info')}</div>
+      <p class="muted">${desc}</p>${key==='record'?exampleMap():''}${rows}
+      ${example?link('bytes/'+example,'Find this in the example bytes'):key==='reference'?link('trace/rename','Try a field rename'):source('../crates/scoped/src/scoped/wire/body/codes.rs','Type codes')}
+    </div>
+    <p class="small muted">Each ID takes 16 bytes. A label is nonempty text. Times count Unix seconds. With ZigZag encoding, the stored value 1 means −1 second. A null metadata or field info slot selects all defaults. The entire encoded record must fit in 8 MiB.</p></div>
+  </div>`;
+}
+
+const modules=[
+  ['scoped','vault-scoped','Groups and versions','It checks the selected group, opens records, keeps signed versions and merges related copies. The group logic uses a common storage interface.','../crates/scoped/src/scoped.rs'],
+  ['rust','vault','Rust interface','Rust callers use this crate. The default API opens v1 snapshots. The scoped feature adds the group API. Each engine owns its validation and file rules.','../src/lib.rs'],
+  ['native','vault-ffi','Native interface','ABI 1 opens one password-protected group in a file or directory. A host can refresh a field by ID and review the new revision before use. Merge and rotation use Rust.','../bindings/c/include/vault.h'],
+  ['v1','vault-v1','Whole snapshots','This engine opens the complete v1 snapshot. It has its own recovery and record rules. It shares low-level functions with the group engine.','../crates/v1/src/lib.rs'],
+  ['base','vault-base','Shared functions','Both engines use these functions for protected buffers, cryptography, file staging and platform operations. The study build also puts bounded compression here.','../crates/base/src/lib.rs'],
+  ['cbor','keypaste-cbor','Binary encoding','The separate codec reads and writes deterministic CBOR values. The scoped engine supplies the rules for field order, size and meaning.','../crates/scoped/src/scoped/wire.rs']
+];
+const edges=[['rust','v1'],['rust','scoped'],['rust','base'],['native','scoped'],['native','base'],['v1','base'],['scoped','base'],['scoped','cbor']];
+function showCode([name]){
+  const [id,title,subtitle,desc,src]=choose(modules,name);
+  const box = key=>{
+    const [,label,caption]=choose(modules,key);
+    return `<a class="node" data-module="${key}" href="#code/${key}"${active(id===key)}><span><b class="mono">${label}</b><small>${caption}</small></span></a>`;
+  };
+  function connections(i){
+    return edges.filter(pair=>pair[i]===id).map(pair=>{
+      const key=pair[1-i];
+      return `<a href="#code/${key}">${choose(modules,key)[1]}</a>${pair.join('/')==='rust/scoped'?' (optional)':''}`;
+    }).join(', ')||'None on this map';
+  }
+  return `<div class="stack">
+    <div class="exhibit surface">
+      <div class="canvas graphWrap pad stack">
+        <div class="label muted">Direct dependencies</div>
+        <div id="graph" data-selected="${id}">
+          <svg aria-hidden="true" id="wires"></svg>
+          ${['rust','native','v1','scoped','base','cbor'].map(box).join('')}
+        </div>
+        <div class="legend"><span><i></i>Uses</span><span class="blue"><i style="background:var(--blue)"></i>Used by</span><span>Dashed line · optional</span></div>
+      </div>
+      <div class="pad inspector" aria-live="polite">
+        <span class="label green">${subtitle}</span><h2 class="mono">${title}</h2><p>${desc}</p>
+        <hr>${facts([['Uses',connections(0)],['Used by',connections(1)]])}
+        ${source(src,id==='cbor'?'See codec use in Rust':'Open source file')}
+      </div>
+    </div>
+    ${note('The arrows show code dependencies. During a read, the host supplies a checkpoint and decides who can use the result. The store reads encrypted objects.')}
+  </div>`;
+}
+function drawGraph(){
+  const graph=byId('graph');
+  if(!graph) return;
+  const svg=byId('wires'), area=graph.getBoundingClientRect(), selected=graph.dataset.selected;
+  const boxes=Object.fromEntries([...graph.querySelectorAll('[data-module]')].map(el=>[el.dataset.module,el.getBoundingClientRect()]));
+  const marked=[];
+  for(const [a,b] of edges){
+    const from=boxes[a],to=boxes[b];
+    const y1=from.bottom-area.top, y2=to.top-area.top;
+    const bypass=(a==='rust'||a==='native')&&b==='base';
+    const x1=from.left-area.left+from.width*(bypass ? .16 : a==='rust'&&b==='scoped' ? .78 : .5);
+    const x2=to.left-area.left+to.width*(bypass ? (a==='rust' ? .15 : .85) : a==='rust'&&b==='scoped' ? .28 : a==='scoped'&&b==='base' ? .68 : .5);
+    let path=`M${x1} ${y1}`;
+    if(bypass){
+      const side=a==='rust'?4:area.width-4;
+      const bend=y1+(a==='rust'?13:24);
+      path+=` V${bend} H${side} V${y2-(a==='rust'?18:31)} H${x2}`;
+    }else{
+      const mid=(y1+y2)/2;
+      path+=` V${mid} H${x2}`;
+    }
+    path+=` V${y2-4}`;
+    const ink=a===selected?'var(--jade)':b===selected?'var(--blue)':'var(--wire)';
+    const focus=a===selected||b===selected;
+    const line=`<path d="${path}" stroke="${ink}" stroke-width="${focus?2:1.1}" fill="none" ${a==='rust'&&b==='scoped'?'stroke-dasharray="4 4"':''}/><path d="M${x2-4} ${y2-7}h8l-4 6z" fill="${ink}"/>`;
+    if(focus) marked.push(line); else marked.unshift(line);
+  }
+  svg.innerHTML=marked.join('');
+}
+
+const stores=[
+  ['file','Editable file','FileStore','The engine stages changed objects. It checks all packets and writes a complete replacement. The operating system swaps the replacement into place.','Publishing a new head includes all objects staged on that handle. An unchanged save leaves drafts pending. Before you abandon a draft, resolve any uncertain save. Then discard the handle and reopen the accepted version.'],
+  ['directory','Directory','DirectoryStore','The engine adds new objects and updates the head. It can leave unchanged objects in place. An object name is the hexadecimal digest of its bytes.','The current and previous heads can refer to the same objects. A second head on the same disk cannot recover a lost disk.'],
+  ['sequence','Sequential backup','FileStore::export_sequence','The backup stores every committed packet in order. It omits the object table. A restore rebuilds that table in a new file and checks it.','The backup includes previous generations and excludes pending drafts. Reopen it with the correct unlock factors and a trusted checkpoint.']
+];
+const packageParts=[
+  [0,8,'File identifier','The six ASCII letters VLTPKG and the two bytes 01 01 identify this container.'],
+  [8,32,'Index checksum','SHA-256 covers the header from byte 40 and all index rows. The host still needs a trusted checkpoint.'],
+  [40,4,'Object count','The count runs from 1 through 262,144. The engine uses it to find the end of the table.'],
+  [44,16,'Namespace ID','Identifies the vault or standalone group.'],
+  [60,32,'Current head','Address of the published catalog or group root.'],
+  [92,1,'Previous head flag','One means the next slot holds a previous head. Zero means it is empty.'],
+  [93,32,'Previous head','Address of the preceding publication. The slot contains zero bytes on the first save.']
+];
+function packetExample(){
+  const length=fixtures.record.length/2;
+  return `<details class="packet">
+    <summary>How does the example record fit in the file?</summary>
+    <div class="stack">
+      <p>The group index maps a record ID to a ticket. The ticket gives the address of the encrypted record. The file table locates the packet at that address.</p>
+      <div class="split"><b>One record packet</b>${tag((length+40)+' bytes','info')}</div>
+      <div class="packetBar" aria-hidden="true"><i style="flex:24"></i><i style="flex:${length}"></i><i style="flex:16"></i></div>
+      <ol class="packetKey"><li>24 bytes · random nonce</li><li>${length} bytes · encrypted record</li><li>16 bytes · authentication tag</li></ol>
+      <p class="small muted">The nonce varies each time the engine encrypts data. The tag lets the reader check it. The file table uses another 36 bytes for the packet. The ticket and signature are in a separate index page.</p>
+      <div class="split">${link('bytes/record','Inspect the original record')}${link('record/ticket','See its ticket layout')}</div>
+    </div>
+  </details>`;
+}
+function showDisk([type,part]){
+  const [id,,api,what,limit]=choose(stores,type);
+  const sel=packageParts.findIndex(row=>String(row[0])===part);
+  const selected=sel<0?4:sel;
+  const [start,length,title,desc]=packageParts[selected];
+  const strip=rows=>`<div class="strip">${rows.map(([name,detail])=>`<div><b>${name}</b><small>${detail}</small></div>`).join('')}</div>`;
+  const dir=id==='directory',file=id==='file';
+  const layout=dir?[['Current head','Address of the saved data'],['Previous head','Recovery pointer, if present'],['Object files','One per stored packet']]:file?[['Header','125 bytes'],['Object table','36 bytes per packet'],['Packets','Ordered by address']]:[['Backup header','125 bytes · VLTSEQ 01 01'],['CBOR byte strings','One per packet'],['End of file','No object table']];
+  return `<div class="stack">
+    ${segments('disk',stores,id,'Storage options')}
+    <div class="surface pad stack">
+      <div class="split"><h2 class="mono">${api}</h2>${tag(dir?'Logical view':'In byte order','info')}</div>
+      ${strip(layout)}
+      <p>${what}</p>
+      ${file?packetExample():''}
+      ${file?`<hr><div class="split"><h3>File header</h3><small>125 bytes · Select a section</small></div>
+      <div class="ruler" aria-hidden="true">${packageParts.map(([offset,n],i)=>`<span style="flex:${n}" class="${i===selected?'selected':''}"></span>`).join('')}</div>
+      <div class="grid">
+        <nav class="stack tight" aria-label="Header positions">${packageParts.map(([off,n,label],i)=>`<a class="part" href="#disk/file/${off}"${active(i===selected)}><code>${off}${n>1?'–'+(off+n-1):''}</code>${label}</a>`).join('')}</nav>
+        <div class="stack" aria-live="polite">${tag('Offset '+start+' · '+length+(length===1?' byte':' bytes'),'good')}<h3>${title}</h3><p>${desc}</p>
+        <p class="small muted">Offsets start at zero. The object table starts at byte 125. Each row contains a 32-byte address and a 4-byte packet length. Integers put the most significant byte first.</p>
+        ${link('bytes/root','See a decoded group root')}</div>
+      </div>`:dir?`<hr><p>The host supplies a private local directory. A writer checks the current head before it publishes the next one.</p>${source('scoped-format.md#directory-publication','Directory publication')}`:`<hr><p>Use <code>FileStore::restore_sequence</code> before editing. The backup can reproduce the exact package bytes. It does not reset a forgotten password.</p>${source('package-format.md#sequential-backup','Backup layout')}`}
+    </div>${note(limit,true)}
+    ${file?`<section class="stack tight"><h2>After 16 saves to one login</h2>
+      <p>One measured file started at 460,950 bytes for 1,000 synthetic logins. Both new copies kept all 1,016 record versions.</p>
+      ${strip([['610,430 bytes','Original after edits'],['511,055 bytes','Copy with merge base'],['467,574 bytes','Current copy only']])}
+      <p>The smaller copy omitted the earlier merge base. Neither copy replaced the source. A later save still rewrites the complete package.</p>
+      ${source('package-format.md#measuring-and-reducing-growth','Check the measurements and limits')}
+    </section>`:''}
+    <div class="pair"><div class="stack tight"><h3>For recovery</h3><p>Use a separate backup. A full package keeps earlier generations. Their old unlock factors can still open their contents.</p></div>
+    <div class="stack tight"><h3>For offline edits</h3><p>Keep the shared base and use <code>copy_replica_to</code>. A smaller <code>copy_to</code> copy can omit the data needed to merge.</p>${link('changes/merge','See an offline merge')}</div></div>
+  </div>`;
+}
+
+// Fixed plaintext examples. The viewer has no file input and accepts no external bytes.
+const samples = {
+  'compact-login':['Simple login','compact','CompactLogin','The two field names and all default details are implicit. Both field IDs remain in the record.'],
+  'typed-login':['Detailed login','compact','CompactLogin','This example adds a site, a tag, a Login kind and a protected Secret field.'],
+  record:['Full record','scoped5','Scoped 5','A full record contains its search data, fields, earlier names and attachment tickets. The version ID is in the index ticket.'],
+  catalog:['Private catalog','scoped5','Scoped 5','This is the signed message body before the prefix and signature. The secret key material has separate protection.'],
+  root:['Group root','scoped4','Paged formats','The root names the current pages by address. It can also identify the previous and merged group updates.'],
+  current5:['Current page','scoped5','Scoped 5','A current page contains one to 64 rows. In this example two versions compete. Open the first row to see both tickets.'],
+  history5:['History page','scoped5','Scoped 5','A history page contains one to 64 ticket and depth pairs from one record. Each page starts a new writer table.']
+};
+// Copy the hex values from the vector files named by samples. Keep each key identical.
+const fixtures={
+  "compact-login": "8700500101010101010101010101010101010169436166c3a920e298957175736572406578616d706c652e746573745818000102030405060708090a0b0c0d0e0f10111213141516ff50020202020202020202020202020202025003030303030303030303030303030303",
+  "typed-login": "870150010101010101010101010101010101018569436166c3a920e29895816c6578616d706c652e74657374817175736572406578616d706c652e7465737481647465737480838b01f6f6f6f6f6f6f6f68080f68601f5f4f6f6f65818000102030405060708090a0b0c0d0e0f10111213141516ff50020202020202020202020202020202025003030303030303030303030303030303",
+  "record": "8750010101010101010101010101010101018569436166c3a920e298958080816464656d6f808b01f6f601f6f6f6f6f680808284500e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e65546f6b656e44000102ff8601f5f4f6f6f684500f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f644e6f74654a6c696e6520310ae99baaf680f4818269656d7074792e62696e885010101010101010101010101010101010501111111111111111111111111111111100815820040404040404040404040404040404040404040404040404040404040404040458480505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050158200606060606060606060606060606060606060606060606060606060606060606584007070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707",
+  "catalog": "85500101010101010101010101010101010150020202020202020202020202020202025880564c544c4b01010104040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404000000000000000000000000000000000000000000000000000000000000000058480505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505058184500303030303030303030303030303030301582008080808080808080808080808080808080808080808080808080808080808085848070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707",
+  "current5": "818888500101010101010101010101010101010150020202020202020202020202020202021901005820040404040404040404040404040404040404040404040404040404040404040458480505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050158200606060606060606060606060606060606060606060606060606060606060606584007070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707856080808080f4818850010101010101010101010101010101015003030303030303030303030303030303190100582004040404040404040404040404040404040404040404040404040404040404045848050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505010058400707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070782030303038158200d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+  "history5": "838288500101010101010101010101010101010150080808080808080808080808080808081901005820040404040404040404040404040404040404040404040404040404040404040458480505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050158200606060606060606060606060606060606060606060606060606060606060606584007070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707008288500101010101010101010101010101010150090909090909090909090909090909091901005820040404040404040404040404040404040404040404040404040404040404040458480505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050158200b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b5840070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070182885001010101010101010101010101010101500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a190100582004040404040404040404040404040404040404040404040404040404040404045848050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505010158400707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070702",
+  "root": "85825820080808080808080808080808080808080808080808080808080808080808080858200909090909090909090909090909090909090909090909090909090909090909f6500a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a58200b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8158200c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+};
+const slots={
+  'compact-login':['tag','record','title','username','password','username-id','password-id'],
+  'typed-login':['tag','record','search','details','password','username-id','password-id'],
+  details:['metadata','user-info','password-info'],
+  catalog:['owner','vault','personal','signer','grants'],
+  grant:['group','generation','checkpoint-head','key'],
+  root:['previous','merged','operation','authority','pages'],
+  pin:['head','writer'],
+  row:['current','search','trashed','alternatives','tip-depths','past-count','next-depth','history-pages'],
+  past:['ticket','depth']
+};
+for(const [name,[,,items]] of Object.entries(shapes)) slots[name]=items.map(field=>field[0]);
+const listMembers={current5:'row',history5:'past',grants:'grant',fields:'field',names:'names',files:'attachment',alternatives:'ticket',parts:'part',pages:'page','history-pages':'page','tip-depths':'depth'};
+const nested={'row.current':'ticket','root.previous':'pin','root.merged':'pin','record.names':'name-list','attachment.ticket':'file-ticket','details.user-info':'info','details.password-info':'info','info.origin':'origin','metadata.creator':'origin'};
+function readSample(id){
+  const hex=fixtures[id];
+  let pos=0;
+  const take=n=>{const value=hex.slice(2*pos,2*(pos+n)); pos+=n; return value;};
+  const read=(type,label)=>{
+    const start=pos;
+    const marker=parseInt(take(1),16), major=marker>>5, additional=marker&31;
+    const width=additional<24?0:2**(additional-24);
+    const length=width?parseInt(take(width),16):additional;
+    const kids=[];
+    let value,description;
+    if(major===4){
+      description='Array';
+      value=length+(length===1?' position':' positions');
+      const keys=type==='name-list'?null:slots[type];
+      for(let i=0;i<length;i++){
+        const name=keys?keys[i]:((type==='name-list'?'names':listMembers[type])||'item')+' '+(i+1);
+        const child=keys?(nested[type+'.'+name]||name):(type==='name-list'?'names':listMembers[type]||'item');
+        kids.push(read(child,name));
+      }
+    }else if(major===0){
+      description='Unsigned integer';
+      value=String(length);
+    }else if(major===2||major===3){
+      const raw=take(length);
+      description=major===2?'Byte string':'UTF-8 text';
+      value=major===2?length+' data bytes':new TextDecoder().decode(Uint8Array.from(raw.match(/../g)||[],pair=>parseInt(pair,16)));
+    }else if([244,245,246].includes(marker)){
+      description=marker===246?'Null':'Boolean';
+      value=['false','true','null'][marker-244];
+    }else throw Error('Unexpected example type');
+    return {type,label,description,start,end:pos,value,kids};
+  };
+  const tree=read(id,samples[id][0]);
+  if(pos*2!==hex.length) throw Error('Incomplete example');
+  return tree;
+}
+function explainValue(container,item,position){
+  const key=item.label;
+  if(key==='kind'){
+    const values=container.type==='metadata'?kinds:fieldKinds;
+    return 'This code means '+values[Number(item.value)]+'.';
+  }
+  if(key.endsWith('-at')&&item.value!=='null'){
+    const n=Number(item.value);
+    return 'ZigZag decodes this integer to '+(n%2?-(n+1)/2:n/2)+' Unix seconds.';
+  }
+  if(key==='writer' && item.description==='Unsigned integer')return 'Use writer '+item.value+' from this page. Writer 0 is the first public key on the page.';
+  if(key==='info'&&item.value==='null')return 'The default type is Text. All other field details have their default values.';
+  if(key==='tag')return item.value==='0'?'The simple form omits all default details.':'The detailed form stores search terms and field details.';
+  if(key==='password')return 'The first two bytes give the type and length. The following 24 bytes are synthetic data.';
+  if(key==='record'&&item.description==='Byte string')return 'This 16-byte ID identifies the record. The first byte is the CBOR header.';
+  if(key.endsWith('-id')&&item.description==='Byte string')return 'The short form keeps a separate 16-byte ID for this field.';
+  const captions={
+    catalog:['ID of the owner.','ID of the private vault.','Unlock factors protect the personal key.','The personal key protects the signing seed.','One grant for each owned group.'],
+    grant:['ID of this group.','Generation of its key.','Address of its signed root.','The personal key protects the group key.'],
+    root:['Checkpoint of the previous publication.','Second parent after an offline merge.','ID for this publication.','Digest of the enrolled writers and their enrollment revision.','Ordered addresses of the encrypted current pages.'],
+    pin:['Address of the accepted packet.','Public key of the writer.'],
+    row:['First candidate. A conflict has no automatic winner.','Search terms stay empty until this conflict is resolved.','Trash flag.','Competing tickets for the same record.','The depth of each competing version.','Number of earlier versions.','Greatest depth among the current candidates.','Addresses of history pages for this record.'],
+    past:['Ticket for this previous version.','Order of the version relative to prior edits. This is independent of device time.']
+  };
+  return captions[container.type]?.[position];
+}
+function showBytes([name,...steps]){
+  const id=Object.hasOwn(samples,name)?name:'compact-login';
+  const [title,folder,profile,detail]=samples[id];
+  const selectedPath='bytes/'+id;
+  const tree=readSample(id);
+  const trail=[[selectedPath,tree]];
+  for(const part of steps){
+    const [base,node]=trail.at(-1);
+    if(!/^(0|[1-9][0-9]*)$/.test(part)||!node.kids[Number(part)]) break;
+    trail.push([base+'/'+part,node.kids[Number(part)]]);
+  }
+  const [url,selected]=trail.at(-1);
+  const [base,container]=selected.kids.length||trail.length===1?trail.at(-1):trail.at(-2);
+  const size=selected.end-selected.start;
+  const chosen=fixtures[id].slice(2*selected.start,2*selected.end);
+  const occurrence=container.kids.indexOf(selected);
+  const rowInfo=shapes[container.type]?.[2]?.[occurrence];
+  const hint=explainValue(container,selected,occurrence) || rowInfo?.[2];
+  const file=folder==='scoped4'?'index':'examples';
+  return `<div class="stack">
+    ${segments('bytes',Object.entries(samples).map(([key,[name]])=>[key,name]),id,'Example')}
+    <section class="surface pad stack">
+      <div class="split"><div class="flex"><h2>${title}</h2>${tag(profile,'info')}</div><b class="mono">${tree.end} bytes</b></div>
+      <p class="muted small">${detail}</p>
+      <div class="ruler" aria-label="Selected bytes in this example">
+        ${selected.start?`<span style="flex:${selected.start}"></span>`:''}<span class="selected" style="flex:${size}"></span>${tree.end>selected.end?`<span style="flex:${tree.end-selected.end}"></span>`:''}
+      </div>
+      <nav class="crumbs" aria-label="Byte path">${trail.map(([path,node])=>`<a href="#${path}"${active(path===url)}>${escapeText(node.label)}</a>`).join(icon('next'))}</nav>
+      <div class="pair">
+        <div class="stack tight">
+          <div class="split"><span class="label muted">${escapeText(container.label)}</span><small>Offset · length</small></div>
+          ${container.kids.map((kid,i)=>`<a class="part bytePart" href="#${base}/${i}"${active(kid===selected)}><span class="ordinal">${i}</span><b>${escapeText(kid.label)}</b><code>${kid.start} · ${kid.end-kid.start}</code>${kid.kids.length?icon('next'):''}</a>`).join('')}
+        </div>
+        <div class="stack byteInfo" aria-live="polite">
+          <div class="split"><h3>${escapeText(selected.label)}</h3>${tag('Offset '+selected.start+' · '+size+(size===1?' byte':' bytes'),'good')}</div>
+          <p>${selected.description} · <strong>${selected.value===''?'Empty text':escapeText(selected.value)}</strong></p>
+          ${hint?`<p class="small muted">${hint}</p>`:''}
+          <div class="stack tight"><span class="label muted">Hexadecimal · with CBOR header</span><code class="hex">${chosen.match(/../g).join(' ')}</code></div>
+          ${selected.description==='Array'&&Object.hasOwn(shapes,selected.type)?link('record/'+selected.type,'See the field definitions'):''}
+          ${source('../vectors/'+folder+'/'+file+'.json','Open the original example')}
+          ${folder==='compact'?source('../vectors/compact/README.md','Compare the encrypted packages'):''}
+        </div>
+      </div>
+    </section>
+    ${note('The format fixes the order of these CBOR values. The labels here explain each position. Records, roots and pages appear here before encryption. The catalog stays visible. It protects the keys separately. These samples do not prove a valid signature.')}
+  </div>`;
+}
+
+const events=[
+  ['edit','Edit','Change the token','The record and field keep their IDs. The edit creates a new version with its own key and signature.',
+    [['A','Previous value'],['B','Current value']],['Keep the previous version','The value in A stays in history. The updated value belongs to B.','The file store writes a verified replacement. The directory store adds changed objects.'],'tests/paged.rs'],
+  ['merge','Merge offline edits','Two devices change the same value','Each device starts from A. One saves B and the other saves C. Both choices stay available until the user resolves the conflict.',
+    [],['Review both versions','The app shows the competing versions for review. A resolution creates D and keeps B and C in history.','Use the same profile and generation. Keep the trusted common checkpoint and the objects needed to reach it. A current field request stops during the conflict.'],'tests/paged_restart.rs'],
+  ['restore','Restore a version','Restore an earlier record','The user selects version A while B is current. The engine checks both version IDs before it creates the restored version.',
+    [['A','Reviewed value'],['B','Before restore'],['C','Value from A']],['Restore the complete record','C restores the fields and attachments from A. It keeps known field names. A and B stay in history.','A changed current version or a missing selection stops the restore. The app must request a new review.'],'tests/paged.rs'],
+  ['rotate','Change password','Replace the owned group keys','A password change creates a new personal key and signing key. The engine also replaces the keys for owned groups.',
+    [['A + B','Earlier generation'],['A′ + B′','Fresh copies']],['New version IDs','A full renewal preserves the retained values, files, Trash and conflicts. The renewing key signs the copies.','The host can retain both signed tickets during renewal. Each signature covers one version. The host must confirm and protect the pairing. Keep the old archive and access factors to reopen older data.'],'crates/scoped/src/scoped/owned.rs'],
+  ['migrate','Convert a vault','Create a separate compact copy','A migration creates a separate CompactLogin vault. Merge any offline edits first. The original stays in place.',
+    [['A','Trusted source'],['B','New ancestry'],['Check','Reopen the copy']],['Keep the same targets','Record and field IDs stay the same. Only a changed record encoding needs a new version ID, key and signature. History, conflicts, Trash and attachments travel with the copy.','The new copy keeps the same access. It cannot merge edits made to the old vault. Start all replicas from the verified copy. This conversion only handles private catalogs.'],'tests/paged.rs'],
+  ['interrupt','Interrupted save','Find the accepted version','The app records the old and proposed checkpoints before publication. If a save stops, it compares those checkpoints with the confirmed head.',
+    [['A','Last accepted'],['A or B','After interruption'],['Check','Before retry']],['Confirm the head','Accept the verified checkpoint that matches. If neither matches, stop and keep the originals.','A predecessor shares storage with the current data. Keep an independent backup. Restoring the file still requires the correct unlock factors.'],'crates/scoped/src/scoped/owned/reliability.rs']
+];
+function mergeDiagram(){
+  const branch=`<svg class="fork" viewBox="0 0 50 140" preserveAspectRatio="none" aria-hidden="true"><path d="M0 70H25V34H49M25 70v36h24" stroke="currentColor" stroke-width="1.6" vector-effect="non-scaling-stroke" fill="none"/></svg>`;
+  const step=(token,caption,style='')=>`<div class="version ${style}"><span class="mono">${token}</span><b>${caption}</b></div>`;
+  return `<div class="forkMap">${step('A','Shared base')}${branch}<div class="forkChoices">${step('B','Device 1')}${step('C','Device 2')}</div>${branch}${step('D','After review','good')}</div>`;
+}
+function showChanges([key]){
+  const [id,,heading,summary,steps,[result,details,warning],ref]=choose(events,key);
+  const diagram = id==='merge'?mergeDiagram():steps.map(([token,caption],i)=>`<div class="version ${i===steps.length-1?'good':''}"><span class="mono">${token}</span><b>${caption}</b></div>`).join(`<span class="bridge">${icon('right')}</span>`);
+  return `<div class="stack space">
+    ${segments('changes',events,id,'Choose an operation')}
+    <div class="surface" aria-live="polite">
+      <div class="pad stack"><div class="split"><h2>${heading}</h2>${tag(['rotate','migrate'].includes(id)?'Private vault':id==='interrupt'?'Store':'Record R1','info')}</div><p>${summary}</p></div>
+      <div class="flow canvas">${diagram}</div>
+      <div class="pad stack tight"><h3>${result}</h3><p>${details}</p>${source('../'+ref,'See the Rust '+(id==='rotate'?'implementation':'test'))}</div>
+    </div>
+    ${note(warning,true)}
+    ${id==='merge'?link('trace/conflict','Check a link during a conflict'):id==='rotate'?source('scoped.md#keeping-writer-evidence','Keep the original signatures'):id==='migrate'?source('scoped.md#converting-an-owned-vault-to-compactlogin','Review the conversion steps'):link('disk','Compare storage options')}
+  </div>`;
+}
+
+const profiles=[
+  ['scoped5','Scoped 5','Draft','05','05','CBOR pages','CBOR','CBOR','The first occurrence of each writer key on a page uses the full key. Later occurrences must use its position on that page. Each version keeps its own signature.','scoped5-format.md'],
+  ['scoped3','Scoped 3','Scoped default','03','01','Single JSON index','JSON','JSON','New scoped private vaults use this stable wire format by default. The engine can read a record without opening other record bodies.','scoped-format.md'],
+  ['scoped4','Scoped 4','Draft','04','02','CBOR pages','JSON','JSON','Current pages and history pages are separate. The existing conversion from Scoped 3 starts new ancestry. Merge outstanding copies first.','paged-format.md'],
+  ['bodies','CborRecords','Experiment','84','82','CBOR pages','CBOR','JSON','CBOR replaces JSON for record bodies and file tickets. The catalog still uses JSON.','cbor-records.md'],
+  ['compact','CompactLogin','Local candidate','85','85','CBOR pages','CBOR with short forms','CBOR','A short login needs exactly UserName and Password in that order, with one matching search username. The detailed form keeps extra metadata. Attachments, earlier labels or other fields require the full form.','compact-login.md'],
+  ['zstd','CompactZstd','Study build','86','86','Compressed pages¹','CBOR with short forms','CBOR','The optional build can compress each index page before encryption. It leaves record bodies separate. Stored lengths can disclose similarities. An ordinary build refuses this profile.','compact-login.md#bounded-compression']
+];
+function showCompare([key]){
+  const [id,name,status,group,catalog,index,body,cat,desc,doc]=choose(profiles,key||'compact');
+  return `<div class="stack space">
+    <div class="stack tight">
+    <span class="label muted">Scoped profiles</span>
+    ${segments('compare',[profiles[1],profiles[2],profiles[3],profiles[0],...profiles.slice(4)],id,'Storage profile')}
+    </div>
+    <section class="surface pad stack" aria-live="polite">
+      <div class="split"><h2>${name}</h2>${tag(status,id==='scoped3'?'good':'info')}</div>
+      <div class="strip"><div><small>Private catalog</small><b>${cat}</b></div><div><small>Index</small><b>${index}</b></div><div><small>Record</small><b>${body}</b></div></div>
+      ${id==='zstd'?'<small>¹ CBOR pages with a raw fallback if the compressed page is longer or the same size.</small>':''}
+      <p>${desc}</p><div class="pair">${facts([['Group prefix',code('VLTUPD · '+group+' 01')]])}${facts([['Catalog prefix',code('VLTOWN · '+catalog+' 01')]])}</div>
+      <div class="split"><small>Six text bytes followed by two hexadecimal bytes.</small>${source(doc,'Read this profile')}</div>
+    </section>
+    ${note('The default build uses the v1 snapshot engine. Enable the scoped feature for group access. A private catalog can convert to CompactLogin from Scoped 3, Scoped 4, CborRecords or Scoped 5. The earlier Scoped 3 to Scoped 4 path remains available.')}
+    <div class="stack tight"><h3>Why the choices matter</h3>
+      <p>A scoped vault can keep unrelated records closed, preserve links and retain competing edits. These features add bytes. The speed depends on the operation.</p>
+      <div class="split">${link('changes/migrate','Follow a conversion')}${source('size-lab.md','Compare the measurements')}</div>
+    </div>
+  </div>`;
+}
+
+// Each choice has one destination for the explanation or measured evidence.
+const decisions=[
+  ['cbor','Compact CBOR','Keep','It removes repeated labels and defaults when the reader can restore them exactly. Other fields use the full form.','Every reader must use the same field order and defaults. A change to these rules needs a new profile.','#bytes/typed-login','Inspect a detailed login'],
+  ['keys','A key per version','Keep','A read can open one record version. Files use separate version keys.','The index holds more key data. One record key opens all the fields in that version.','#map/record','See what opens'],
+  ['signatures','Individual signatures','Keep','A reader can check the signing key for an individual version. A page stores each full writer key once.','Each signature takes 64 bytes. A new group generation signs fresh copies.','#record/ticket','Inspect the ticket'],
+  ['ids','Stable IDs','Keep','Links survive renames. A replacement field cannot silently inherit the link.','IDs take space. An import that lacks the original IDs can require a person to confirm the link.','#trace/replace','Try a replacement'],
+  ['pages','Encrypted index pages','Keep','The index separates current versions from history. A search can leave record bodies closed.','The group opens all its current pages. An ordinary read can miss damage elsewhere.','#map/index','Inspect the index'],
+  ['width','Smaller current pages','Keep','A local edit can replace a smaller page and keep other pages unchanged.','More page addresses can increase the initial size. A single file still needs a full rewrite.','size-lab.md#independent-versions','See page measurements'],
+  ['merge','Offline merging','Keep','Both sides keep their edits. If the changes compete, a person can review them.','Each side needs compatible data and proof of a common base. An unresolved link cannot supply a current value.','#changes/merge','Follow a merge'],
+  ['stores','File and directory stores','Keep','One file travels easily. A directory can add just the changed objects. Both use the same group bytes.','Both stores need recovery tests. A file save verifies and rewrites the entire package, including older objects.','#disk','Compare the stores'],
+  ['backup','Sequential backups','Keep','A transport copy can omit the object table and still restore every committed byte.','The reader must reconstruct the table before editing. The copy contains all committed generations.','#disk/sequence','See what travels'],
+  ['layers','One-way dependencies','Keep','The public interfaces use the engines. The engines use shared functions. The app keeps permissions and agent rules.','More modules need clear boundaries. Source checks cover only part of the possible call paths.','#code','Inspect the dependencies'],
+  ['compression','Index compression','Optional','The Zstandard study reduces repeated data in index pages. It leaves record bodies separate.','Stored lengths can reveal similarities. The study needs another native library. Ordinary readers refuse the profile.','#compare/zstd','Check support'],
+  ['deltas','History differences','Study only','A small change to a long note can take less space if the engine stores only the difference.','A missing earlier version can prevent several later restores. Keep complete versions in the vault.','size-deltas.md','Read the restore study'],
+  ['collection','One collection signature','Study only','Signing a whole collection can reduce file size for a single writer.','The prototype lacks independent writer history, separate reader access and offline merging. Anyone with its password can also sign.','size-collection.md','Read the collection study']
+];
+function showDecisions([which]){
+  const [key,title,status,benefit,cost,target,caption]=choose(decisions,which);
+  const style=status==='Keep'?'good':status==='Optional'?'info':'caution';
+  const detail=`<section class="inspector surface pad choiceDetail" aria-live="polite">
+    <div class="split"><span class="label muted">Recommendation</span>${tag(status,style)}</div><h2>${title}</h2>
+    <div class="stack tight"><h3>Benefit</h3><p>${benefit}</p></div><div class="stack tight"><h3>Cost</h3><p>${cost}</p></div>
+    <hr>${target.startsWith('#')?link(target.slice(1),caption):source(target,caption)}
+  </section>`;
+  return `<div class="stack space">
+    <div class="choices">
+      <nav class="stack tight" aria-label="Recommendations">${decisions.map(([id,label,decision])=>`<a class="choice" href="#decisions/${id}"${active(key===id)}><strong>${label}</strong>${tag(decision,decision==='Keep'?'good':decision==='Optional'?'info':'caution')}${icon('next')}</a>${id===key?detail:''}`).join('')}</nav>
+    </div>
+    <section class="stack"><h2>What the candidate can do</h2>
+      <div class="pair">
+        <div class="stack tight"><h3>Keep the source</h3><p>Convert a private catalog to a separate store. Check the copy before switching devices. Older copies cannot merge with it.</p>${link('changes/migrate','Follow a conversion')}</div>
+        <div class="stack tight"><h3>Track the original writer</h3><p>A full key change can report both signed versions. The app must retain and protect that evidence. Old factors can still open earlier generations.</p>${link('changes/rotate','Follow a password change')}</div>
+        <div class="stack tight"><h3>Recheck the selected field</h3><p>The native interface opens a file or directory. It can follow a rename by ID. The app decides whether the new revision is approved.</p>${source('native-candidate.md','See the native interface')}</div>
+        <div class="stack tight"><h3>Check the same bytes</h3><p>Python and Rust exchange short logins, full records and mixed histories. The engine still needs independent security review.</p>${source('../vectors/compact/README.md','Open the two test cases')}</div>
+      </div>
+    </section>
+  </div>`;
+}
+
+const nav=byId('chapters'),guide=byId('guide'),finder=byId('finder'),query=byId('query');
+nav.innerHTML=sections.map(([key,name])=>`${menuHeadings[key]?'<div class="label">'+menuHeadings[key]+'</div>':''}<a class="navItem" href="#${key}">${icon(key)}${name}</a>`).join('');
+byId('menu').innerHTML=icon('menu');
+byId('findMobile').innerHTML=byId('lens').innerHTML=icon('find');
+byId('close').innerHTML=icon('close');
+byId('find').insertAdjacentHTML('afterbegin',icon('find'));
+const searchIndex=[];
+function entry(path,label,category,terms=''){
+  const words=label.replace(/([a-z])([A-Z])/g,'$1 $2');
+  searchIndex.push({path,label,category,text:[label,words,category,terms].join(' ').toLowerCase().replace(/[-_]/g,' ')});
+}
+for(const [key,name,title,desc] of sections) entry(key,name,'Chapter',title+' '+desc);
+for(const [key,title,sub,,detail] of mapParts) entry('map/'+key,title,'Vault overview',sub+' '+detail);
+for(const [key,[label,desc,fields]] of Object.entries(dictionaries)){
+  entry('record/'+key,label,'Record model',desc);
+  fields.forEach((item,i)=>entry('record/'+key+'/'+i,typeof item==='string'?item:item[0],label,typeof item==='string'?String(i):item.slice(1).join(' ')));
+}
+for(const [key,title,detail,desc] of modules) entry('code/'+key,title,'Engine layers',detail+' '+desc);
+for(const [key,[title,,,detail]] of Object.entries(samples)) entry('bytes/'+key,title,'CBOR inspector',key+' '+detail);
+for(const [base,data,section] of [['trace',cases,'Follow a link'],['changes',events,'Edits & recovery'],['disk',stores,'Storage layout'],['compare',profiles,'Format choices']])
+  for(const [key,title,...rest] of data) entry(base+'/'+key,title,section,rest.join(' '));
+for(const [key,label,decision,gain,cost] of decisions)entry('decisions/'+key,label,'Recommendations',decision+' '+gain+' '+cost);
+for(const [offset,,title,details] of packageParts)entry('disk/file/'+offset,title,'File header',details);
+entry('disk/file/packet','Encrypted record packet','Storage layout','nonce authentication tag address');
+entry('disk/file','Package growth','Storage layout','size shrink repack smaller copies ancestry merge base');
+entry('trace/saved','Project variables','Follow a link','environments env stages api key');
+function search(){
+  const q=query.value.trim().toLowerCase().replace(/[-_]/g,' ');
+  const matches=searchIndex.filter(item=>q.split(/\s+/).every(word=>item.text.includes(word)));
+  const priority=({label})=>label.toLowerCase()===q?0:label.toLowerCase().startsWith(q)?1:2;
+  matches.sort((a,b)=>priority(a)-priority(b));
+  byId('results').innerHTML=matches.length?matches.slice(0,35).map(({path,label,category})=>`<a class="result" href="#${path}">${icon(path.split('/')[0])}<b>${escapeText(label)}</b><small>${category}</small></a>`).join(''):'<p class="pad">No matches. Try “field”, “key” or “restore”.</p>';
+  byId('results').scrollTop=0;
+}
+const narrow=window.matchMedia('(max-width:980px)');
+narrow.addEventListener('change',()=>menu(false));
+function menu(open){
+  if(open===byId('rail').classList.contains('open')) return;
+  byId('content').inert=open;
+  byId('rail').classList.toggle('open',open);
+  byId('menu').setAttribute('aria-expanded',String(open));
+  byId('menu').innerHTML=icon(open?'close':'menu');
+}
+function find(){
+  menu(false);
+  query.value='';
+  search();
+  finder.showModal();
+  query.focus();
+}
+byId('menu').onclick=()=>menu(!byId('rail').classList.contains('open'));
+byId('find').onclick=byId('findMobile').onclick=find;
+byId('close').onclick=()=>finder.close();
+finder.onclick=e=>{if(e.target===finder||e.target.closest('a'))finder.close();};
+query.oninput=search;
+query.onkeydown=e=>{if(e.key==='Enter') byId('results').querySelector('a')?.click();};
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&finder.open){e.preventDefault();finder.close();return;}
+  if(e.key==='Escape'&&byId('rail').classList.contains('open')){menu(false);byId('menu').focus();}
+  if(!finder.open && (e.key==='/'||((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'))){e.preventDefault();find();}
+});
+document.addEventListener('click',e=>{
+  const path=e.composedPath();
+  if(e.target.closest('#rail a')||(!path.includes(byId('rail'))&&!path.includes(byId('mobile')))) menu(false);
+  const top=e.target.closest('#chapters a,.brand,.foot a');
+  if(top&&top.hash===location.hash){
+    window.scrollTo(0,0);
+    guide.querySelector('h1').focus({preventScroll:true});
+  }
+  if(e.target.closest('.skip')){e.preventDefault();guide.querySelector('h1').focus();}
+});
+let last='';
+function render(){
+  const [section,...parts]=location.hash.slice(1).split('/');
+  const current=choose(sections,section);
+  const [id,label,title,copy,doc,caption,view]=current;
+  const i=sections.indexOf(current);
+  const prior=sections[i-1],next=sections[i+1];
+  const focus=guide.contains(document.activeElement);
+  const changed=last&&last!==id;
+  const inspecting=guide.querySelector('.packet')?.open;
+  document.title=label+' · Keypaste Vault';
+  nav.querySelectorAll('a').forEach(a=>a.hash==='#'+id?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+  guide.innerHTML=`<div class="split"><div class="crumb"><span class="mono">0${i+1} / ${String(sections.length).padStart(2,'0')}</span>${icon('next')}${label}</div>${source(doc,caption)}</div>
+    <div class="intro"><h1 tabindex="-1">${title}</h1><p>${copy}</p></div>${view(parts)}`;
+  byId('foot').innerHTML=(prior?`<a href="#${prior[0]}">${icon('left')} ${prior[1]}</a>`:'')+(next?`<a href="#${next[0]}">${next[1]} ${icon('right')}</a>`:'<a href="#map">Back to overview '+icon('right')+'</a>');
+  const openPacket=id==='disk'&&parts[1]==='packet';
+  if((openPacket||inspecting)&&guide.querySelector('.packet'))guide.querySelector('.packet').open=true;
+  if(last!==id){
+    window.scrollTo(0,0);
+    if(last)guide.querySelector('h1').focus({preventScroll:true});
+  }else if(focus){
+    const anchor=[...guide.querySelectorAll('a')].find(a=>a.hash===location.hash);
+    (anchor||guide.querySelector('h1')).focus({preventScroll:true});
+  }
+  last=id;
+  drawGraph();
+  // Keep a selected field or a detail panel in view after a lookup.
+  const match=guide.querySelector('.row.good,.value.good');
+  if(openPacket&&guide.querySelector('.packet'))guide.querySelector('.packet').scrollIntoView({block:'nearest'});
+  else if(match) match.scrollIntoView({block:'nearest'});
+  else if(window.innerWidth<=760 && parts.length && !changed){
+    const selectors={map:'.inspector',code:'.inspector',trace:'.verdict',record:'.recordGrid h2',disk:'.grid [aria-live]',bytes:'.byteInfo',changes:'.flow',decisions:'.choiceDetail'};
+    const detail=selectors[id]&&guide.querySelector(selectors[id]);
+    if(detail && detail.getBoundingClientRect().top>innerHeight-140) detail.scrollIntoView({block:'nearest'});
+  }
+}
+window.addEventListener('resize',drawGraph);
+window.addEventListener('hashchange',render);
+render();
+</script>
+</body>
+</html>

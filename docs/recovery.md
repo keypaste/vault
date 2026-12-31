@@ -4,7 +4,7 @@
 
 Use a stable private directory on a local filesystem with hard links, advisory directory locks, atomic rename and directory synchronization. Every editor replacing the original must cooperate. Keep the directory and its ancestors under trusted control. Other programs, sync services, network filesystems and a hostile process running as the same user can defeat these assumptions.
 
-The [host integration test](../tests/host.rs) demonstrates a verified edit and backup. The [interruption tests](../src/recovery/tests.rs) exercise two competing editors and check the surviving files after a process exits.
+The [host integration test](../tests/host.rs) demonstrates a verified edit and backup. The [interruption tests](../crates/v1/src/recovery/tests.rs) exercise two competing editors and check the surviving files after a process exits.
 
 ## Save an edit
 

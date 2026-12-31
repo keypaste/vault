@@ -210,13 +210,31 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "vault"
 version = "0.1.0"
 dependencies = [
- "base64",
- "chrono",
- "flate2",
  "keypaste-cbor",
  "libc",
+ "serde",
+ "serde_json",
+ "vault-base",
+ "vault-scoped",
+ "vault-v1",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-architecture"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "vault-base"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libc",
  "memmap2",
- "roxmltree",
  "serde",
  "serde_json",
  "windows-sys",
@@ -227,7 +245,38 @@ dependencies = [
 name = "vault-ffi"
 version = "0.1.0"
 dependencies = [
- "vault",
+ "vault-base",
+ "vault-scoped",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-scoped"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "flate2",
+ "keypaste-cbor",
+ "libc",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "vault-base",
+ "windows-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-v1"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "memmap2",
+ "serde",
+ "serde_json",
+ "vault-base",
+ "windows-sys",
  "zeroize",
 ]
 

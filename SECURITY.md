@@ -1,6 +1,6 @@
 # Security boundaries
 
-**Use synthetic data only.** The Scoped version 3 byte contract is stable. The engine and its native interface have had no independent production security assessment. The [conformance results](docs/scoped-conformance.md) cover specific interoperating implementations and files.
+**Use synthetic data only.** The Scoped version 3 byte contract is stable. The [CBOR candidate](docs/candidate-review.md) has a separate review scope. The engine and its native interface have had no independent production security assessment. The [conformance results](docs/scoped-conformance.md) cover specific interoperating implementations and files.
 
 ## Scoped groups
 

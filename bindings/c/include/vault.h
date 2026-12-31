@@ -7,9 +7,9 @@
 extern "C" {
 #endif
 
-/* ABI 1 for Scoped version 3. Pending security review. Use invented data in a trusted process.
+/* ABI 1 for Scoped vaults. Pending security review. Use invented data in a trusted process.
  * All byte buffers are disjoint, valid for the entire call and explicitly sized.
- * Text is UTF-8 without a terminator. Use absolute paths to existing private local directories.
+ * Text is UTF-8 without a terminator. Use absolute local paths in trusted private directories.
  * Only input bytes need to be initialized. Buffers cannot overlap, even for edits.
  * Lengths must fall within the limits below. Oversized buffers are never accessed.
  * Pass raw bytes for IDs, keys, passwords and values. No string conversions for secrets.
@@ -27,13 +27,17 @@ enum {
 
 uint32_t vlt_abi_version(void);
 
-/* scope = owner[16] || vault[16] || group[16] || trusted root pin[64].
+/* Open one group in an existing owned vault. vlt_open takes the directory path.
+ * vlt_open_file takes the path to a single package file. Neither creates a vault.
+ * scope = owner[16] || vault[16] || group[16] || trusted root pin[64].
  * A pin is the raw SHA-256 packet address followed by the 32-byte writer key.
  * The caller supplies a nonempty password. The engine clears its mutable buffer.
  * An obsolete root pin returns VLT_STALE. A failed open clears the handle.
  * Use the Rust API for enrollment, multi-factor unlock and device grants. */
 int32_t vlt_open(const uint8_t *path, uint32_t path_len, const uint8_t scope[VLT_SCOPE],
                  uint8_t *password, uint32_t password_len, uint64_t *handle);
+int32_t vlt_open_file(const uint8_t *path, uint32_t path_len, const uint8_t scope[VLT_SCOPE],
+                      uint8_t *password, uint32_t password_len, uint64_t *handle);
 
 /* Select a field on one unique live record for an initial, explicit lookup.
  * selection = owner || vault || group || record || revision || field (16 bytes each).
@@ -42,6 +46,13 @@ int32_t vlt_open(const uint8_t *path, uint32_t path_len, const uint8_t scope[VLT
 int32_t vlt_find(uint64_t handle, const uint8_t *term, uint32_t term_len,
                  const uint8_t *label, uint32_t label_len, uint8_t selection[VLT_SELECTION]);
 
+/* Resolve the same owner, vault, group, record and literal field by ID at the
+ * handle's saved root. Only the revision can change. Failure clears current.
+ * The prior revision must be nonzero. Refresh does not prove ancestry, advance
+ * a root pin or authorize use. Recheck permission before accepting a change. */
+int32_t vlt_refresh(uint64_t handle, const uint8_t saved[VLT_SELECTION],
+                    uint8_t current[VLT_SELECTION]);
+
 /* Read one saved literal. VLT_SMALL reports the required byte count with no prefix.
  * Output is cleared on entry. After success the caller must clear its own copies.
  * On other failures written is zero. A null out pointer is allowed only at zero capacity. */
@@ -49,7 +60,7 @@ int32_t vlt_read(uint64_t handle, const uint8_t selection[VLT_SELECTION],
                  uint8_t *out, uint32_t capacity, uint32_t *written);
 
 /* Stage a single literal edit. Clears the input. The new selection becomes usable
- * only on save. Find, read and edit refuse a handle with a staged edit. */
+ * only on save. Find, refresh, read and edit refuse a handle with a staged edit. */
 int32_t vlt_edit(uint64_t handle, const uint8_t selection[VLT_SELECTION],
                  uint8_t *value, uint32_t value_len, uint8_t draft[VLT_SELECTION]);
 

@@ -59,7 +59,7 @@ Use consecutive byte values in each inclusive hex range below. Generation is `0x
 | Nonce for the sealed group key | `d0–e7` |
 | Deterministic X-Wing encapsulation input for this test | `00–3f` |
 
-The [Python check](../../tools/scoped_transfer.py) verifies and opens the committed packet and reproduces all bytes. The [Rust receiver](../../src/scoped/device/tests.rs) independently checks the scope and recovered group key.
+The [Python check](../../tools/scoped_transfer.py) verifies and opens the committed packet and reproduces all bytes. The [Rust receiver](../../crates/scoped/src/scoped/device/tests.rs) independently checks the scope and recovered group key.
 
 For the reverse direction, pass the example executable to the Python check. It supplies the recipient public key derived from the same public seed. The sender creates a disposable direct group containing the basic sample and rotates it with full history to generation 2. It writes `store`, `transfer.bin`, the separate approval public key in `approver.bin` and `identity.json`. Here the identity contains a group checkpoint in place of a catalog checkpoint. Use the raw group ID in hex as the head filename stem. The recipient must open the committed group using the transferred key, with both parent fields null, and verify the retained sample contents.
 

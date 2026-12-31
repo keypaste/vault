@@ -1,0 +1,115 @@
+; Select the entry rule for one plaintext using the authenticated profile.
+; Check deterministic encoding, total sizes, ordering, relationships and proofs separately.
+
+; All paged profiles
+root = [
+  previous: pin / null,
+  merged: pin / null,
+  operation: id,
+  authority: digest,
+  pages: [*16384 digest]
+]
+pin = [head: digest, writer: key]
+
+; Scoped 4 and the CBOR record experiment
+current = [1*64 row<key, key>]
+history = [1*64 past<key>]
+
+; Scoped 5 draft
+catalog = [
+  owner: id,
+  vault: id,
+  personal: bstr .size 128,
+  signer: wrapped,
+  grants: [1*4096 grant]
+]
+grant = [group: id, generation: 1..18446744073709551615, checkpoint-head: digest, key: wrapped]
+
+; Each page starts with a full key. Check subsequent keys and indices in first-use order.
+current5 = [row<key, current-writer>, *63 row<current-writer, current-writer>]
+history5 = [past<key>, *63 past<history-writer>]
+current-writer = key / 0..4095
+history-writer = key / 0..62
+
+; The first ticket in a row precedes its alternatives in the writer table.
+row<First, Other> = [
+  current: ticket<First>,
+  search: search,
+  trashed: bool,
+  alternatives: [*255 ticket<Other>],
+  tip-depths: [1*256 depth],
+  past-count: 0..65535,
+  next-depth: depth,
+  history-pages: [*1024 digest]
+]
+past<Writer> = [ticket<Writer>, depth]
+depth = 0..65535
+ticket<Writer> = [
+  record: id,
+  version: id,
+  length: 1..8388608,
+  part: digest,
+  wrapped: wrapped,
+  proof-scheme: 1,
+  writer: Writer,
+  signature: signature
+]
+search = [title: term, sites: terms, usernames: terms, tags: terms, places: terms]
+terms = [*256 term]
+
+; CBOR record experiment and Scoped 5. Entirely default metadata and info must use null.
+record = [
+  id: id,
+  search: search,
+  metadata: metadata / null,
+  fields: [*256 field],
+  names: [*4096 names],
+  names-withheld: bool,
+  files: [*256 attachment]
+]
+metadata = [
+  kind: 0..14,
+  creator: origin / null,
+  folder: id / null,
+  created-at: seconds / null,
+  modified-at: seconds / null,
+  expires-at: seconds / null,
+  trash: trash / null,
+  project: id / null,
+  external-id: label / null,
+  former-names: [*256 label],
+  retired-ids: [*4096 label]
+]
+origin = [supplier: label, supplied-at: seconds]
+trash = [deleted-at: seconds / null, original-folder: id / null]
+seconds = uint ; ZigZag encoding of signed 64-bit Unix seconds
+field = [id: id, label: label, value: bstr .size (0..8388608), info: info / null]
+info = [
+  kind: 0..12,
+  protected: bool,
+  inferred: bool,
+  origin: origin / null,
+  reference: reference / null,
+  external-id: label / null
+]
+reference = [group: id, record: id, field: id / null]
+names = [field: id, labels: [1*256 label]]
+attachment = [name: label, ticket: file-ticket]
+file-ticket = [
+  file: id,
+  version: id,
+  length: 0..67108864,
+  parts: [1*64 digest],
+  wrapped: wrapped,
+  proof-scheme: 1,
+  writer: key,
+  signature: signature
+]
+
+id = (bstr .size 16) .ne h'00000000000000000000000000000000'
+digest = bstr .size 32
+key = bstr .size 32
+wrapped = bstr .size 72
+signature = bstr .size 64
+term = (tstr .size (0..4096)) .regexp "[^\u0000]*"
+label = term .ne ""

@@ -1,18 +1,15 @@
 //! C ABI for trusted native hosts. See include/vault.h for the ownership contract.
 mod state;
 
-use state::{BUSY, DIRTY, JOURNAL, MAX_BYTES};
+use state::{BUSY, DIRTY, JOURNAL, MAX_BYTES, Storage};
 use std::{
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     slice, str,
 };
-use vault::{
-    INVALID, IO, Result, UNSUPPORTED,
-    recovery::{COMMIT_UNCERTAIN, STALE},
-    scoped::{CONFLICT, LOCKED},
-};
+use vault_base::{COMMIT_UNCERTAIN, INVALID, IO, Result, STALE, UNSUPPORTED};
+use vault_scoped::scoped::{CONFLICT, LOCKED};
 use zeroize::Zeroize;
 
 type Journal = unsafe extern "C" fn(*mut c_void, *const u8, *const u8) -> i32;
@@ -119,6 +116,54 @@ pub unsafe extern "C" fn vlt_open(
     password_len: u32,
     handle: *mut u64,
 ) -> i32 {
+    // SAFETY: the caller supplies the disjoint buffers required by open.
+    unsafe {
+        open(
+            Storage::Directory,
+            path,
+            path_len,
+            scope,
+            password,
+            password_len,
+            handle,
+        )
+    }
+}
+
+/// # Safety
+/// Pass disjoint live buffers of the sizes in vault.h and one writable handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vlt_open_file(
+    path: *const u8,
+    path_len: u32,
+    scope: *const u8,
+    password: *mut u8,
+    password_len: u32,
+    handle: *mut u64,
+) -> i32 {
+    // SAFETY: the caller supplies the disjoint buffers required by open.
+    unsafe {
+        open(
+            Storage::File,
+            path,
+            path_len,
+            scope,
+            password,
+            password_len,
+            handle,
+        )
+    }
+}
+
+unsafe fn open(
+    storage: Storage,
+    path: *const u8,
+    path_len: u32,
+    scope: *const u8,
+    password: *mut u8,
+    password_len: u32,
+    handle: *mut u64,
+) -> i32 {
     status(|| {
         // SAFETY: foreign memory remains live and unaliased for the call.
         let input = unsafe { mutable(password, password_len) }.map(Wipe);
@@ -130,7 +175,7 @@ pub unsafe extern "C" fn vlt_open(
         let input = input?;
         // SAFETY: the host supplies an exact 112-byte descriptor and a bounded UTF-8 path.
         let (scope, path) = unsafe { (fixed::<112>(scope)?, text(path, path_len, 32768)?) };
-        let opened = state::open(Path::new(path), &scope, input.0)?;
+        let opened = state::open(storage, Path::new(path), &scope, input.0)?;
         // SAFETY: same checked output slot, never stored by the library.
         unsafe { handle.write_unaligned(opened) };
         Ok(())
@@ -159,6 +204,19 @@ pub unsafe extern "C" fn vlt_find(
         };
         let found = state::access(handle, |slot| slot.find(term, label))?;
         selection.copy_from_slice(&found);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Pass a 96-byte input and a separate, writable 96-byte output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vlt_refresh(handle: u64, saved: *const u8, current: *mut u8) -> i32 {
+    status(|| {
+        // SAFETY: the two selections are disjoint and live for this call.
+        let (current, saved) = unsafe { (zeroed(current, 96)?, fixed(saved)?) };
+        let refreshed = state::access(handle, |slot| slot.refresh(&saved))?;
+        current.copy_from_slice(&refreshed);
         Ok(())
     })
 }

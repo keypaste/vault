@@ -2,7 +2,7 @@
 
 A stable [wire format](scoped-format.md) gives another author a fixed target for reading and writing a vault. A compatible reader can rely on the same packet identifiers, byte rules and meanings. A change that would reinterpret valid stored data needs a different identifier. The Rust API, native interface and host integration have their own lifetimes. **Use synthetic data pending independent security review.**
 
-For the separate Scoped 4 draft, see [plaintext fixtures](paged-format.md#evidence) and [local checks](scoped.md#trying-scoped-4). The platform and cross-language results below apply to version 3.
+For the draft profiles, see [checking the paged drafts](#checking-the-paged-drafts). The platform matrix below describes version 3. A successful build of that version provides no platform guarantee for a later draft.
 
 ## What to check
 
@@ -37,6 +37,34 @@ python3 -I -B bindings/c/tests/check.py --release
 
 The [hosted checks](https://github.com/keypaste/vault/actions/workflows/conformance.yml) also build the legacy feature alias, check documentation and lint the default setup. Linux x86-64 runs the default v1 suite and actual KeePassXC exchange. Match the checked commit to the revision you intend to use. A later run on a different commit cannot verify that revision.
 
+### Checking the paged drafts
+
+The [schema and vectors](scoped5-format.md#interoperability) test byte layouts separately from encryption. Use a temporary Python environment with [cddl-verifier 1.5.3](https://pypi.org/project/cddl-verifier/1.5.3/) for the schema check. This tool is independent of the Rust codec. The other checks need no Python packages.
+
+```sh
+cargo build --frozen --release --features scoped --example scoped_conformance
+python3 -I -B tools/check_paged.py target/release/examples/scoped_conformance
+python3 -I -B tools/check_schema.py
+cargo test --frozen --release -p vault-scoped --all-features -- --test-threads=1
+cargo test --frozen --release --features scoped --test paged --test paged_restart --test sequence -- --test-threads=1
+```
+
+The [Python exchange](../tools/check_paged.py) first reproduces two [fixed CompactLogin packages](../vectors/compact/README.md) byte for byte. Rust opens each single file, edits a new directory copy and leaves the original untouched. The checker also creates fresh encrypted Scoped 4, CBOR record, Scoped 5 and [CompactLogin](compact-login.md) fixtures. Rust edits a note in a record with attachments. Python checks the resulting catalog, signatures, index, history, record and file bytes. Rust then reopens the result.
+
+For each short login form, Python writes an empty password and then a binary password. Rust checks both revisions, edits the password and reopens the copy. Python verifies the exact bytes of all three revisions, including the record and field IDs, search terms, metadata and password bytes. The detailed login carries a site, a tag and a protected secret field.
+
+Two more samples start with a short login. Adding two attachments requires a full record. The field IDs, labels, values and metadata stay the same. Rust edits the password, then reopens the copy and checks all three revisions. Python verifies the exact bytes of the original short login, both full revisions and both files. A separate Rust process validates each edited copy. Rust also rejects a signed sample whose index and record disagree on the username.
+
+These exchanges cover one group and one writer. Run them locally when changing a paged layout. The hosted version 3 exchange does not run these two Python draft checks.
+
+For a cross-version check, add `--earlier /path/to/previous/scoped_conformance` to the paged Python command. Supply a trusted binary that supports both earlier paged profiles and predates Scoped 5. Each binary must open the other's edits in both earlier formats. That binary must refuse Scoped 5 and CompactLogin. Add `--scoped5 /path/to/scoped5/scoped_conformance` for a reader built after Scoped 5 and before CompactLogin. This pair must exchange Scoped 5 edits in both directions. The older binary must refuse CompactLogin. Refusal must leave every source byte unchanged.
+
+Add `--previous /path/to/compact/scoped_conformance` for a reader that already handles CompactLogin. It must reopen edits to both short forms and both histories with attachments. The two binaries also exchange edits to full records in both directions. Each binary must come from its own build. Record the revisions you actually tested.
+
+For the optional [compressed-page study](size-lab.md#reproduce-the-study), use Python 3.14 or later and supply `--unframed /path/to/ordinary/scoped_conformance`. The study binary must edit framed pages from Python and the ordinary binary must refuse them.
+
+The Rust tests check the same fixed bytes, reject mixed profiles and invalid references, and exercise multiple writers, interrupted publication and rotation. The [restart test](../tests/paged_restart.rs) merges saved copies after independent edits with more than 256 versions, resolves the conflict and checks an exact restore. The [native probes](../bindings/c/tests/check.py) exercise a Scoped 5 directory and both CompactLogin stores through [ABI 1](native-candidate.md). Both probes share the Rust implementation.
+
 ### Platform coverage
 
 Run the workflow manually for the commit under review or push the test branch listed in the workflow. Require a successful job for each target you claim. A missing or skipped job gives no evidence for that target.
@@ -68,9 +96,9 @@ Success exits zero with empty standard error. For this adapter, failure exits on
 
 ## Recovery
 
-The [interruption tests](../src/scoped/crash.rs) stop a child writer at each of 42 points during a save and six points during a password change across two groups. Each operation has an uninterrupted control. Unix uses SIGKILL. Windows exits without running Rust destructors. The parent reopens the published state and backup against the expected checkpoints. For rotation it checks the group generations, which password works, retained revisions and file bytes. A separate reader opens a portable copy after removal of the source store.
+The [interruption tests](../crates/scoped/src/scoped/crash.rs) stop a child writer at each of 42 points during a save and six points during a password change across two groups. Each operation has an uninterrupted control. Unix uses SIGKILL. Windows exits without running Rust destructors. The parent reopens the published state and backup against the expected checkpoints. For rotation it checks the group generations, which password works, retained revisions and file bytes. A separate reader opens a portable copy after removal of the source store.
 
-The [directory tests](../src/scoped/owned/reliability.rs) inject write refusals, read errors and short reads at the store interface. They check that the original stays usable and the same edit can be retried. A lost reply before or after publication must block another save until the engine confirms which exact checkpoint is on disk.
+The [directory tests](../crates/scoped/src/scoped/owned/reliability.rs) inject write refusals, read errors and short reads at the store interface. They check that the original stays usable and the same edit can be retried. A lost reply before or after publication must block another save until the engine confirms which exact checkpoint is on disk.
 
 Two editors also stage competing changes to the same field and file. Only one may publish. After both sessions close, the test reconstructs the refused proposal in an isolated store from its independently retained checkpoint and the still-present encrypted objects. The merge must report both revisions and preserve them after explicit resolution. This depends on retaining the journal, common base and staged objects. The engine does not automatically save or recover discarded drafts.
 

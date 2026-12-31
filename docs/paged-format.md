@@ -23,6 +23,8 @@ The [directory](scoped-format.md#directory-publication) and [single-file package
 
 ## Compatibility
 
+The later [Scoped 5 draft](scoped5-format.md) uses separate headers, CBOR records and catalogs, and writer references local to each page. Its row budget counts expanded keys.
+
 The following sections replace the version 3 group index and update header, private catalog prefix, index limits and history layout. All remaining [Scoped 3 rules](scoped-format.md) apply, including byte conventions, trust inputs, enrollment, signatures on individual versions, record JSON, file parts, key envelopes, device transfers, references, rotation and publication safety. The [v1 snapshot](../FORMAT.md) remains separate.
 
 Readers must dispatch on the exact component header and require the group format specified by its catalog. Reject a mixed group ancestry or an unknown component. Failure to authenticate or parse a component is an error. A normal open, edit, merge, save, copy or password change retains the format.
@@ -130,7 +132,7 @@ current = [[T(2), ["雪", ["site"], [], [], []], false, [], [1], 1, 1, [B(13,32)
 history = [[T(3), 0]]
 ```
 
-The repeated bytes test layout only. They have no valid signatures or links between packets. The [codec tests](../src/scoped/index/paged/tests.rs) check these bytes in both directions. The [public API tests](../tests/paged.rs) and [process restart test](../tests/paged_restart.rs) exercise encrypted objects and conflict resolution. See the [host guide](scoped.md#trying-scoped-4) for local commands. The [Python fixture](../tools/check_paged.py) independently writes one encrypted group. Rust opens it, checks the contents and saves a change into a new store. Python checks the exact parent, page layout, signatures, previous tickets, edited record and file contents, then Rust reopens the result. This checks a narrow one-page example with password factors. The fixture implements fixed field layouts for this test. Broader independent implementation coverage and an external security review remain open.
+The repeated bytes test layout only. They have no valid signatures or links between packets. The [codec tests](../crates/scoped/src/scoped/paged/tests.rs) check these bytes in both directions. The [public API tests](../tests/paged.rs) and [process restart test](../tests/paged_restart.rs) exercise encrypted objects and conflict resolution. See the [host guide](scoped.md#trying-scoped-4) for local commands. The [Python fixture](../tools/check_paged.py) independently writes one encrypted group. Rust opens it, checks the contents and saves a change into a new store. Python checks the exact parent, page layout, signatures, previous tickets, edited record and file contents, then Rust reopens the result. This checks a narrow one-page example with password factors. The fixture implements fixed field layouts for this test. Broader independent implementation coverage and an external security review remain open.
 
 ```sh
 cargo build --frozen --features scoped --example scoped_conformance

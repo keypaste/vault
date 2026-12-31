@@ -1,22 +1,35 @@
 # Keypaste Vault
 
-The Rust library supports v1, Scoped 3 and a draft of Scoped 4. **Use synthetic data only.** The format tests establish compatibility within the [tested cases](docs/scoped-conformance.md). The implementation still needs [independent security review](SECURITY.md) before use with real secrets.
+**[Explore the vault](docs/vault-guide.html)** · Open the guide in a browser from a local checkout. Follow a field from a project to a record, inspect its encoded bytes and see what changes after an edit or restore. The guide works offline.
+
+**[Review the scoped CBOR candidate](docs/candidate-review.md)** · Read the [byte contract](docs/compact-login.md), open the [two test packages](vectors/compact/README.md) or run a [two-writer example](docs/scoped-workflow.md) that separates using a secret from revealing it.
+
+**Use synthetic data only.** The format tests establish compatibility within the [tested cases](docs/scoped-conformance.md). The implementation still needs [independent security review](SECURITY.md) before use with real secrets.
 
 | Format | What opens together | Rust feature |
 | --- | --- | --- |
+| [Scoped CBOR candidate](docs/compact-login.md) | Current index pages of one group, then selected versions on demand. Eligible logins have shorter bodies. Each version keeps its signature. | `scoped` |
+| [Scoped 5 draft](docs/scoped5-format.md) | Encrypted current pages in one group, then individual CBOR records on demand. A page stores each writer key once. | `scoped` |
+| [CBOR record experiment](docs/cbor-records.md) | Paged index with compact CBOR record bodies in newly created experimental vaults | `scoped` |
 | [Scoped 4 draft](docs/paged-format.md) | Current pages in a selected group, then individual records and their history on demand | `scoped` |
 | [Scoped vault, version 3](docs/scoped-format.md) | A selected group’s encrypted index, then the requested record or file version | `scoped` |
 | [v1 snapshot](FORMAT.md) | One complete file, including retained history and attachments | Default |
+
+[Follow a read or save through the engine](docs/architecture.md) to see the Rust and native entry points, the two independent engines and the shared code below them.
 
 ## Build this branch
 
 The `scoped` feature uses [Keypaste CBOR](https://github.com/keypaste/cbor#why-this-cbor). Cargo pins the codec to a reviewed commit and fetches it with the other locked dependencies. Run `cargo fetch --locked` once before using the offline commands below. The library also needs libsodium.
 
-[Try Scoped 4](docs/scoped.md#trying-scoped-4) to compare a directly editable [single file](docs/package-format.md) with a directory, test merging after restart and [compare JSON with CBOR](docs/scoped-performance.md). See [Scoped 3, Scoped 4 and KeePassXC on the same logins](docs/scoped-metrics.md) for full commands, open sessions, memory and file sizes.
+Use the [candidate](docs/compact-login.md#creating-a-test-vault) in a directly editable [single file](docs/package-format.md) or a directory. The [save and copy example](docs/package-format.md#measuring-and-reducing-growth) measures package growth with and without a retained merge base. The earlier [Scoped 5 comparison with JSON and KeePassXC](docs/scoped5-performance.md) reports that draft's file sizes, memory, CPU and timings.
+
+The [storage comparison](docs/size-lab.md) shows what each edit costs, how to restore a smaller [sequential backup](docs/package-format.md#sequential-backup) and which guarantees change when a single signature covers a whole collection.
 
 ## Integrate the scoped engine
 
-Scoped version 3 is the stable wire contract for independently locked groups, signed versions, offline merges and private catalogs. See the [engine guide](docs/scoped.md), [reusable files](vectors/scoped/README.md) and [native interface](docs/scoped.md#native-interface). Existing `scoped-experiment` builds select the same implementation. The scoped reader detects version 3 or 4 on open. The v1 snapshot reader has a separate entry point. Opening a file never migrates it.
+Scoped version 3 is the stable wire contract for independently locked groups, signed versions, offline merges and private catalogs. See the [engine guide](docs/scoped.md), [reusable files](vectors/scoped/README.md) and [native interface](docs/scoped.md#native-interface). Existing `scoped-experiment` builds select the same implementation. The scoped reader detects the signed group and catalog formats on open. The v1 snapshot reader has a separate entry point.
+
+New private vaults default to Scoped 3. Choose `Format::CompactLogin` with `OwnedVault::create_with_format` to try the candidate. Opening a file never migrates it. An [explicit conversion](docs/scoped.md#converting-an-owned-vault-to-compactlogin) writes a separate private store and starts new ancestry.
 
 Use a reviewed checkout and a trusted installation of libsodium with X-Wing support. From a sibling Rust project, enable the feature explicitly.
 
@@ -88,9 +101,9 @@ cargo test --frozen --release -- --test-threads=1
 cargo build --frozen --release --lib
 ```
 
-Run the [scoped verification suite](docs/scoped-conformance.md) for the cross-language checks, native interface, recovery and optional KeePass exchange. See [platform coverage](docs/scoped-conformance.md#platform-coverage) for what ran natively, under emulation or only as a build.
+Run the [scoped verification suite](docs/scoped-conformance.md) for the cross-language checks, native interface, recovery and optional KeePass exchange. The [paged checks](docs/scoped-conformance.md#checking-the-paged-drafts) cover the draft formats. See [platform coverage](docs/scoped-conformance.md#platform-coverage) for what ran natively, under emulation or only as a build.
 
-The default suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
+The default suite checks [dependency direction](docs/architecture.md#check-a-change) and covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
 
 Use [Scoped 3 JSON as the baseline](docs/scoped-performance.md) for the Scoped 4 draft. Run `cargo bench --frozen --features scoped --bench scoped` for encrypted group operations. The comparison also gives commands to isolate encoding and measure bytes written.
 

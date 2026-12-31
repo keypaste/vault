@@ -4,13 +4,10 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, TryLockError},
 };
-use vault::{
-    INVALID, Result, UNSUPPORTED,
-    recovery::{COMMIT_UNCERTAIN, STALE},
-    scoped::{
-        Checkpoint, DirectoryStore, Factors, FieldType, Group, Id, LOCKED, OwnedVault, Prepared,
-        Record, SigningKey, Store,
-    },
+use vault_base::{COMMIT_UNCERTAIN, INVALID, Result, STALE, UNSUPPORTED};
+use vault_scoped::scoped::{
+    Checkpoint, DirectoryStore, Factors, FieldType, FileStore, Group, Id, LOCKED, OwnedVault,
+    Prepared, Record, Reference, SigningKey, Store,
 };
 
 pub(super) const MAX_BYTES: u32 = 8 * 1024 * 1024;
@@ -31,8 +28,13 @@ static HANDLES: Mutex<Registry> = Mutex::new(Registry {
 // Only one password derivation at a time through this small in-process interface.
 static OPENING: Mutex<()> = Mutex::new(());
 
+pub(super) enum Storage {
+    Directory,
+    File,
+}
+
 pub(super) struct Opened {
-    store: DirectoryStore,
+    store: Box<dyn Store + Send>,
     prefix: [u8; 48],
     owner: Id,
     vault: Id,
@@ -53,7 +55,22 @@ fn id(slice: &[u8]) -> Result<Id> {
     Id::from_bytes(slice.try_into().map_err(|_| INVALID)?)
 }
 
-pub(super) fn open(path: &Path, scope: &[u8; 112], password: &[u8]) -> Result<u64> {
+fn require_literal(row: &Record, field: Id) -> Result<()> {
+    if row.metadata().trash.is_some() {
+        return Err("record_in_trash");
+    }
+    if row.field_info(field)?.kind == FieldType::Reference {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+pub(super) fn open(
+    storage: Storage,
+    path: &Path,
+    scope: &[u8; 112],
+    password: &[u8],
+) -> Result<u64> {
     let _opening = match OPENING.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::WouldBlock) => return Err(BUSY),
@@ -70,11 +87,14 @@ pub(super) fn open(path: &Path, scope: &[u8; 112], password: &[u8]) -> Result<u6
         scope[48..80].try_into().map_err(|_| INVALID)?,
         scope[80..].try_into().map_err(|_| INVALID)?,
     );
-    let store = DirectoryStore::open(path)?;
+    let store: Box<dyn Store + Send> = match storage {
+        Storage::Directory => Box::new(DirectoryStore::open(path)?),
+        Storage::File => Box::new(FileStore::open(path)?),
+    };
     if store.confirmed_head(&vault.hex())? != Some(pin.address()) {
         return Err(STALE);
     }
-    let root = OwnedVault::open(&store, owner, vault, pin)?;
+    let root = OwnedVault::open(store.as_ref(), owner, vault, pin)?;
     if !root.groups().any(|s| s.group == selected) {
         return Err(LOCKED);
     }
@@ -151,7 +171,7 @@ impl Opened {
         if self.group.is_dirty() {
             return Err(DIRTY);
         }
-        OwnedVault::open(&self.store, self.owner, self.vault, self.pin)
+        OwnedVault::open(self.store.as_ref(), self.owner, self.vault, self.pin)
     }
 
     fn locator(&self, record: Id, revision: Id, field: Id) -> [u8; 96] {
@@ -177,30 +197,42 @@ impl Opened {
             .find(|(_, name)| *name == label)
             .ok_or("broken_field")?
             .0;
-        if row.field_info(field)?.kind == FieldType::Reference {
-            return Err(INVALID);
-        }
+        require_literal(&row, field)?;
         Ok(self.locator(record, row.revision().ok_or(STALE)?, field))
     }
 
-    fn selected(&self, selection: &[u8; 96]) -> Result<(Record, Id)> {
-        let root = self.root()?;
+    fn ids(&self, selection: &[u8; 96]) -> Result<(Id, Id, Id)> {
         if selection[..48] != self.prefix {
             return Err(STALE);
         }
         let record = id(&selection[48..64])?;
         let revision = id(&selection[64..80])?;
         let field = id(&selection[80..])?;
+        Ok((record, revision, field))
+    }
+
+    pub(super) fn refresh(&self, selection: &[u8; 96]) -> Result<[u8; 96]> {
+        let root = self.root()?;
+        let (record, _, field) = self.ids(selection)?;
+        // Check the record here so the body opens only once for the literal field check.
+        let target = Reference {
+            group: self.group.scope().group,
+            record,
+            field: None,
+        };
+        let revision = self.group.check_reference(&root, target)?;
+        require_literal(&self.group.read(&root, record)?, field)?;
+        Ok(self.locator(record, revision, field))
+    }
+
+    fn selected(&self, selection: &[u8; 96]) -> Result<(Record, Id)> {
+        let root = self.root()?;
+        let (record, revision, field) = self.ids(selection)?;
         if self.group.current(&root, record)? != revision {
             return Err(STALE);
         }
         let row = self.group.read(&root, record)?;
-        if row.metadata().trash.is_some() {
-            return Err("record_in_trash");
-        }
-        if row.field_info(field)?.kind == FieldType::Reference {
-            return Err(INVALID);
-        }
+        require_literal(&row, field)?;
         Ok((row, field))
     }
 
@@ -216,13 +248,13 @@ impl Opened {
     pub(super) fn edit(&mut self, selection: &[u8; 96], value: &[u8]) -> Result<[u8; 96]> {
         let (mut row, field) = self.selected(selection)?;
         row.set_value(field, value)?;
-        let root = OwnedVault::open(&self.store, self.owner, self.vault, self.pin)?;
+        let root = OwnedVault::open(self.store.as_ref(), self.owner, self.vault, self.pin)?;
         let revision = self.group.put(&root, &self.signer, &row)?;
         Ok(self.locator(row.id(), revision, field))
     }
 
     pub(super) fn save(&mut self, journal: impl Fn(Prepared) -> Result<()>) -> Result<Checkpoint> {
-        let mut root = OwnedVault::open(&self.store, self.owner, self.vault, self.pin)?;
+        let mut root = OwnedVault::open(self.store.as_ref(), self.owner, self.vault, self.pin)?;
         root.journal(&journal);
         match root.save(&mut self.group, &self.signer) {
             Ok(pin) => {

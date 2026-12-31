@@ -1,8 +1,11 @@
 """Build and check synthetic KeePassXC databases in the driver's private environment."""
 
 from datetime import datetime, timedelta
+import hashlib
+from io import BytesIO
 from pathlib import Path
 import runpy
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -39,36 +42,106 @@ def _run(cli, env, *args, data=b""):
                           env=env, timeout=30).stdout
 
 
-def _settings(cli, db, password, env):
+def _check_argon2id(raw):
+    # db-info omits parallelism and the Argon2 version. Check the typed KDBX 4 dictionary.
+    data = BytesIO(raw)
+    if data.read(2) != b"\x00\x01":
+        raise ValueError("Unknown KDBX 4 parameter dictionary")
+
+    def block():
+        size, = struct.unpack("<I", data.read(4))
+        return data.read(size)
+
+    fields = {}
+    while (kind := data.read(1)) != b"\x00":
+        key = block()
+        if key in fields:
+            raise ValueError("Duplicate KDBX 4 parameter")
+        fields[key] = (kind, block())
+    expected = {
+        b"$UUID": (b"\x42", bytes.fromhex("9e298b1956db4773b23dfc3ec6f0a1e6")),
+        b"V": (b"\x04", struct.pack("<I", 19)),
+        b"M": (b"\x05", struct.pack("<Q", 64 * 1024**2)),
+        b"I": (b"\x05", struct.pack("<Q", 2)),
+        b"P": (b"\x04", struct.pack("<I", 1)),
+    }
+    kind, salt = fields.pop(b"S", (None, b""))
+    if data.read() or kind != b"\x42" or len(salt) != 32 or fields != expected:
+        raise ValueError("Expected Argon2id v19, 64 MiB, two iterations and one lane")
+
+
+def profile(db):
+    with db.open("rb") as stream:
+        signature, minor, major = struct.unpack("<8sHH", stream.read(12))
+        if signature != bytes.fromhex("03d9a29a67fb4bb5") or major not in (3, 4):
+            raise ValueError("Unknown KDBX header")
+        field = struct.Struct("<BH" if major == 3 else "<BI")
+        fields = {}
+        while True:
+            tag, size = field.unpack(stream.read(field.size))
+            value = stream.read(size)
+            if len(value) != size or tag in fields:
+                raise ValueError("Incomplete or duplicate KDBX header field")
+            if tag == 0:
+                break
+            fields[tag] = value
+        if major == 4:
+            length = stream.tell()
+            stored = stream.read(32)
+            stream.seek(0)
+            if hashlib.sha256(stream.read(length)).digest() != stored:
+                raise ValueError("Bad KDBX 4 header digest")
+    compression, = struct.unpack("<I", fields[3])
+    result = dict(kdbx=f"{major}.{minor}", compression={0: "none", 1: "gzip"}[compression])
+    if major == 3:
+        rounds, = struct.unpack("<Q", fields[6])
+        return dict(result, kdf="AES", rounds=rounds)
+    if fields[2] != bytes.fromhex("31c1f2e6bf714350be5805216afc5aff"):
+        raise ValueError("Expected AES-256 for KDBX 4")
+    _check_argon2id(fields[11])
+    return dict(result, kdf="Argon2id", kdf_version=19, memory_bytes=64 * 1024**2,
+                rounds=2, parallelism=1)
+
+
+def _settings(cli, db, password, env, compression):
     version = _run(cli, env, "--version").decode().strip()
     info = _run(cli, env, "db-info", "-q", db, data=password + b"\n").decode()
     details = dict(line.split(": ", 1) for line in info.splitlines() if ": " in line)
-    with db.open("rb") as stream:
-        signature, minor, major = struct.unpack("<8sHH", stream.read(12))
-        if signature != bytes.fromhex("03d9a29a67fb4bb5") or major != 3:
+    header = profile(db)
+    if compression is None:
+        if header["kdf"] != "AES":
             raise ValueError("Expected a KDBX 3 header from KeePassXC import")
-        fields = {}
-        while True:
-            tag, size = struct.unpack("<BH", stream.read(3))
-            if tag == 0:
-                break
-            fields[tag] = stream.read(size)
-    compression, = struct.unpack("<I", fields[3])
-    rounds, = struct.unpack("<Q", fields[6])
-    if details["KDF"] != f"AES ({rounds} rounds)":
+        expected = f"AES ({header['rounds']} rounds)"
+    else:
+        if header["kdf"] != "Argon2id" or header["compression"] != compression:
+            raise ValueError("Converter did not produce the requested KDBX 4 profile")
+        expected = "Argon2id (2 rounds, 65536 KB)"
+    if details["KDF"] != expected:
         raise ValueError("KeePassXC db-info and the KDBX header disagree on key derivation")
-    return dict(version=version, kdbx=f"{major}.{minor}", cipher=details["Cipher"],
-                compression={0: "none", 1: "gzip"}[compression], kdf="AES", rounds=rounds,
+    return dict(header, version=version, cipher=details["Cipher"],
                 history_max_items=UNLIMITED, history_max_size=UNLIMITED)
 
 
-def prepare(cli, db, rows, prior, password, env, identities):
-    with tempfile.NamedTemporaryFile(dir=db.parent, suffix=".xml") as source:
+def prepare(cli, db, rows, prior, password, env, identities, library=None, compression=None):
+    with tempfile.TemporaryDirectory(dir=db.parent) as scratch:
+        source = Path(scratch) / "logins.xml"
         _source(rows, prior, identities).write(source, encoding="utf-8", xml_declaration=True)
-        source.flush()
-        _run(cli, env, "import", "-q", "-p", source.name, db, data=(password + b"\n") * 2)
+        imported = Path(scratch) / "import.kdbx" if library else db
+        _run(cli, env, "import", "-q", "-p", source, imported, data=(password + b"\n") * 2)
+        if library:
+            pwsh = shutil.which("pwsh")
+            if not pwsh:
+                raise ValueError("KDBX 4 fixture setup needs pwsh")
+            setup = dict(env, POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off",
+                         DOTNET_CLI_TELEMETRY_OPTOUT="1")
+            script = Path(__file__).resolve().with_name("kdbx4.ps1")
+            _run(pwsh, setup, "-NoProfile", "-NonInteractive", "-File", script, library,
+                 imported, db, compression, data=password + b"\n")
+            # Ask the measured program to serialize its own input before any trials.
+            _run(cli, env, "db-edit", "-q", "-p", db, data=(password + b"\n") * 3)
+    settings = _settings(cli, db, password, env, compression)
     verify(cli, db, rows, prior, password, env, identities)
-    return _settings(cli, db, password, env)
+    return settings
 
 
 def command(cli, db, action, title, password, replacement):

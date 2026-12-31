@@ -1,0 +1,28 @@
+; Append to ../scoped5/scoped.cddl for the CompactLogin and CompactZstd profiles.
+; The full record is allowed only if neither short login can reconstruct the entire record.
+compact-record = compact-login / typed-login / record
+
+; The username is the sole search username and its UTF-8 bytes are the UserName field.
+; The Password field follows it. Both fields have default info. All other data is default.
+; Check distinct field IDs and the complete record size separately.
+compact-login = [
+  tag: 0,
+  record: id,
+  title: term,
+  username: term,
+  password: bstr .size (0..8388608),
+  username-id: id,
+  password-id: id
+]
+
+; The sole search username also supplies the UserName field bytes. No names or attachments.
+; Only Unclassified or Login. Use compact-login whenever all extra fields are default.
+typed-login = [
+  tag: 1,
+  record: id,
+  search: [title: term, sites: terms, usernames: [term], tags: terms, places: terms],
+  details: [item: metadata / null, user-info: info / null, password-info: info / null],
+  password: bstr .size (0..8388608),
+  username-id: id,
+  password-id: id
+]

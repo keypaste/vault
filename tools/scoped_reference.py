@@ -1,7 +1,7 @@
 """Independent scoped-format conformance fixture. All contents are public test data.
 
-write uses fresh randomness. vector replaces it with a reproducible stream for
-the checked-in example. Neither mode takes credentials or user data.
+Ordinary writes use fresh randomness. Reproducible streams are reserved for the
+checked-in examples. No mode takes credentials or user data.
 """
 
 import argparse
@@ -262,10 +262,14 @@ def record(record_id, field_ids, empty, sample=None):
                 names=[], names_withheld=False, files=files)
 
 
-def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1, profile=None):
+def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1, profile=None,
+          record_bodies=None, public_fixture=None):
     """Create the public fixture. Tests may supply an encoder to exercise wire rules."""
-    require(not vector or (encode is None and not multipart and mask == 1 and profile is None),
+    require(not vector or (encode is None and not multipart and mask == 1 and profile is None
+                           and record_bodies is None and public_fixture is None),
             "fixed inputs are exclusive to the published vector")
+    require(public_fixture is None or (profile is not None and public_fixture in
+            (b"simple", b"detailed-files")), "unknown public package fixture")
     prefix = personal_prefix(mask)
     directory.mkdir(mode=0o700)
     store = directory / "store"
@@ -273,9 +277,10 @@ def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1
     sequence = count()
 
     def draw(size=32):
-        if vector:
+        if vector or public_fixture is not None:
             require(1 <= size <= 32, "unsupported deterministic fixture length")
-            return digest(b"scoped public fixture v1" + pack(">I", next(sequence)))[:size]
+            label = b"scoped public fixture v1" if vector else b"scoped public compact " + public_fixture
+            return digest(label + pack(">I", next(sequence)))[:size]
         data = ctypes.create_string_buffer(size)
         sodium().randombytes_buf(data, size)
         return data.raw
@@ -313,12 +318,15 @@ def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1
         return dict(descriptor=descriptor, wrapped=wrapped.hex(), proof=proof)
 
     record_id, field_ids = draw(16).hex(), [draw(16).hex(), draw(16).hex()]
-    empty = ticket("file", draw(16).hex(), b"")
-    sample = ticket("file", draw(16).hex(), sample_bytes(multipart))
-    old = record(record_id, field_ids, empty)
-    new = record(record_id, field_ids, empty, sample)
-    history = ticket("record", record_id, serialize("history", old))
-    current = ticket("record", record_id, serialize("record", new))
+    if record_bodies is None:
+        empty = ticket("file", draw(16).hex(), b"")
+        sample = ticket("file", draw(16).hex(), sample_bytes(multipart))
+        old = serialize("history", record(record_id, field_ids, empty))
+        new = serialize("record", record(record_id, field_ids, empty, sample))
+    else:
+        old, new = record_bodies(record_id, field_ids)
+    history = ticket("record", record_id, old)
+    current = ticket("record", record_id, new)
     index = group.index(draw(16).hex(), [history], current)
     if profile is None:
         header, catalog_tag, body = UPDATE, CATALOG, serialize("index", index)
@@ -359,10 +367,7 @@ def get(store, address, limit=8 * MIB):
     return packet
 
 
-def open_catalog(group, packet, mask, *, prefix=CATALOG):
-    require(packet.startswith(prefix), "unexpected catalog header")
-    verify(group.writer, packet[:-64], packet[-64:])
-    encoded = packet[len(prefix):-64]
+def read_json_catalog(group, encoded):
     catalog = parse(encoded)
     grant, = catalog["grants"]
     head = grant["checkpoint"]["head"]
@@ -371,6 +376,13 @@ def open_catalog(group, packet, mask, *, prefix=CATALOG):
     wrapped = raw(grant["wrapped"], 72)
     expected = group.catalog(personal, signer, wrapped, head)
     require(encoded == compact(expected), "unexpected catalog contents or encoding")
+    return head, personal, signer, wrapped
+
+
+def open_catalog(group, packet, mask, *, prefix=CATALOG, decode=read_json_catalog):
+    require(packet.startswith(prefix), "unexpected catalog header")
+    verify(group.writer, packet[:-64], packet[-64:])
+    head, personal, signer, wrapped = decode(group, packet[len(prefix):-64])
     prefix = personal_prefix(mask)
     require(personal.startswith(prefix), "wrong factors")
     key = group.factor_key(prefix, personal[8:24], personal[96:])
@@ -407,7 +419,7 @@ def open_index(group, packet, group_key):
     return index
 
 
-def open_version(group, store, group_key, ticket, kind):
+def open_version(group, store, group_key, ticket, kind, *, read_part=get):
     descriptor = ticket["descriptor"]
     addresses = descriptor["parts"]
     length = descriptor["length"]
@@ -427,7 +439,7 @@ def open_version(group, store, group_key, ticket, kind):
     require(any(version_key), "invalid version key")
     plain = bytearray()
     for number, (address, size) in enumerate(zip(addresses, sizes)):
-        part = get(store, address, size + 40)
+        part = read_part(store, address, size + 40)
         require(len(part) == size + 40, "part length mismatch")
         aad = group.part_aad(descriptor, number, len(sizes))
         plain.extend(unseal(version_key, aad, part))

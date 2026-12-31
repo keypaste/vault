@@ -8,7 +8,7 @@ These tests start with the group key. The [whole-process comparison with KeePass
 
 ## Encoding the same content
 
-The [codec measurement](../src/scoped/index/paged/measure.rs) tests the real Scoped 3 JSON representation and the real Scoped 4 CBOR representation. The third case models JSON using the same positions, types and array structure as the CBOR page, retaining the old lowercase hexadecimal spelling for binary fields. That control is a measurement tool only. It is never stored in a vault.
+The [codec measurement](../crates/scoped/src/scoped/paged/measure.rs) tests the real Scoped 3 JSON representation and the real Scoped 4 CBOR representation. The third case models JSON using the same positions, types and array structure as the CBOR page, retaining the old lowercase hexadecimal spelling for binary fields. That control is a measurement tool only. It is never stored in a vault.
 
 | Sample | Representation | Bytes | Encode µs | Decode µs |
 | --- | --- | ---: | ---: | ---: |
@@ -76,7 +76,7 @@ The draft writes the record, a changed history page, a changed current page and 
 After [preparing the build](../README.md#build-this-branch), run from the engine checkout.
 
 ```sh
-cargo test --release --frozen --features scoped --lib metadata_cost -- --ignored --nocapture --test-threads=1
+cargo test --release --frozen -p vault-scoped --lib metadata_cost -- --ignored --nocapture --test-threads=1
 cargo bench --frozen --features scoped --bench scoped
 cargo bench --frozen --features scoped --bench scoped -- --reverse
 cargo run --frozen --features scoped --example paged_cost

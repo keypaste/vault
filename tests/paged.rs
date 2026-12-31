@@ -9,6 +9,15 @@ use vault::{Result, recovery::STALE, scoped::*};
 
 #[test]
 fn long_history_survives_offline_conflict_resolution_edit_and_restore() -> Result<()> {
+    check_long_history(Format::Scoped4)?;
+    check_long_history(Format::Scoped5)?;
+    check_long_history(Format::CompactLogin)?;
+    #[cfg(vault_lab_zstd)]
+    check_long_history(Format::CompactZstd)?;
+    Ok(())
+}
+
+fn check_long_history(format: Format) -> Result<()> {
     let local = Memory::default();
     let key = GroupKey::generate(Id::random()?, Id::random()?)?;
     let one = SigningKey::generate()?;
@@ -16,10 +25,13 @@ fn long_history_survives_offline_conflict_resolution_edit_and_restore() -> Resul
     let writers = Writers::new(1, vec![one.writer(), two.writer()])?;
     let open = |store: &Memory, pin| Group::open(store, key.clone(), writers.clone(), pin);
 
-    let mut draft = Group::new_paged(key.clone(), writers.clone());
-    let mut row = Record::new(Search::new("counter"))?;
+    let mut draft = Group::with_format(key.clone(), writers.clone(), format);
+    let mut search = Search::new("counter");
+    search.usernames.push("user@example.test".into());
+    let mut row = Record::new(search)?;
     let id = row.id();
-    let field = row.add_field("value", b"first")?;
+    let username = row.add_field("UserName", b"user@example.test")?;
+    let field = row.add_field("Password", b"first")?;
     let mut expected = vec![draft.put(&local, &one, &row)?];
     let edit = |group: &mut Group, store: &Memory, writer: &SigningKey, value: &[u8]| {
         let mut row = group.read(store, id)?;
@@ -27,7 +39,8 @@ fn long_history_survives_offline_conflict_resolution_edit_and_restore() -> Resul
         group.put(store, writer, &row)
     };
     for i in 1..=257u16 {
-        expected.push(edit(&mut draft, &local, &one, &i.to_le_bytes())?);
+        let signer = if i % 3 == 0 { &two } else { &one };
+        expected.push(edit(&mut draft, &local, signer, &i.to_le_bytes())?);
     }
 
     let target = Reference {
@@ -41,6 +54,7 @@ fn long_history_survives_offline_conflict_resolution_edit_and_restore() -> Resul
     info.reference = Some(target);
     source.set_field_info(link, info)?;
     draft.put(&local, &one, &source)?;
+    let capacity = draft.capacity(&local, id)?;
     let base = draft.save(&local, &one)?;
     drop(draft);
 
@@ -48,6 +62,7 @@ fn long_history_survives_offline_conflict_resolution_edit_and_restore() -> Resul
     let offline = |store: &Memory, writer: &SigningKey, value: &[u8]| -> Result<_> {
         let mut copy = open(store, base)?;
         assert!(copy.is_paged());
+        assert_eq!(copy.capacity(store, id)?, capacity);
         assert_eq!(copy.history(store, id)?, &expected[..257]);
         assert_eq!(copy.current(store, id)?, expected[257]);
         let revision = edit(&mut copy, store, writer, value)?;
@@ -109,7 +124,10 @@ fn long_history_survives_offline_conflict_resolution_edit_and_restore() -> Resul
     assert_eq!(group.review(&local)?, MergeReport::default());
     assert_eq!(group.history(&local, id)?, expected);
     assert_eq!(group.check_reference(&local, target)?, restored);
-    assert_eq!(group.read(&local, id)?.value(field)?, b"first");
+    let current = group.read(&local, id)?;
+    assert_eq!(current.value(field)?, b"first");
+    assert_eq!(current.value(username)?, b"user@example.test");
+    assert!(current.search() == row.search());
     let inspection = group.check_all(&local, |issue| panic!("{issue:?}"))?;
     assert_eq!(inspection.revisions, expected.len() + 2);
     for (version, value) in [(left, "left"), (right, "right"), (edited, "later")] {
@@ -118,7 +136,15 @@ fn long_history_survives_offline_conflict_resolution_edit_and_restore() -> Resul
             value.as_bytes()
         );
     }
+    assert_eq!(group.format(), format);
     assert_eq!(group.author(&local, id, right)?, two.writer());
+    for position in [63, 64, 65, 126, 255, 256] {
+        let writer = if position % 3 == 0 { &two } else { &one };
+        assert_eq!(
+            group.author(&local, id, expected[position])?,
+            writer.writer()
+        );
+    }
     Ok(())
 }
 
@@ -142,6 +168,86 @@ impl Drop for PrivateDir {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn a_profile_conversion_reopens_both_file_versions_in_the_other_store() -> Result<()> {
+    for from_file in [false, true] {
+        let directory = PrivateDir::new()?;
+        let package = PrivateDir::new()?;
+        let path = package.0.join("sample.vault");
+        let open = |as_file| -> Result<Box<dyn Store>> {
+            if as_file {
+                Ok(Box::new(FileStore::open(&path)?))
+            } else {
+                Ok(Box::new(DirectoryStore::open(&directory.0)?))
+            }
+        };
+        let (owner, vault) = (Id::random()?, Id::random()?);
+        let factors = Factors::password(b"sample transfer");
+        let source = open(from_file)?;
+        let (mut root, id) = OwnedVault::create(source.as_ref(), owner, vault, &factors)?;
+        root.publish()?;
+        let (writer, mut groups) = root.unlock(&factors, &[id])?;
+        let mut row = Record::new(Search::new("Two attachments"))?;
+        let record = row.id();
+        let file = groups[0].attach(&root, &writer, &mut row, "picture", b"prior bytes")?;
+        let first_file = row.attachments().next().unwrap().1;
+        let first = groups[0].put(&root, &writer, &row)?;
+        root.save(&mut groups[0], &writer)?;
+        let mut row = groups[0].read(&root, record)?;
+        let second_file = groups[0].replace_file(&root, &writer, &mut row, file, b"new bytes")?;
+        let second = groups[0].put(&root, &writer, &row)?;
+        let original = root.save(&mut groups[0], &writer)?;
+        let mut replacements = std::collections::HashMap::new();
+        let pin = {
+            let target = open(!from_file)?;
+            let journal = |prepared: Prepared| {
+                assert_eq!(prepared.base, None);
+                assert_eq!(prepared.namespace, vault);
+                assert_eq!(source.head(&vault.hex())?, Some(original.address()));
+                Ok(())
+            };
+            let mut staged = root.migrate_to_compact(target.as_ref(), &factors, |change| {
+                replacements.insert(change.previous.version(), change.replacement.version());
+                Ok(())
+            })?;
+            staged.journal(&journal);
+            assert_eq!(target.head(&vault.hex())?, None);
+            staged.publish()?
+        };
+        assert_eq!(replacements.len(), 2);
+        drop((writer, groups, root));
+        drop(source);
+        for (as_file, pin, profile, before, after) in [
+            (from_file, original, Format::Scoped3, first, second),
+            (
+                !from_file,
+                pin,
+                Format::CompactLogin,
+                replacements[&first],
+                replacements[&second],
+            ),
+        ] {
+            let store = open(as_file)?;
+            let root = OwnedVault::open(store.as_ref(), owner, vault, pin)?;
+            let (_, groups) = root.unlock(&factors, &[id])?;
+            let group = &groups[0];
+            assert_eq!(group.format(), profile);
+            assert_eq!(group.history(&root, record)?, [before]);
+            assert_eq!(group.current(&root, record)?, after);
+            for (revision, version, data) in [
+                (before, first_file, b"prior bytes".as_slice()),
+                (after, second_file, b"new bytes".as_slice()),
+            ] {
+                let row = group.read_version(&root, record, revision)?;
+                assert_eq!(row.attachments().next().unwrap().1, version);
+                assert_eq!(group.read_file(&root, &row, file)?.as_slice(), data);
+                assert_eq!(group.file_author(&root, &row, file)?, original.writer());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -262,5 +368,84 @@ fn file_rotation_checks_the_staged_index_and_keeps_the_old_generation_explicit()
     );
     let archive = Archive::open(&file, key, writers, prior)?;
     assert_eq!(archive.read(id, first)?.search().title, "original");
+    Ok(())
+}
+
+#[test]
+fn cbor_rotation_preserves_conflicts_history_and_shared_file_contents() -> Result<()> {
+    check_rotation(Format::CborRecords)?;
+    check_rotation(Format::Scoped5)?;
+    check_rotation(Format::CompactLogin)?;
+    #[cfg(vault_lab_zstd)]
+    check_rotation(Format::CompactZstd)?;
+    Ok(())
+}
+
+fn check_rotation(format: Format) -> Result<()> {
+    let local = Memory::default();
+    let owner = Id::random()?;
+    let vault = Id::random()?;
+    let old = Factors::password(b"original synthetic factors");
+    let new = Factors::password(b"new synthetic factors");
+    let (mut root, group) = OwnedVault::create_with_format(&local, owner, vault, &old, format)?;
+    root.publish()?;
+    let another = root.add_group(&old)?;
+    let (writer, mut drafts) = root.unlock(&old, &[group])?;
+    let mut search = Search::new("conflicted");
+    search.usernames.push("user@example.test".into());
+    let mut row = Record::new(search)?;
+    let id = row.id();
+    let user = row.add_field("UserName", b"user@example.test")?;
+    let field = row.add_field("Password", b"base")?;
+    drafts[0].put(&root, &writer, &row)?;
+    let mut row = drafts[0].read(&root, id)?;
+    let payload = vec![7; 1024 * 1024 + 1];
+    let file = drafts[0].attach(&root, &writer, &mut row, "two parts", &payload)?;
+    drafts[0].put(&root, &writer, &row)?;
+    let base = root.save(&mut drafts[0], &writer)?;
+    let peer = local.clone();
+    let mut remote = OwnedVault::open(&peer, owner, vault, base)?;
+    for (branch, value) in [(&mut root, b"left".as_slice()), (&mut remote, b"right")] {
+        let (writer, mut groups) = branch.unlock(&old, &[group])?;
+        let mut row = groups[0].read(branch, id)?;
+        row.set_value(field, value)?;
+        groups[0].put(branch, &writer, &row)?;
+        branch.save(&mut groups[0], &writer)?;
+    }
+    root.merge_saved(&old, base, &remote)?;
+    let after = root.change_password(&old, &new)?;
+    let reopened = OwnedVault::open(&local, owner, vault, after)?;
+    assert!(reopened.has_cbor_records());
+    assert_eq!(reopened.format(), format);
+    assert!(reopened.unlock(&old, &[group]).is_err());
+    let backup = Memory::default();
+    let pin = reopened.copy_to(&backup, &new)?;
+    let restored = OwnedVault::open(&backup, owner, vault, pin)?;
+    let (_, groups) = restored.unlock(&new, &[group, another])?;
+    assert!(groups.iter().all(Group::has_cbor_records));
+    assert_eq!(restored.format(), format);
+    assert!(groups.iter().all(|group| group.format() == format));
+    let view = &groups[0];
+    assert_eq!(view.current(&restored, id), Err(CONFLICT));
+    let history = view.history(&restored, id)?;
+    assert_eq!(history.len(), 2);
+    let login = view.read_version(&restored, id, history[0])?;
+    assert_eq!(login.value(user)?, b"user@example.test");
+    assert_eq!(login.value(field)?, b"base");
+    assert_eq!(login.attachments().count(), 0);
+    let first = view.read_version(&restored, id, history[1])?;
+    assert_eq!(first.value(field)?, b"base");
+    let original_file = first.attachments().next().unwrap().1;
+    let conflicts = view.conflicts(&restored)?;
+    assert_eq!(conflicts.len(), 1);
+    let mut values = Vec::new();
+    for revision in &conflicts[0].revisions {
+        let branch = view.read_version(&restored, id, *revision)?;
+        values.push(branch.value(field)?.to_vec());
+        assert_eq!(branch.attachments().next().unwrap().1, original_file);
+        assert_eq!(&*view.read_file(&restored, &branch, file)?, &payload);
+    }
+    values.sort();
+    assert_eq!(values, [b"left".as_slice(), b"right"]);
     Ok(())
 }

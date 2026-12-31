@@ -8,15 +8,16 @@ use std::{
     env,
     io::{self, Write},
     path::Path,
+    time::Instant,
 };
 use vault::{IO, Result, scoped::*};
 
 type Login = (String, String, String);
 
 #[derive(Deserialize)]
-struct Sample {
+struct Sample<T = String> {
     rows: Vec<Login>,
-    prior: Vec<String>,
+    prior: Vec<T>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -41,43 +42,100 @@ fn field(row: &Record, name: &str) -> Id {
     row.fields().find(|(_, label)| *label == name).unwrap().0
 }
 
-fn build(dir: &Path, factors: &Factors<'_>, sample: Sample) -> Result<()> {
-    let temp = Memory::default();
-    let (owner, vault) = (Id::random()?, Id::random()?);
-    let (mut root, group) = OwnedVault::create(&temp, owner, vault, factors)?;
-    root.publish()?;
-    let (writer, mut drafts) = root.unlock(factors, &[group])?;
-    let draft = &mut drafts[0];
+// The same draft seeds all encodings so record IDs, field IDs and payloads match.
+fn populate(
+    sample: Sample<Vec<u8>>,
+    targets: &mut [(OwnedVault<'_>, SigningKey, Group)],
+) -> Result<()> {
     for (i, (title, user, password)) in sample.rows.into_iter().enumerate() {
         let mut search = Search::new(title);
         search.usernames.push(user.clone());
         let mut row = Record::new(search)?;
         row.add_field("UserName", user.as_bytes())?;
         let secret = row.add_field("Password", password.as_bytes())?;
-        let id = row.id();
-        if i == 0 {
-            for old in &sample.prior {
-                row.set_value(secret, old.as_bytes())?;
-                draft.put(&root, &writer, &row)?;
-                row = draft.read(&root, id)?;
-            }
-            row.set_value(secret, password.as_bytes())?;
+        if i == 0 && !sample.prior.is_empty() {
+            row.set_value(secret, &sample.prior[0])?;
         }
-        draft.put(&root, &writer, &row)?;
+        for (root, writer, group) in targets.iter_mut() {
+            group.put(root, writer, &row)?;
+            if i == 0 && !sample.prior.is_empty() {
+                for value in sample.prior[1..]
+                    .iter()
+                    .map(Vec::as_slice)
+                    .chain([password.as_bytes()])
+                {
+                    let mut next = group.read(root, row.id())?;
+                    next.set_value(secret, value)?;
+                    group.put(root, writer, &next)?;
+                }
+            }
+        }
     }
-    root.save(draft, &writer)?;
-    let original = FileStore::open(&dir.join("json.vault"))?;
-    let paged = FileStore::open(&dir.join("cbor.vault"))?;
-    let pin = root.copy_to(&original, factors)?;
-    let json = Identity {
-        owner,
-        vault,
-        group,
-        pin,
+    Ok(())
+}
+
+fn build(dir: &Path, factors: &Factors<'_>, sample: Sample<Vec<u8>>, action: &str) -> Result<()> {
+    // The original pair shares signed versions through migration. New encodings sign fresh ones.
+    let formats: &[&str] = match action {
+        "seed" => &["json"],
+        "seed-records" => &["cbor", "records"],
+        "seed-matched" => &["json", "records", "scoped5"],
+        "seed-designs" => &["scoped5", "compact"],
+        "seed-compact-pages" | "seed-history-frames" => &["compact"],
+        #[cfg(vault_lab_zstd)]
+        "seed-compression" => &["scoped5", "compact", "compact_zstd"],
+        #[cfg(vault_lab_zstd)]
+        "seed-zstd-pages" => &["compact_zstd"],
+        "seed-stores" | "seed-pages" => &["scoped5"],
+        _ => return Err("unknown_fixture"),
     };
-    let pin = root.migrate_to_paged(&paged, factors)?.publish()?;
-    let cbor = Identity { pin, ..json };
-    println!("{}", serde_json::to_string(&[json, cbor]).unwrap());
+    let (owner, vault) = (Id::random()?, Id::random()?);
+    let sources: Vec<_> = formats.iter().map(|_| Memory::default()).collect();
+    let mut targets = Vec::new();
+    for (&format, source) in formats.iter().zip(&sources) {
+        let profile = match format {
+            "json" => Format::Scoped3,
+            "cbor" => Format::Scoped4,
+            "records" => Format::CborRecords,
+            "scoped5" => Format::Scoped5,
+            "compact" => Format::CompactLogin,
+            #[cfg(vault_lab_zstd)]
+            "compact_zstd" => Format::CompactZstd,
+            _ => unreachable!(),
+        };
+        let (mut root, id) =
+            OwnedVault::create_with_format(source, owner, vault, factors, profile)?;
+        root.publish()?;
+        let (writer, mut drafts) = root.unlock(factors, &[id])?;
+        let draft = drafts.pop().expect("one synthetic group");
+        assert_eq!(root.format(), profile);
+        assert_eq!(draft.format(), profile);
+        targets.push((root, writer, draft));
+    }
+    populate(sample, &mut targets)?;
+    let mut pins = Vec::new();
+    for (&format, (mut root, writer, mut draft)) in formats.iter().zip(targets) {
+        root.save(&mut draft, &writer)?;
+        let file = FileStore::open(&dir.join(format!("{format}.vault")))?;
+        let pin = root.copy_to(&file, factors)?;
+        let identity = Identity {
+            owner,
+            vault,
+            group: draft.scope().group,
+            pin,
+        };
+        pins.push(identity);
+        if format == "json" {
+            let paged = FileStore::open(&dir.join("cbor.vault"))?;
+            let pin = root.migrate_to_paged(&paged, factors)?.publish()?;
+            pins.push(Identity { pin, ..identity });
+        }
+        if action == "seed-stores" {
+            let directory = DirectoryStore::open(&dir.join("scoped5.directory"))?;
+            assert_eq!(root.copy_to(&directory, factors)?, pin);
+        }
+    }
+    println!("{}", serde_json::to_string(&pins).unwrap());
     Ok(())
 }
 
@@ -156,21 +214,57 @@ pub fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let action = args[1].as_str();
     let path = Path::new(&args[2]);
+    if matches!(action, "sequence-export" | "sequence-restore") {
+        let destination = Path::new(args.get(3).ok_or("missing_destination")?);
+        return if action == "sequence-export" {
+            FileStore::open(path)?.export_sequence(destination)
+        } else {
+            FileStore::restore_sequence(path, destination)
+        };
+    }
     let password = line();
     let factors = Factors::password(password.as_bytes());
-    if action == "seed" {
-        return build(path, &factors, input());
+    if action == "seed-history-frames" {
+        return build(path, &factors, input(), action);
+    }
+    if action.starts_with("seed") {
+        let Sample { rows, prior } = input::<Sample>();
+        let prior = prior.into_iter().map(String::into_bytes).collect();
+        return build(path, &factors, Sample { rows, prior }, action);
     }
     let who: Identity = input();
-    let replacement = (action == "edit").then(line);
-    let store = observe("package", || FileStore::open(path))?;
+    let replacement = matches!(action, "edit" | "store-edit").then(line);
+    let directory;
+    let file;
+    let store: &dyn Store = if path.is_dir() {
+        directory = observe("directory", || DirectoryStore::open(path))?;
+        &directory
+    } else {
+        file = observe("package", || FileStore::open(path))?;
+        &file
+    };
     let mut root = observe("catalog", || {
-        OwnedVault::open(&store, who.owner, who.vault, who.pin)
+        OwnedVault::open(store, who.owner, who.vault, who.pin)
     })?;
+    if action == "copy-current" {
+        let dest = Path::new(args.get(3).ok_or("missing_destination")?);
+        let copy = FileStore::open(dest)?;
+        if root.copy_to(&copy, &factors)? != who.pin {
+            return Err("unexpected_checkpoint");
+        }
+        return Ok(());
+    }
     let (writer, mut unlocked) = observe("unlock", || root.unlock(&factors, &[who.group]))?;
     let draft = &mut unlocked[0];
     match action {
+        "unlock" => Ok(()),
         "verify" => verify(&root, draft, input()),
+        "check-pages" => {
+            // A single traversal avoids revalidating every history page for each old revision.
+            let checked = draft.check_all(&root, |issue| panic!("{issue:?}"))?;
+            println!("[{},{}]", checked.records, checked.revisions);
+            Ok(())
+        }
         "session" => session(&root, draft),
         "read" => print_password(&find(&root, draft, &args[3])?),
         "history" => {
@@ -182,18 +276,25 @@ pub fn run() -> Result<()> {
             }
             Ok(())
         }
-        "edit" => {
+        "edit" | "store-edit" => {
             let mut row = observe("read", || find(&root, draft, &args[3]))?;
             let secret = field(&row, "Password");
+            let start = (action == "store-edit").then(Instant::now);
             observe("edit", || {
                 row.set_value(secret, replacement.as_ref().unwrap().as_bytes())?;
                 draft.put(&root, &writer, &row)
             })?;
+            let publication = start.map(|_| Instant::now());
             let pin = observe("save", || root.save(draft, &writer))?;
-            println!(
-                "{}",
-                serde_json::to_string(&Identity { pin, ..who }).unwrap()
-            );
+            let updated = Identity { pin, ..who };
+            let output = if let (Some(begin), Some(save)) = (start, publication) {
+                let write_ns = save.elapsed().as_nanos();
+                let stage_ns = save.duration_since(begin).as_nanos();
+                serde_json::to_string(&(updated, stage_ns, write_ns))
+            } else {
+                serde_json::to_string(&updated)
+            };
+            println!("{}", output.unwrap());
             Ok(())
         }
         _ => Err("unknown_benchmark_operation"),

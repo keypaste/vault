@@ -78,16 +78,27 @@ def main():
 
         current = work / "current"
         subprocess.run([generator, current], cwd=work, check=True)
+        draft = work / "scoped5"
+        subprocess.run([generator, draft, "scoped5"], cwd=work, check=True)
+        compact = work / "compact"
+        subprocess.run([generator, compact, "compact"], cwd=work, check=True)
         # The managed probe saves a new head and writes a journal alongside the store.
         previous = work / "6fb3468"
         shutil.copytree(ROOT / "vectors/scoped/6fb3468", previous)
         if os.name == "posix":
             previous.chmod(0o700)
             (previous / "store").chmod(0o700)
-        for fixture in current, previous:
-            print(f"Testing {fixture.name} with {library}", flush=True)
-            subprocess.run([probe, fixture / "store"], cwd=fixture, check=True)
-            subprocess.run(["dotnet", managed, fixture, library], cwd=fixture, check=True)
+        for fixture, mode in ((current, ""), (previous, ""), (draft, ""),
+                              (compact, "d"), (compact, "f")):
+            store = fixture / ("store.vlt" if mode == "f" else "store")
+            options = [mode] if mode else []
+            print(f"Testing {store.relative_to(work)} with {library}", flush=True)
+            subprocess.run([probe, store, *options], cwd=fixture, check=True)
+            subprocess.run(["dotnet", managed, fixture, library, *options], cwd=fixture, check=True)
+        head, = (draft / "store").glob("*.head")
+        saved = head.parent / (head.read_text() + ".object")
+        if not saved.read_bytes().startswith(b"VLTOWN\x05\x01"):
+            raise ValueError("native edit changed the Scoped 5 catalog format")
 
 
 if __name__ == "__main__":

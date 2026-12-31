@@ -3,6 +3,7 @@
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <spawn.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +18,35 @@ static double seconds(struct timeval t) {
     return (double)t.tv_sec + (double)t.tv_usec / 1e6;
 }
 
+// Observe a separate batch after the child's ready prompt. This is a sampled lower bound.
+static int watch(pid_t pid) {
+    struct pollfd stop = {.fd = STDIN_FILENO, .events = POLLIN};
+    const struct timespec delay = {.tv_nsec = 50000};
+    struct rusage_info_v4 r;
+    unsigned long long rss = 0, footprint = 0;
+    unsigned samples = 0;
+    if (pid <= 0) return 3;
+    for (;;) {
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&r)) return 3;
+        if (rss < r.ri_resident_size) rss = r.ri_resident_size;
+        if (footprint < r.ri_phys_footprint) footprint = r.ri_phys_footprint;
+        if (++samples == 1) {
+            puts("ready");
+            fflush(stdout);
+        }
+        int state = poll(&stop, 1, 0);
+        if (state < 0) return 9;
+        if (state > 0) break;
+        nanosleep(&delay, NULL);
+    }
+    printf("%llu %llu %u\n", rss, footprint, samples);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--watch") == 0) {
+        return watch((pid_t)strtol(argv[2], NULL, 10));
+    }
     if (argc < 2) return 2;
     struct rusage_info_v4 r;
     if (argc == 3 && strcmp(argv[1], "--live") == 0) {

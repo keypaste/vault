@@ -1,4 +1,6 @@
 *.vault binary
+/vectors/compact/**/*.vlt binary
+/vectors/compact/**/identity.json text eol=lf
 /vectors/scoped/**/*.object binary
 /vectors/scoped/**/*.head binary
 /vectors/scoped/**/*.backup binary

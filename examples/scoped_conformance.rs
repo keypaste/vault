@@ -5,9 +5,9 @@ use std::{env, ffi::OsStr, fs, io::Read, path::Path, process::ExitCode};
 use vault::{
     Edit, IO, Result, Vault,
     scoped::{
-        Checkpoint, DirectoryStore, Disclosure, Factors, FieldInfo, FieldType, Group, GroupKey,
-        Hardware, Id, ItemKind, Metadata, OwnedVault, PersonalKey, Record, Search, SigningKey,
-        Store, Writers,
+        Checkpoint, DirectoryStore, Disclosure, Factors, FieldInfo, FieldType, FileStore, Format,
+        Group, GroupKey, Hardware, Id, ItemKind, Metadata, OwnedVault, PersonalKey, Record, Search,
+        SigningKey, Store, Writers,
     },
 };
 use zeroize::Zeroizing;
@@ -20,6 +20,11 @@ const NOTE: &[u8] = "line 1\n雪".as_bytes();
 const EMPTY_NAME: &str = "empty.bin";
 const SAMPLE_NAME: &str = "sample.bin";
 const SAMPLE: &[u8] = &[0, 0x7f, 0x80, 0xff, 0x0a];
+const LOGIN_USER: &str = "user@example.test";
+const LOGIN_PASSWORD: &[u8] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 0xff,
+];
+const EDITED_PASSWORD: &[u8] = b"\0edited by Rust\xff";
 
 /// Public test double only. Reversing the challenge provides no secrecy.
 struct PublicHardware;
@@ -171,6 +176,28 @@ fn transfer(dir: &Path) -> Result<()> {
     write_identity(dir, &identity)
 }
 
+fn check_files(
+    store: &dyn Store,
+    group: &Group,
+    writer: [u8; 32],
+    record: &Record,
+    files: &[(&str, &[u8])],
+) -> Result<()> {
+    if record.attachments().count() != files.len() {
+        return Err("unexpected_file_count");
+    }
+    for ((file, _, name, len), &(label, bytes)) in record.attachments().zip(files) {
+        if name != label
+            || len != bytes.len()
+            || group.file_author(store, record, file)? != writer
+            || group.read_file(store, record, file)?.as_slice() != bytes
+        {
+            return Err("unexpected_file");
+        }
+    }
+    Ok(())
+}
+
 fn check_contents(
     store: &dyn Store,
     group: &Group,
@@ -220,33 +247,112 @@ fn check_contents(
         {
             return Err("unexpected_field");
         }
-        if record.attachments().count() != files.len() {
-            return Err("unexpected_file_count");
-        }
-        for ((file, _, name, len), &(label, bytes)) in record.attachments().zip(files) {
-            if name != label
-                || len != bytes.len()
-                || group.file_author(store, record, file)? != writer
-                || group.read_file(store, record, file)?.as_slice() != bytes
-            {
-                return Err("unexpected_file");
-            }
-        }
+        check_files(store, group, writer, record, files)?;
     }
     Ok((new, note))
+}
+
+fn check_login_body(
+    record: &Record,
+    user: Id,
+    password: Id,
+    detailed: bool,
+    value: &[u8],
+) -> Result<()> {
+    let mut search = Search::new("Café ☕");
+    search.usernames.push(LOGIN_USER.into());
+    let (metadata, info) = if detailed {
+        search.sites.push("example.test".into());
+        search.tags.push("test".into());
+        (Metadata::new(ItemKind::Login), token_info())
+    } else {
+        (Metadata::default(), FieldInfo::default())
+    };
+    if record.search() != &search
+        || record.metadata() != &metadata
+        || record.names_withheld()
+        || !record
+            .fields()
+            .eq([(user, "UserName"), (password, "Password")])
+        || !record.former_field_names(user)?.is_empty()
+        || !record.former_field_names(password)?.is_empty()
+        || record.field_info(user)? != &FieldInfo::default()
+        || record.field_info(password)? != &info
+        || record.value(user)? != LOGIN_USER.as_bytes()
+        || record.value(password)? != value
+    {
+        return Err("unexpected_login");
+    }
+    Ok(())
+}
+
+fn check_login(
+    store: &dyn Store,
+    group: &Group,
+    writer: [u8; 32],
+    detailed: bool,
+    edited: bool,
+) -> Result<(Record, Id)> {
+    let records = group.records(store, false)?;
+    let &[id] = records.as_slice() else {
+        return Err("expected_one_login");
+    };
+    if group.format() != Format::CompactLogin || group.len() != 1 || group.scope().generation != 1 {
+        return Err("unexpected_login_group");
+    }
+    let current = group.read(store, id)?;
+    let fields = current.fields().collect::<Vec<_>>();
+    let &[(user, "UserName"), (password, "Password")] = fields.as_slice() else {
+        return Err("unexpected_login_fields");
+    };
+    let mut versions = group.history(store, id)?;
+    versions.push(group.current(store, id)?);
+    if versions.len() != 2 + usize::from(edited) {
+        return Err("unexpected_login_history");
+    }
+    let attached = current.attachments().next().is_some();
+    let first = if attached { LOGIN_PASSWORD } else { b"" };
+    let values = [first, LOGIN_PASSWORD, EDITED_PASSWORD];
+    let files: [(&str, &[u8]); 2] = [(EMPTY_NAME, b""), (SAMPLE_NAME, SAMPLE)];
+    for (i, (version, value)) in versions.into_iter().zip(values).enumerate() {
+        let record = group.read_version(store, id, version)?;
+        if group.author(store, id, version)? != writer || record.id() != id {
+            return Err("unexpected_login_identity");
+        }
+        check_login_body(&record, user, password, detailed, value)?;
+        if i > 0 && !record.attachments().eq(current.attachments()) {
+            return Err("changed_login_files");
+        }
+        let expected = if i > 0 && attached { &files[..] } else { &[] };
+        check_files(store, group, writer, &record, expected)?;
+    }
+    Ok((current, password))
 }
 
 enum Action<'a> {
     Validate,
     Check(&'a [u8]),
     Edit(&'a Path),
+    Login {
+        detailed: bool,
+        out: Option<&'a Path>,
+    },
 }
 
 fn read(dir: &Path, action: Action<'_>, factors: &Factors<'_>) -> Result<()> {
+    let store = DirectoryStore::open(&dir.join("store"))?;
+    read_store(dir, &store, action, factors)
+}
+
+fn read_store(
+    dir: &Path,
+    store: &dyn Store,
+    action: Action<'_>,
+    factors: &Factors<'_>,
+) -> Result<()> {
     let bytes = fs::read(dir.join("identity.json")).map_err(|_| IO)?;
     let mut identity: Identity = serde_json::from_slice(&bytes).map_err(|_| "invalid_identity")?;
-    let store = DirectoryStore::open(&dir.join("store"))?;
-    let vault = OwnedVault::open(&store, identity.owner, identity.vault, identity.checkpoint)?;
+    let vault = OwnedVault::open(store, identity.owner, identity.vault, identity.checkpoint)?;
     let mut selected = vec![identity.group];
     selected.extend(
         vault
@@ -262,35 +368,52 @@ fn read(dir: &Path, action: Action<'_>, factors: &Factors<'_>) -> Result<()> {
             return Err(failure.unwrap_or("inspection_failed"));
         }
     }
-    let sample = match action {
-        Action::Validate => return Ok(()),
-        Action::Check(sample) => sample,
-        Action::Edit(_) => SAMPLE,
-    };
+    if matches!(action, Action::Validate) {
+        return Ok(());
+    }
     let [group] = groups.as_mut_slice() else {
         return Err("expected_one_group");
     };
-    let (mut current, note) = check_contents(&vault, group, identity.checkpoint.writer(), sample)?;
-    if let Action::Edit(out) = action {
-        let parent = std::path::absolute(out)
-            .map_err(|_| IO)?
-            .parent()
-            .ok_or(IO)?
-            .canonicalize()
-            .map_err(|_| IO)?;
-        if parent.starts_with(dir.canonicalize().map_err(|_| IO)?) {
-            return Err("output_inside_source");
+    let writer = identity.checkpoint.writer();
+    let (mut current, field) = match action {
+        Action::Login { detailed, out } => {
+            check_login(&vault, group, writer, detailed, out.is_none())?
         }
-        let destination = fresh_store(out)?;
-        let checkpoint = vault.copy_to(&destination, factors)?;
-        let mut copy = OwnedVault::open(&destination, identity.owner, identity.vault, checkpoint)?;
-        current.set_value(note, b"edited by Rust")?;
-        group.put(&copy, &signer, &current)?;
-        identity.checkpoint = copy.save(group, &signer)?;
-        write_identity(out, &identity)?;
-        read(out, Action::Validate, factors)?;
+        Action::Check(sample) => check_contents(&vault, group, writer, sample)?,
+        _ => check_contents(&vault, group, writer, SAMPLE)?,
+    };
+    let (out, value, reopen) = match action {
+        Action::Edit(out) => (out, b"edited by Rust".as_slice(), Action::Validate),
+        Action::Login {
+            detailed,
+            out: Some(out),
+        } => (
+            out,
+            EDITED_PASSWORD,
+            Action::Login {
+                detailed,
+                out: None,
+            },
+        ),
+        _ => return Ok(()),
+    };
+    let parent = std::path::absolute(out)
+        .map_err(|_| IO)?
+        .parent()
+        .ok_or(IO)?
+        .canonicalize()
+        .map_err(|_| IO)?;
+    if parent.starts_with(dir.canonicalize().map_err(|_| IO)?) {
+        return Err("output_inside_source");
     }
-    Ok(())
+    let destination = fresh_store(out)?;
+    let checkpoint = vault.copy_to(&destination, factors)?;
+    let mut copy = OwnedVault::open(&destination, identity.owner, identity.vault, checkpoint)?;
+    current.set_value(field, value)?;
+    group.put(&copy, &signer, &current)?;
+    identity.checkpoint = copy.save(group, &signer)?;
+    write_identity(out, &identity)?;
+    read(out, reopen, factors)
 }
 
 // Exchange a fresh v1 edit and restore the revision from the public vector.
@@ -356,8 +479,35 @@ fn run() -> Result<()> {
         [action, dir, out] if action == "edit" => {
             read(Path::new(dir), Action::Edit(Path::new(out)), &factors)
         }
+        [action, dir, out]
+            if matches!(
+                action.to_str(),
+                Some(
+                    "edit-simple-login"
+                        | "edit-detailed-login"
+                        | "edit-simple-package"
+                        | "edit-detailed-package"
+                )
+            ) =>
+        {
+            let login = Action::Login {
+                detailed: action == "edit-detailed-login" || action == "edit-detailed-package",
+                out: Some(Path::new(out)),
+            };
+            let dir = Path::new(dir);
+            if action == "edit-simple-package" || action == "edit-detailed-package" {
+                read_store(
+                    dir,
+                    &FileStore::open(&dir.join("store.vlt"))?,
+                    login,
+                    &factors,
+                )
+            } else {
+                read(dir, login, &factors)
+            }
+        }
         _ => Err(
-            "usage: scoped_conformance platform | edit-v1 IN OUT | check-v1 FILE | write|check DIR [MASK] | write-multipart|check-multipart|transfer|validate DIR | edit IN OUT",
+            "usage: scoped_conformance platform | edit-v1 IN OUT | check-v1 FILE | write|check DIR [MASK] | write-multipart|check-multipart|transfer|validate DIR | edit|edit-simple-login|edit-detailed-login|edit-simple-package|edit-detailed-package IN OUT",
         ),
     }
 }

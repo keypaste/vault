@@ -1,5 +1,7 @@
 # Scoped 3, Scoped 4 and KeePassXC on the same logins
 
+This earlier comparison uses KDBX 3.1 and a different password algorithm. For KDBX 4 and the current drafts, see the [matched Argon2id measurements](scoped5-performance.md).
+
 **At 1,000 logins, Scoped 4 took 58.71 ms to change a password and save, compared with 78.27 ms for Scoped 3 and 71.90 ms for KeePassXC.** KeePassXC finished first on the smaller files. Once unlocked, all three answered a request in about 78–79 µs on the largest file.
 
 Memory depends on when you look. Scoped 4 used **3.14 MiB** of resident memory waiting for a request, compared with **30.13 MiB** for KeePassXC. Starting a fresh process and reading one password peaked at **66.50 MiB** and **29.84 MiB** respectively. The Scoped password step alone reserves 64 MiB.
@@ -90,9 +92,9 @@ The same Scoped 4 files ran through the [earlier engine](https://github.com/keyp
 | Change password field | 3,049 | 3,049 | 3,049 | 67 | 50 | 50 |
 | Save | 1,480,142 | 240,932 | 135,343 | 18,112 | 2,860 | 139 |
 
-- The [package index](../src/store/package.rs) keeps published entries sorted. Saving merges staged entries in order and reuses bounded buffers for copying and verification. Allocation requests in the save fell **95.1%**. The sum of requested sizes fell from 3,299,132 to 784,590 bytes. Extra live heap at the peak fell **43.8%**. The one-login save still peaked at 3,128 extra bytes.
-- The [page reader](../src/scoped/index/paged/codec.rs) reserves space for the decoded search lists. Together the file, catalog and group retained less Rust heap after opening. The total fell from 734,512 to 617,136 bytes. Changing the field kept 72 more bytes alive until the save.
-- [History reads](../src/scoped/history.rs) validate one page at a time while retaining IDs needed to check the chain. With 80 prior versions, listing IDs peaked at 35,652 extra bytes, down from 53,388. Reading the oldest version fell from 53,388 to 34,372 extra bytes. Scoped 3 had already loaded the history and used just 1,886 extra bytes for that last step.
+- The [package index](../crates/scoped/src/store/package.rs) keeps published entries sorted. Saving merges staged entries in order and reuses bounded buffers for copying and verification. Allocation requests in the save fell **95.1%**. The sum of requested sizes fell from 3,299,132 to 784,590 bytes. Extra live heap at the peak fell **43.8%**. The one-login save still peaked at 3,128 extra bytes.
+- The [page reader](../crates/scoped/src/scoped/paged/codec.rs) reserves space for the decoded search lists. Together the file, catalog and group retained less Rust heap after opening. The total fell from 734,512 to 617,136 bytes. Changing the field kept 72 more bytes alive until the save.
+- [History reads](../crates/scoped/src/scoped/history.rs) validate one page at a time while retaining IDs needed to check the chain. With 80 prior versions, listing IDs peaked at 35,652 extra bytes, down from 53,388. Reading the oldest version fell from 53,388 to 34,372 extra bytes. Scoped 3 had already loaded the history and used just 1,886 extra bytes for that last step.
 
 [All 435 stage samples](measurements/allocations.csv) come from a [separate Rust binary](../tools/metrics/allocations.rs). Peak is the largest increase in live heap above each stage's starting level. Peaks cannot be added. Net bytes include returned values and can be negative when earlier allocations are freed. Each successful allocation or resize counts as one request for its full new size. These counters exclude native library allocations, stack, mappings, allocator overhead and any transient overlap inside a resize. They describe the Rust engine only. The [CBOR codec](https://github.com/keypaste/cbor#why-this-cbor) itself borrows input and writes into caller buffers. Its caller allocates the buffers and the decoded Rust values.
 

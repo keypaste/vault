@@ -1,0 +1,3 @@
+logins,prior,versions,stride,deltas,checkpoints,max_patches,body_bytes,frame_bytes,literal_body_bytes,vcdiff_bytes,base_id_bytes,kind_bytes,seal_bytes,directory_bytes,full_bytes,candidate_bytes,saved_bytes,retaining_originals_bytes,estimated_self_checked_bytes,encode_us,scan_us,deepest_restore_us,rounds,independently_decoded,signed_control_bytes,signed_candidate_bytes,signed_saved_bytes
+128,80,80,16,75,5,15,9120,5292,570,3442,1200,80,3200,2880,15200,11372,3828,26572,15132,487.833,972.667,184.25,11,3,43020,39192,3828
+1,320,320,16,300,20,15,36480,21173,2280,13773,4800,320,12800,11520,60800,45493,15307,106293,60533,1766,3450.916,168.667,11,3,167363,152056,15307

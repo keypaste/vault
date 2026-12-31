@@ -8,26 +8,30 @@ repository = "https://github.com/keypaste/vault"
 publish = false
 
 [features]
-scoped = ["dep:keypaste-cbor"]
+scoped = ["dep:vault-scoped"]
 scoped-experiment = ["scoped"]
-keepass-exchange = ["scoped", "dep:chrono", "dep:roxmltree", "dep:flate2"]
+keepass-exchange = ["scoped", "vault-scoped/keepass-exchange"]
 
 [dependencies]
-keypaste-cbor = { version = "=0.1.0", git = "https://github.com/keypaste/cbor", rev = "d9422606c380787bf7a4d5a69df91e7639b4fbb0", optional = true }
-chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std"] }
-roxmltree = { version = "0.20.0", optional = true }
-base64 = "0.22.1"
-flate2 = { version = "1.1.11", optional = true, default-features = false, features = ["rust_backend"] }
-memmap2 = "0.9"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-zeroize = { version = "1.9", features = ["derive"] }
+vault-base.workspace = true
+vault-v1 = { path = "crates/v1" }
+vault-scoped = { workspace = true, optional = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+[dev-dependencies]
+keypaste-cbor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
+
+# Only explicit study builds link the pinned static Zstandard library.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vault_lab_zstd)'] }
 
 [profile.release]
 codegen-units = 1
@@ -50,6 +54,17 @@ name = "scoped_conformance"
 required-features = ["scoped"]
 
 [[example]]
+name = "scoped_workflow"
+required-features = ["scoped"]
+test = true
+harness = false
+
+[[example]]
+name = "scoped_repack"
+required-features = ["scoped"]
+test = true
+
+[[example]]
 name = "paged_cost"
 required-features = ["scoped"]
 
@@ -63,7 +78,39 @@ name = "scoped_allocations"
 path = "tools/metrics/allocations.rs"
 required-features = ["scoped"]
 
+[[example]]
+name = "size_lab"
+path = "tools/size_lab/main.rs"
+required-features = ["scoped"]
+test = true
+
+[[example]]
+name = "size_lab_allocations"
+path = "tools/size_lab/allocations.rs"
+required-features = ["scoped"]
+
 [workspace]
-members = ["bindings/c"]
-default-members = ["."]
+members = ["bindings/c", "crates/base", "crates/v1", "crates/scoped", "tools/architecture"]
+default-members = [".", "crates/base", "crates/v1", "tools/architecture"]
 resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+vault-base = { path = "crates/base" }
+vault-scoped = { path = "crates/scoped" }
+keypaste-cbor = { version = "=0.1.0", git = "https://github.com/keypaste/cbor", rev = "d9422606c380787bf7a4d5a69df91e7639b4fbb0" }
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+roxmltree = { version = "0.20.0" }
+base64 = "0.22.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1.9", features = ["derive"] }
+libc = "0.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

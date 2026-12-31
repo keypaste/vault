@@ -51,16 +51,33 @@ fn edit(
     draft.put(root, writer, &row)
 }
 
-fn edit_copies(local: &dyn Store, peer: &dyn Store, factors: &Factors<'_>) -> Result<Pins> {
+const PROFILES: &[(&str, Format)] = &[
+    ("scoped4", Format::Scoped4),
+    ("records", Format::CborRecords),
+    ("scoped5", Format::Scoped5),
+    ("compact-login", Format::CompactLogin),
+    #[cfg(vault_lab_zstd)]
+    ("compact-zstd", Format::CompactZstd),
+];
+
+fn edit_copies(
+    local: &dyn Store,
+    peer: &dyn Store,
+    factors: &Factors<'_>,
+    profile: Format,
+) -> Result<Pins> {
     let owner = Id::random()?;
     let vault = Id::random()?;
-    let (mut root, group) = OwnedVault::create_paged(local, owner, vault, factors)?;
+    let (mut root, group) = OwnedVault::create_with_format(local, owner, vault, factors, profile)?;
     root.publish()?;
     let (writer, mut groups) = root.unlock(factors, &[group])?;
     let draft = &mut groups[0];
-    let mut row = Record::new(Search::new("shared"))?;
+    let mut search = Search::new("shared");
+    search.usernames.push("user@example.test".into());
+    let mut row = Record::new(search)?;
     let record = row.id();
-    let field = row.add_field("value", b"first")?;
+    row.add_field("UserName", b"user@example.test")?;
+    let field = row.add_field("Password", b"first")?;
     let mut versions = vec![draft.put(&root, &writer, &row)?];
     for i in 1..=257u16 {
         versions.push(edit(
@@ -107,14 +124,19 @@ fn edit_copies(local: &dyn Store, peer: &dyn Store, factors: &Factors<'_>) -> Re
     })
 }
 
-fn run<S: Store>(dir: &Path, open: fn(&Path) -> Result<S>, phase: &str) -> Result<()> {
+fn run<S: Store>(
+    dir: &Path,
+    open: fn(&Path) -> Result<S>,
+    phase: &str,
+    profile: Format,
+) -> Result<()> {
     let factors = Factors::password(b"synthetic restart test");
     let local = open(&dir.join("local"))?;
     let peer = || open(&dir.join("peer"));
     let pins = dir.join("pins.json");
     let merged = dir.join("merged.json");
     if phase == "edit" {
-        let saved = edit_copies(&local, &peer()?, &factors)?;
+        let saved = edit_copies(&local, &peer()?, &factors, profile)?;
         fs::write(pins, serde_json::to_vec(&saved).unwrap()).unwrap();
         return Ok(());
     }
@@ -162,6 +184,11 @@ fn run<S: Store>(dir: &Path, open: fn(&Path) -> Result<S>, phase: &str) -> Resul
     let (_, groups) = root.unlock(&factors, &[saved.group])?;
     let view = &groups[0];
     assert!(view.is_paged());
+    assert_eq!(view.format(), profile);
+    assert_eq!(root.format(), profile);
+    let cbor = profile != Format::Scoped4;
+    assert_eq!(view.has_cbor_records(), cbor);
+    assert_eq!(root.has_cbor_records(), cbor);
     assert!(view.conflicts(&root)?.is_empty());
     assert_eq!(view.current(&root, record)?, result.restored);
     assert_eq!(view.read(&root, record)?.value(saved.field)?, b"first");
@@ -199,9 +226,18 @@ impl Drop for Scratch {
 
 #[test]
 fn paged_replicas_merge_across_restarts() -> Result<()> {
-    let both = |dir: &Path, phase: &str| {
-        run(&dir.join("directory"), DirectoryStore::open, phase)?;
-        run(&dir.join("file"), FileStore::open, phase)
+    let both = |dir: &Path, phase: &str| -> Result<()> {
+        for &(name, profile) in PROFILES {
+            let base = dir.join(name);
+            run(
+                &base.join("directory"),
+                DirectoryStore::open,
+                phase,
+                profile,
+            )?;
+            run(&base.join("file"), FileStore::open, phase, profile)?;
+        }
+        Ok(())
     };
     if let Some(dir) = env::var_os("VAULT_TEST_PAGED_RESTART") {
         return both(
@@ -219,8 +255,12 @@ fn paged_replicas_merge_across_restarts() -> Result<()> {
     }
     builder.create(&path).unwrap();
     let dir = Scratch(path);
-    for subdir in ["directory", "directory/local", "directory/peer", "file"] {
-        builder.create(dir.0.join(subdir)).unwrap();
+    for &(name, _) in PROFILES {
+        let base = dir.0.join(name);
+        builder.create(&base).unwrap();
+        for subdir in ["directory", "directory/local", "directory/peer", "file"] {
+            builder.create(base.join(subdir)).unwrap();
+        }
     }
     for phase in ["edit", "merge", "resolve"] {
         let child = Command::new(env::current_exe().unwrap())

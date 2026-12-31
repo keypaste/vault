@@ -11,9 +11,9 @@ static class Probe
 
     static void Main(string[] args)
     {
-        if (args.Length is < 1 or > 2)
-            throw new ArgumentException("Expected a private fixture directory and optional absolute library path.");
-        if (args.Length == 2)
+        if (args.Length is < 1 or > 3 || (args.Length == 3 && args[2] is not ("d" or "f")))
+            throw new ArgumentException("Expected a fixture directory, optional library path and optional d or f.");
+        if (args.Length >= 2)
         {
             Require(Path.IsPathFullyQualified(args[1]), "Expected an absolute library path.");
             var library = NativeLibrary.Load(args[1]);
@@ -22,14 +22,24 @@ static class Probe
         }
 
         Require(vlt_abi_version() == 1, "Unexpected ABI version.");
-        byte[] path = System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(Path.Combine(args[0], "store")));
+        bool compact = args.Length == 3;
+        bool package = compact && args[2] == "f";
+        string store = Path.GetFullPath(Path.Combine(args[0], package ? "store.vlt" : "store"));
+        byte[] path = System.Text.Encoding.UTF8.GetBytes(store);
         byte[] scope = File.ReadAllBytes(Path.Combine(args[0], "scope.bin"));
         Require(scope.Length == ScopeSize, "Invalid fixture scope length.");
-        string journal = Path.Combine(args[0], "journal.bin");
+        string journal = Path.Combine(args[0], package ? "file-journal.bin" : "journal.bin");
 
         ReadOnlySpan<byte> password = "synthetic password"u8;
-        Open(path, scope, "wrong"u8, Auth);
-        ulong handle = Open(path, scope, password, Ok);
+        if (package)
+        {
+            string missing = store + ".missing";
+            Open(System.Text.Encoding.UTF8.GetBytes(missing), scope, password, Stale, package);
+            Require(!Path.Exists(missing), "Open created a missing package.");
+        }
+        Open(path, scope, "wrong"u8, Auth, package);
+        ulong handle = Open(path, scope, password, Ok, package);
+        ulong observer = compact ? Open(path, scope, password, Ok, package) : 0;
         var selection = new byte[SelectionSize];
         var draft = new byte[SelectionSize];
         var pin = new byte[PinSize];
@@ -51,16 +61,22 @@ static class Probe
             Status(vlt_save(handle, (_, _, _) => { called = true; return 1; }, 0, pin), Journal, "cancel save");
             Require(called, "The refusing journal callback did not run.");
             Read(handle, draft, Dirty, replacement.Length);
+            Refresh(handle, selection, Dirty);
 
             Status(vlt_save(handle, Retain, 0, pin), Ok, "retry save");
             Read(handle, selection, Stale, original.Length);
+            Refresh(handle, selection, Ok, draft);
+            if (observer != 0)
+                Refresh(observer, selection, Stale);
         }
         finally
         {
             Status(vlt_lock(handle), Ok, "lock");
+            if (observer != 0)
+                Status(vlt_lock(observer), Ok, "lock obsolete handle");
         }
         Read(handle, draft, Locked, replacement.Length);
-        Open(path, scope, password, Stale);
+        Open(path, scope, password, Stale, package);
 
         byte[] pair = File.ReadAllBytes(journal);
         Require(pair.Length == 2 * PinSize, "Invalid journal length.");
@@ -68,10 +84,11 @@ static class Probe
         Require(pair.AsSpan(0, PinSize).SequenceEqual(checkpoint), "Unexpected journal base.");
         Require(pair.AsSpan(PinSize).SequenceEqual(pin), "Saved pin differs from journal candidate.");
         pair.AsSpan(PinSize).CopyTo(checkpoint);
-        ulong reopened = Open(path, scope, password, Ok);
+        ulong reopened = Open(path, scope, password, Ok, package);
         try
         {
             Read(reopened, draft, Ok, replacement.Length, replacement);
+            Refresh(reopened, selection, Ok, draft);
         }
         finally
         {
@@ -103,15 +120,28 @@ static class Probe
         }
     }
 
-    static ulong Open(byte[] path, byte[] scope, ReadOnlySpan<byte> input, int expected)
+    static ulong Open(byte[] path, byte[] scope, ReadOnlySpan<byte> input, int expected, bool package)
     {
         byte[] password = input.ToArray();
         ulong handle = ulong.MaxValue;
-        int result = vlt_open(path, (uint)path.Length, scope, password, (uint)password.Length, ref handle);
+        int result = package
+            ? vlt_open_file(path, (uint)path.Length, scope, password, (uint)password.Length, ref handle)
+            : vlt_open(path, (uint)path.Length, scope, password, (uint)password.Length, ref handle);
         CheckCleared(password, "password");
         Status(result, expected, "open");
         Require((handle != 0) == (expected == Ok), "Unexpected handle after open.");
         return handle;
+    }
+
+    static void Refresh(ulong handle, byte[] saved, int expected, ReadOnlySpan<byte> selection = default)
+    {
+        var current = new byte[SelectionSize];
+        current.AsSpan().Fill(0xA5);
+        Status(vlt_refresh(handle, saved, current), expected, "refresh");
+        if (expected == Ok)
+            Require(current.AsSpan().SequenceEqual(selection), "Unexpected refreshed selection.");
+        else
+            CheckCleared(current, "failed refresh output");
     }
 
     static void Read(ulong handle, byte[] selection, int expected, int capacity, ReadOnlySpan<byte> value = default)
@@ -156,8 +186,15 @@ static class Probe
         [In, Out] byte[] password, uint passwordLength, ref ulong handle);
 
     [DllImport(Library, CallingConvention = Cdecl)]
+    static extern int vlt_open_file(byte[] path, uint pathLength, byte[] scope,
+        [In, Out] byte[] password, uint passwordLength, ref ulong handle);
+
+    [DllImport(Library, CallingConvention = Cdecl)]
     static extern int vlt_find(ulong handle, byte[] term, uint termLength,
         byte[] label, uint labelLength, [Out] byte[] selection);
+
+    [DllImport(Library, CallingConvention = Cdecl)]
+    static extern int vlt_refresh(ulong handle, byte[] saved, [In, Out] byte[] current);
 
     [DllImport(Library, CallingConvention = Cdecl)]
     static extern int vlt_read(ulong handle, byte[] selection, [In, Out] byte[] output,
