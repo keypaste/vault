@@ -4,6 +4,32 @@
 
 Enable `scoped` for the [Rust API](../src/scoped.rs). The older `scoped-experiment` name remains an alias. Neither feature changes the default snapshot entry points. For a focused check run `cargo test --frozen --features scoped --lib scoped:: -- --test-threads=1`.
 
+## Trying Scoped 4
+
+Start with the [build instructions](../README.md#build-this-branch). The [Scoped 4 draft](paged-format.md) keeps current indexes and per-record history on separate encrypted pages. File containers and group formats can be chosen independently. Both stores accept Scoped 3 and Scoped 4. Both formats still require a separately trusted checkpoint.
+
+| Goal | Rust call or procedure |
+| --- | --- |
+| Create a private vault | Open a private directory with `DirectoryStore::open` or a path in one with `FileStore::open`. Call `OwnedVault::create_paged`, install a journal and call `publish`. |
+| Create a standalone group | Call `Group::new_paged` with an existing group key and enrolled writers. The host retains key material and protects checkpoints. |
+| Open or edit an existing store | Use `OwnedVault::open` and `unlock` or `Group::open` with the expected checkpoint. Inspect `is_paged()`. The ordinary constructors continue to create Scoped 3. |
+| Check room for another edit | `group.capacity(store, id)` reports remaining record, version, current-row byte and list limits. Optional group budgets apply to Scoped 4. An arbitrary future merge may still exceed them. |
+| Make a recovery copy | `root.copy_to(destination, factors)` transfers the current catalog and all reachable content to a fresh store of either type. Previous group roots can be absent. |
+| Make an editable replica | `root.copy_replica_to(destination, factors, base)` also transfers the supplied base catalog and verified group paths. Retain that base pin separately. Use it in `merge_saved` after editing. |
+| Convert a saved Scoped 3 vault | Merge outstanding edits, then call `root.migrate_to_paged(destination, factors)` in a fresh private store. Install the journal on the returned draft and call `publish`. Verify it before making replicas. This starts new ancestry and leaves the source untouched. |
+
+The [public API examples in tests](../tests/paged.rs) edit both types directly. The [restart test](../tests/paged_restart.rs) runs independent processes and persists synthetic pins for the next phase. Its test files provide no protection for trusted state in a real application.
+
+With dependencies cached and libsodium available, run these checks from the engine checkout.
+
+```sh
+cargo test --frozen --all-features --test paged --test paged_restart -- --test-threads=1
+cargo test --frozen --all-features --lib -- scoped::index::paged store::package::tests scoped::owned::portable --test-threads=1
+cargo run --frozen --features scoped --example paged_cost
+```
+
+The [Scoped 3 JSON and Scoped 4 CBOR comparison](scoped-performance.md) separates encoding from paging, then measures encrypted opens, edits, memory and storage costs.
+
 ## What travels
 
 | Layer | Data and responsibility |
@@ -62,6 +88,8 @@ Save the new wrapped grant before committing the change. Verify the approved rec
 
 ## Surviving an interruption
 
+For an editable package, follow the [file publication and predecessor procedure](package-format.md#reading-and-publishing). The application must retain independent pins and journal changes with either store.
+
 Use a dedicated private directory on a local filesystem with atomic rename, cooperating writers and working flushes. Immutable encrypted objects reach disk before their references. `DirectoryStore` then publishes the old head as a read-only backup and flushes that change before replacing the current head. The first creation has no predecessor. A failed save can leave unused objects, temporary ciphertext or a backup equal to the current head. A backup shares immutable objects with the live store and cannot repair disk loss.
 
 1. Serialize writers to the same namespace. Independently protect the last accepted checkpoint, previous backup pin, relevant grants and the pair of possible checkpoints in `Prepared`. Install `OwnedVault::journal` after each open. Direct group and session writes use `save_with` and rotations use `publish_with`. Persist the pair atomically before returning success from the callback. If the callback fails, the engine leaves the published head alone. Shorter calls without a journal require an equivalent host guarantee.
@@ -71,7 +99,7 @@ Use a dedicated private directory on a local filesystem with atomic rename, coop
 
 ## Combining saved copies
 
-Keep an independently trusted common checkpoint and the signed history needed to reach it. `Group::merge_saved` validates the local and incoming group checkpoints using the same generation and writer enrollment. Both stores must be local. Either store can supply an intact base index. A missing side branch is acceptable if a verified path reaches the base. Missing required content, damage along a checked path, an unrelated lineage or a stale head stops the merge. The receiver stages immutable ciphertext, verifies every retained version and file, and returns a review. Inspect it before saving. The source head stays put. A portable recovery copy omits older indexes, so keeping only two such snapshots can remove the ancestry needed for future merges.
+Keep an independently trusted common checkpoint and the signed history needed to reach it. `Group::merge_saved` validates the local and incoming group checkpoints using the same generation and writer enrollment. Both stores must be local. Either store can supply an intact base index. A missing side branch is acceptable if a verified path reaches the base. Missing required content, damage along a checked path, an unrelated lineage or a stale head stops the merge. The receiver stages immutable ciphertext, verifies every retained version and file, and returns a review. Inspect it before saving. The source head stays put. Use `copy_replica_to` when moving a branch that must later merge. A recovery copy can omit intermediate roots or the common base.
 
 `OwnedVault::merge_saved` combines private copies of one local signing identity. Keep the personal envelope, wrapped signing seed and existing group wrappers byte-identical. Rewrapping an unchanged key with a new nonce can make two readable copies ineligible for this merge. It publishes all owned groups through one root after a single factor check. An added group can be present on just one side. A divergent addition with the same ID needs a common checkpoint of its own. Use independently enrolled keys and the group API for collaboration between different writers.
 

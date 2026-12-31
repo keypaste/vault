@@ -8,11 +8,12 @@ repository = "https://github.com/keypaste/vault"
 publish = false
 
 [features]
-scoped = []
+scoped = ["dep:keypaste-cbor"]
 scoped-experiment = ["scoped"]
 keepass-exchange = ["scoped", "dep:chrono", "dep:roxmltree", "dep:flate2"]
 
 [dependencies]
+keypaste-cbor = { version = "=0.1.0", git = "https://github.com/keypaste/cbor", rev = "d9422606c380787bf7a4d5a69df91e7639b4fbb0", optional = true }
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std"] }
 roxmltree = { version = "0.20.0", optional = true }
 base64 = "0.22.1"
@@ -35,12 +36,21 @@ codegen-units = 1
 name = "lookup"
 harness = false
 
+[[bench]]
+name = "scoped"
+harness = false
+required-features = ["scoped"]
+
 [[example]]
 name = "scoped_exchange"
 required-features = ["keepass-exchange"]
 
 [[example]]
 name = "scoped_conformance"
+required-features = ["scoped"]
+
+[[example]]
+name = "paged_cost"
 required-features = ["scoped"]
 
 [workspace]

@@ -1,46 +1,11 @@
 //! Synthetic, single-threaded, in-memory comparison of repeated exact lookups.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[path = "support/heap.rs"]
+mod memory;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use vault::{BindingKey, Edit, FieldKind, Lookup, Result, Vault};
-
-#[global_allocator]
-static ALLOCATOR: Meter = Meter;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct Meter;
-
-// SAFETY: Forward the exact pointer and layout to System. Counters never access payloads.
-unsafe impl GlobalAlloc for Meter {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            let bytes = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
-            PEAK.fetch_max(bytes, Relaxed);
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Relaxed);
-        unsafe { System.dealloc(ptr, layout) };
-    }
-}
-
-fn heap(vault: &Vault) -> (usize, usize) {
-    let before = LIVE.load(Relaxed);
-    PEAK.store(before, Relaxed);
-    let index = black_box(vault.binding_index());
-    let kept = LIVE.load(Relaxed) - before;
-    let peak = PEAK.load(Relaxed) - before;
-    drop(index);
-    assert_eq!(LIVE.load(Relaxed), before);
-    (kept, peak)
-}
 
 type Queries = Vec<(String, String)>;
 
@@ -127,7 +92,7 @@ fn main() -> Result<()> {
         ("shared", 512, 8, 128, true),
     ] {
         let (vault, queries) = fixture(records, projects, per_project, shared)?;
-        let (kept, peak) = heap(&vault);
+        let (kept, peak) = memory::heap(|| vault.binding_index());
         let build = median_ns(|| drop(black_box(vault.binding_index())));
         println!("{name}  build+drop {build:.0} ns  kept {kept} B  peak {peak} B");
         println!(

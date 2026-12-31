@@ -2,6 +2,8 @@
 
 A stable [wire format](scoped-format.md) gives another author a fixed target for reading and writing a vault. A compatible reader can rely on the same packet identifiers, byte rules and meanings. A change that would reinterpret valid stored data needs a different identifier. The Rust API, native interface and host integration have their own lifetimes. **Use synthetic data pending independent security review.**
 
+For the separate Scoped 4 draft, see [plaintext fixtures](paged-format.md#evidence) and [local checks](scoped.md#trying-scoped-4). The platform and cross-language results below apply to version 3.
+
 ## What to check
 
 | Change or claim | Evidence to require | What it can reveal |

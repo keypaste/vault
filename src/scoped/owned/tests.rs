@@ -121,6 +121,7 @@ fn a_valid_signature_cannot_authorize_ambiguous_catalogs() -> Result<()> {
     let owner = Id::random()?;
     let vault = Id::random()?;
     let mut catalog = Catalog {
+        paged: false,
         owner,
         vault,
         personal: Bytes([1; 128]),

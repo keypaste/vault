@@ -68,6 +68,7 @@ impl Plan {
     }
 
     fn collect(&mut self, group: &Group, store: &dyn Store) -> Result<()> {
+        let mut versions = std::collections::HashSet::new();
         for row in &group.rows {
             let id = row.current.id();
             let current = group.read(store, id)?;
@@ -80,11 +81,12 @@ impl Plan {
                 revisions: vec![self.revision(&current)?],
             };
             drop(current);
+            let row = row.checked_versions(&group.key, store, &mut versions)?;
             if folder(item.kind) && !row.history.is_empty() {
                 return Err("unsupported_folder_history");
             }
             for version in &row.history {
-                let old = group.read_version(store, id, version.version())?;
+                let old = group.read_ticket(store, &row, version)?;
                 if folder(old.metadata().kind) {
                     return Err("unsupported_folder_history");
                 }
@@ -223,9 +225,26 @@ impl<'a> Export<'a> {
         }
         xml.open("Binaries")?;
         for (&id, item) in &self.items {
-            for revision in &item.revisions {
+            if !item.revisions.iter().any(|r| r.first_binary.is_some()) {
+                continue;
+            }
+            let row = self
+                .group
+                .entry(id)?
+                .expanded(&self.group.key, self.store)?;
+            if item.revisions.len() != row.history.len() + 1 {
+                return Err(STALE);
+            }
+            for (revision, ticket) in item
+                .revisions
+                .iter()
+                .zip(std::iter::once(&row.current).chain(&row.history))
+            {
                 if let Some(first) = revision.first_binary {
-                    let record = self.group.read_version(self.store, id, revision.id)?;
+                    if ticket.version() != revision.id {
+                        return Err(STALE);
+                    }
+                    let record = self.group.read_ticket(self.store, &row, ticket)?;
                     for (index, (file, _, _, _)) in record.attachments().enumerate() {
                         let contents = self.group.read_file(self.store, &record, file)?;
                         xml.binary(first + index, &contents)?;
@@ -279,10 +298,20 @@ impl<'a> Export<'a> {
             current.first_binary,
         )?;
         if !history.is_empty() {
+            let row = self
+                .group
+                .entry(id)?
+                .expanded(&self.group.key, self.store)?;
+            if history.len() != row.history.len() {
+                return Err(STALE);
+            }
             xml.open("History")?;
-            for prior in history {
+            for (prior, ticket) in history.iter().zip(&row.history) {
+                if ticket.version() != prior.id {
+                    return Err(STALE);
+                }
                 xml.entry(
-                    &self.group.read_version(self.store, id, prior.id)?,
+                    &self.group.read_ticket(self.store, &row, ticket)?,
                     prior.first_binary,
                 )?;
                 xml.close("Entry")?;

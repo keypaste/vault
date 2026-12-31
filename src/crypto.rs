@@ -86,6 +86,25 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     result
 }
 
+#[cfg(feature = "scoped")]
+pub(crate) fn unhex<const N: usize>(text: &str) -> Result<[u8; N]> {
+    fn nibble(b: u8) -> Result<u8> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            _ => Err(INVALID),
+        }
+    }
+    if text.len() != N * 2 {
+        return Err(INVALID);
+    }
+    let mut out = [0; N];
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn identifier() -> String {
     let mut id = [0; 16];
     random(&mut id);

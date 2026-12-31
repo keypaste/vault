@@ -113,6 +113,65 @@ impl Descriptor {
 }
 
 impl Ticket {
+    // In an index every ticket is a record with exactly one encrypted part.
+    pub(super) fn encode_index(
+        &self,
+        e: &mut keypaste_cbor::Encoder<'_>,
+    ) -> keypaste_cbor::Result<()> {
+        let [part] = self.parts() else {
+            return Err(keypaste_cbor::Error::UnexpectedType);
+        };
+        if self.kind() != ObjectKind::Record {
+            return Err(keypaste_cbor::Error::UnexpectedType);
+        }
+        let Proof::Ed25519(proof) = &self.proof;
+        e.array(8)?;
+        e.bytes(self.id().bytes())?;
+        e.bytes(self.version().bytes())?;
+        e.uint(self.length() as u64)?;
+        e.bytes(&part.0)?;
+        e.bytes(&self.wrapped.0)?;
+        e.uint(1)?;
+        e.bytes(&proof.writer.0)?;
+        e.bytes(&proof.signature.0)
+    }
+
+    pub(super) fn decode_index(d: &mut keypaste_cbor::Decoder<'_>) -> Result<Self> {
+        fn bytes<const N: usize>(d: &mut keypaste_cbor::Decoder<'_>) -> Result<Bytes<N>> {
+            Ok(Bytes(
+                d.bytes()
+                    .map_err(|_| INVALID)?
+                    .try_into()
+                    .map_err(|_| INVALID)?,
+            ))
+        }
+        if d.array() != Ok(8) {
+            return Err(INVALID);
+        }
+        let descriptor = Descriptor {
+            kind: ObjectKind::Record,
+            id: Id::from_bytes(bytes(d)?.0)?,
+            version: Id::from_bytes(bytes(d)?.0)?,
+            length: usize::try_from(d.uint().map_err(|_| INVALID)?).map_err(|_| UNSUPPORTED)?,
+            parts: vec![bytes(d)?],
+        };
+        let wrapped = bytes(d)?;
+        if d.uint().map_err(|_| INVALID)? != 1 {
+            return Err(UNSUPPORTED);
+        }
+        let proof = Proof::Ed25519(Ed25519Proof {
+            writer: bytes(d)?,
+            signature: bytes(d)?,
+        });
+        let ticket = Self {
+            descriptor,
+            wrapped,
+            proof,
+        };
+        ticket.check()?;
+        Ok(ticket)
+    }
+
     /// Verify the exact version and return its device public key. The host supplies trust.
     pub fn verify_author(&self, scope: Scope) -> Result<[u8; 32]> {
         self.check()?;

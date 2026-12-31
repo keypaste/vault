@@ -104,18 +104,24 @@ impl Group {
             return Ok(next);
         }
         self.require_resolved()?;
+        let selected_records = selected.keys().map(|&(id, _)| id).collect::<HashSet<_>>();
         for entry in &self.rows {
             if entry.trashed {
                 continue;
             }
             let id = entry.current.id();
+            let entry = if selected_records.contains(&id) {
+                entry.expanded(&self.key, store)?
+            } else {
+                std::borrow::Cow::Borrowed(entry)
+            };
             let mut previous = None;
             let mut renewed = Renewals::new();
             for old in &entry.history {
                 let Some(requested) = selected.remove(&(id, old.version())) else {
                     continue;
                 };
-                let mut row = self.read_version(store, id, old.version())?;
+                let mut row = self.read_ticket(store, &entry, old)?;
                 if matches!(row.metadata().kind, ItemKind::TrashFolder) {
                     return Err(INVALID);
                 }
@@ -154,10 +160,12 @@ impl Group {
     fn renew_all(&self, store: &dyn Store, next: &mut Group, signer: &SigningKey) -> Result<()> {
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut staged = HashSet::new();
+        let mut versions = HashSet::new();
         for entry in &self.rows {
             let mut renewed = Renewals::new();
-            rows.push(super::merge::order::renewed(entry, |old| {
-                let mut row = self.read_version(store, old.id(), old.version())?;
+            let entry = entry.checked_versions(&self.key, store, &mut versions)?;
+            rows.push(super::merge::order::renewed(&entry, |old| {
+                let mut row = self.read_ticket(store, &entry, old)?;
                 self.renew_files(store, next, signer, &mut row, &mut renewed)?;
                 for file in row.files() {
                     staged.extend(file.ticket.parts());
@@ -260,6 +268,7 @@ impl Rotation {
         let saved = personal.open_group(saved_grant, self.scope())?;
         let pin = self.next.prepare_update(store, signer)?;
         let view = Pinned {
+            allow_staged: true,
             store,
             group: self.scope().group,
             pin,

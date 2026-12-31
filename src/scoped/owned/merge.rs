@@ -1,7 +1,7 @@
 //! Merge two saved private replicas of the same owner's catalog.
 use super::{
     Catalog, Checkpoint, Factors, Grant, Id, MAX_GROUPS, OwnedVault, PersonalKey, Scope, Store,
-    portable::Copying,
+    portable::SavedView,
 };
 use crate::{INVALID, IO, Result, UNSUPPORTED, recovery::STALE, scoped::MergeReport};
 use std::collections::BTreeMap;
@@ -23,13 +23,34 @@ enum Update<'a> {
     Incoming(&'a Grant),
 }
 
-// Check every grant before asking for factors or staging any objects.
-fn plan<'a>(base: &'a Catalog, local: &'a Catalog, peer: &'a Catalog) -> Result<Vec<Update<'a>>> {
-    let mut groups = BTreeMap::<Id, [Option<&Grant>; 3]>::new();
-    for (slot, catalog) in [base, local, peer].into_iter().enumerate() {
-        if catalog.personal != base.personal || catalog.signer != base.signer {
+impl Catalog {
+    // Both catalogs are authenticated and sorted by group ID before this check.
+    pub(super) fn check_replica(&self, base: &Self) -> Result<()> {
+        if self.paged != base.paged || self.personal != base.personal || self.signer != base.signer
+        {
             return Err(INVALID);
         }
+        let mut inherited = base.grants.iter().peekable();
+        for tip in &self.grants {
+            match inherited.next_if(|grant| grant.scope.group == tip.scope.group) {
+                Some(origin) if tip.scope == origin.scope && tip.wrapped == origin.wrapped => {}
+                None if tip.scope.generation == 1 => {}
+                _ => return Err(INVALID),
+            }
+        }
+        if inherited.next().is_some() {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
+// Check every grant before asking for factors or staging any objects.
+fn plan<'a>(base: &'a Catalog, local: &'a Catalog, peer: &'a Catalog) -> Result<Vec<Update<'a>>> {
+    local.check_replica(base)?;
+    peer.check_replica(base)?;
+    let mut groups = BTreeMap::<Id, [Option<&Grant>; 3]>::new();
+    for (slot, catalog) in [base, local, peer].into_iter().enumerate() {
         for grant in &catalog.grants {
             groups.entry(grant.scope.group).or_default()[slot] = Some(grant);
             if groups.len() > MAX_GROUPS {
@@ -40,25 +61,13 @@ fn plan<'a>(base: &'a Catalog, local: &'a Catalog, peer: &'a Catalog) -> Result<
     groups
         .into_values()
         .map(|grants| match grants {
-            [Some(origin), Some(here), Some(there)] => {
-                for tip in [here, there] {
-                    if tip.scope != origin.scope || tip.wrapped != origin.wrapped {
-                        return Err(INVALID);
-                    }
-                }
-                Ok(Update::Shared {
-                    local: here,
-                    base: origin.checkpoint,
-                    incoming: there.checkpoint,
-                })
-            }
-            // New groups start at generation one. A rotation changes the catalog signer.
-            [None, Some(here), there]
-                if here.scope.generation == 1 && there.is_none_or(|g| g == here) =>
-            {
-                Ok(Update::Local(here))
-            }
-            [None, None, Some(there)] if there.scope.generation == 1 => Ok(Update::Incoming(there)),
+            [Some(origin), Some(here), Some(there)] => Ok(Update::Shared {
+                local: here,
+                base: origin.checkpoint,
+                incoming: there.checkpoint,
+            }),
+            [None, Some(here), there] if there.is_none_or(|g| g == here) => Ok(Update::Local(here)),
+            [None, None, Some(there)] => Ok(Update::Incoming(there)),
             _ => Err(INVALID),
         })
         .collect()
@@ -92,25 +101,38 @@ impl OwnedVault<'_> {
         if saved.writer() != base.writer() || incoming.writer() != base.writer() {
             return Err(INVALID);
         }
-        let decode = |bytes: Vec<u8>, pin| Catalog::decode(&bytes, self.owner(), self.vault(), pin);
-        let mut next = decode(self.get(&saved.address())?, saved)?;
-        let copying = Copying {
+        let committed = SavedView {
+            source: self.local,
+            destination: None,
+        };
+        let receiver = OwnedVault::open(&committed, self.owner(), self.vault(), saved)?;
+        let mut next = receiver.catalog.clone();
+        let copying = SavedView {
             source: peer.local,
-            destination: self.local,
+            destination: Some(self.local),
         };
         let source = OwnedVault {
             local: &copying,
-            catalog: decode(peer.get(&incoming.address())?, incoming)?,
+            catalog: Catalog::decode(
+                &peer.get_published(&incoming.address())?,
+                self.owner(),
+                self.vault(),
+                incoming,
+            )?,
             publication: peer.publication,
             journal: None,
         };
-        let packet = match self.get(&base.address()) {
-            Err(IO) => peer.get(&base.address())?,
-            result => result?,
+        let (packet, needs_base) = match self.get_published(&base.address()) {
+            Err(IO) => (peer.get_published(&base.address())?, true),
+            result => (result?, false),
         };
-        let ancestor = decode(packet, base)?;
+        let ancestor = Catalog::decode(&packet, self.owner(), self.vault(), base)?;
         let updates = plan(&ancestor, &self.catalog, &source.catalog)?;
         let (personal, signer) = self.credentials(factors)?;
+        // A compact receiver must be able to export the same base after the peer leaves.
+        if needs_base {
+            super::version::stage(self.local, &packet)?;
+        }
         let mut groups = Vec::with_capacity(updates.len());
         next.grants.clear();
         for update in updates {
@@ -128,11 +150,17 @@ impl OwnedVault<'_> {
                     }
                     (grant, report)
                 }
-                Update::Local(grant) => self.inspect_added(grant, &personal)?,
+                Update::Local(grant) => receiver.inspect_added(grant, &personal)?,
                 Update::Incoming(grant) => source.inspect_added(grant, &personal)?,
             };
             groups.push((grant.scope, report));
             next.grants.push(grant);
+        }
+        if needs_base && next == self.catalog {
+            // A transactional store needs a publication even for a metadata-only repair.
+            let mut group = receiver.open_group(&next.grants[0], &personal)?;
+            group.prepare_repair(Default::default());
+            next.grants[0].checkpoint = group.prepare_update(self, &signer)?;
         }
         drop(personal);
         peer.current()?;

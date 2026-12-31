@@ -244,17 +244,25 @@ impl Drop for Staged {
     }
 }
 
-pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
+pub(crate) fn create_staged(path: &Path) -> Result<(File, Staged)> {
     let temp = path.with_file_name(format!(".vault-{}.pending", crypto::identifier()));
+    if temp == path {
+        return Err(IO);
+    }
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options
+    let file = options
+        .read(true)
         .write(true)
         .create_new(true)
         .open(&temp)
         .map_err(|_| IO)?;
-    let pending = Staged::new(temp);
+    Ok((file, Staged::new(temp)))
+}
+
+pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
+    let (mut file, pending) = create_staged(path)?;
     #[cfg(all(test, feature = "scoped"))]
     crate::scoped::crash::hit("create");
     file.write_all(bytes).map_err(|_| IO)?;

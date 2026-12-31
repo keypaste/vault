@@ -4,7 +4,7 @@ use crate::{
     INVALID, Result, UNSUPPORTED,
     scoped::{
         Id, Search, Ticket,
-        index::{Entry, HISTORY, MAX_ROWS},
+        index::{Entry, MAX_ROWS, paged},
     },
 };
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ fn revisions(entry: &Entry) -> impl Iterator<Item = Revision<'_>> {
         .enumerate()
         .map(move |(i, ticket)| Revision {
             ticket,
-            depth: entry.depths.get(i).copied().unwrap_or(i.min(past) as u16),
+            depth: entry.depth(i),
             historical: i < past,
             metadata: (i == past && entry.alternatives.is_empty())
                 .then_some((&entry.search, entry.trashed)),
@@ -52,14 +52,18 @@ fn pack(depths: impl Iterator<Item = u16>, past: usize) -> Vec<u16> {
 }
 
 // A resolution needs room to retain the current tip too.
-fn capacity(history: usize, alternatives: usize) -> Result<()> {
-    (history + alternatives + usize::from(alternatives != 0) <= HISTORY)
+fn capacity(history: usize, alternatives: usize, limit: usize) -> Result<()> {
+    (alternatives <= paged::MAX_ALTERNATIVES
+        && history + alternatives + usize::from(alternatives != 0) <= limit)
         .then_some(())
         .ok_or(UNSUPPORTED)
 }
 
-pub(in crate::scoped) fn check_depths(entry: &Entry) -> Result<()> {
-    capacity(entry.history.len(), entry.alternatives.len())?;
+pub(in crate::scoped) fn check_depths(entry: &Entry, limit: usize) -> Result<()> {
+    capacity(entry.past_len(), entry.alternatives.len(), limit)?;
+    if entry.prior.next as usize > entry.prior.count {
+        return Err(INVALID);
+    }
     let extra = entry.history.len() + entry.alternatives.len();
     if (!entry.depths.is_empty() && entry.depths.len() != extra + 1)
         || (!entry.alternatives.is_empty() && (entry.trashed || entry.search != Search::new("")))
@@ -67,7 +71,7 @@ pub(in crate::scoped) fn check_depths(entry: &Entry) -> Result<()> {
         return Err(INVALID);
     }
     let mut previous = None;
-    let mut next_depth = 0;
+    let mut next_depth = entry.prior.next;
     let mut last_tip = None;
     let mut greatest = 0;
     for revision in revisions(entry) {
@@ -76,7 +80,7 @@ pub(in crate::scoped) fn check_depths(entry: &Entry) -> Result<()> {
                 return Err(INVALID);
             }
             previous = Some(revision.order());
-            next_depth = revision.depth + 1;
+            next_depth = revision.depth.checked_add(1).ok_or(INVALID)?;
         } else {
             let id = revision.ticket.version();
             if last_tip.is_some_and(|last| last >= id) {
@@ -90,13 +94,24 @@ pub(in crate::scoped) fn check_depths(entry: &Entry) -> Result<()> {
 }
 
 /// A normal edit or explicit resolution supersedes every live tip.
-pub(in crate::scoped) fn advance(entry: &Entry) -> Result<(Vec<Ticket>, Vec<u16>)> {
-    if entry.history.len() + entry.alternatives.len() >= HISTORY {
+pub(in crate::scoped) fn advance(entry: &Entry, limit: usize) -> Result<(Vec<Ticket>, Vec<u16>)> {
+    if entry.past_len() + entry.alternatives.len() >= limit {
         return Err(UNSUPPORTED);
+    }
+    if entry.alternatives.is_empty() && entry.depths.is_empty() {
+        return Ok((entry.versions().cloned().collect(), vec![]));
+    }
+    if entry.prior.count != 0 {
+        return Err(INVALID);
     }
     let mut old: Vec<_> = revisions(entry).collect();
     old.sort_unstable_by_key(Revision::order);
-    let next = old.last().ok_or(INVALID)?.depth + 1;
+    let next = old
+        .last()
+        .ok_or(INVALID)?
+        .depth
+        .checked_add(1)
+        .ok_or(UNSUPPORTED)?;
     let depths = pack(old.iter().map(|v| v.depth).chain([next]), old.len());
     Ok((old.into_iter().map(|v| v.ticket.clone()).collect(), depths))
 }
@@ -106,6 +121,9 @@ pub(in crate::scoped) fn renewed(
     entry: &Entry,
     mut write: impl FnMut(&Ticket) -> Result<Ticket>,
 ) -> Result<Entry> {
+    if entry.prior.count != 0 {
+        return Err(INVALID);
+    }
     let mut history = vec![];
     let mut tips = vec![];
     for revision in revisions(entry) {
@@ -121,6 +139,7 @@ pub(in crate::scoped) fn renewed(
     let depths = pack(history.iter().chain(&tips).map(|(d, _)| *d), history.len());
     let mut tips = tips.into_iter().map(|(_, t)| t);
     Ok(Entry {
+        prior: Default::default(),
         current: tips.next().ok_or(INVALID)?,
         alternatives: tips.collect(),
         history: history.into_iter().map(|(_, t)| t).collect(),
@@ -167,7 +186,7 @@ fn check_history(versions: &BTreeMap<Id, [Option<Revision>; 3]>) -> Result<()> {
             };
             if revision.historical {
                 if !states[other].is_some_and(|r| r.historical) {
-                    required = required.max(revision.depth + 1);
+                    required = required.max(revision.depth.checked_add(1).ok_or(INVALID)?);
                 }
             } else if states[other].is_none() {
                 available = available.max(revision.depth);
@@ -180,13 +199,13 @@ fn check_history(versions: &BTreeMap<Id, [Option<Revision>; 3]>) -> Result<()> {
     Ok(())
 }
 
-fn combine(base: Option<&Entry>, left: &Entry, right: &Entry) -> Result<Entry> {
+fn combine(base: Option<&Entry>, left: &Entry, right: &Entry, limit: usize) -> Result<Entry> {
     let mut versions = BTreeMap::<Id, [Option<Revision>; 3]>::new();
     for (i, row) in [base, Some(left), Some(right)].into_iter().enumerate() {
         if let Some(row) = row {
             for revision in revisions(row) {
                 versions.entry(revision.ticket.version()).or_default()[i] = Some(revision);
-                if versions.len() > HISTORY + 1 {
+                if versions.len() > limit + 1 {
                     return Err(UNSUPPORTED);
                 }
             }
@@ -206,7 +225,7 @@ fn combine(base: Option<&Entry>, left: &Entry, right: &Entry) -> Result<Entry> {
     history.sort_unstable_by_key(Revision::order);
     let depths = pack(history.iter().chain(&tips).map(|v| v.depth), history.len());
     let (current, alternatives) = tips.split_first().ok_or(INVALID)?;
-    capacity(history.len(), alternatives.len())?;
+    capacity(history.len(), alternatives.len(), limit)?;
     let (search, trashed) = if alternatives.is_empty() {
         let (search, trashed) = current.metadata.ok_or(INVALID)?;
         (search.clone(), trashed)
@@ -214,6 +233,7 @@ fn combine(base: Option<&Entry>, left: &Entry, right: &Entry) -> Result<Entry> {
         (Search::new(""), false)
     };
     Ok(Entry {
+        prior: Default::default(),
         current: current.ticket.clone(),
         search,
         trashed,
@@ -223,10 +243,18 @@ fn combine(base: Option<&Entry>, left: &Entry, right: &Entry) -> Result<Entry> {
     })
 }
 
-pub(super) fn join(base: &[Entry], left: &[Entry], right: &[Entry]) -> Result<Vec<Entry>> {
+pub(super) fn join(
+    base: &[Entry],
+    left: &[Entry],
+    right: &[Entry],
+    limit: usize,
+) -> Result<Vec<Entry>> {
     let mut rows = BTreeMap::<Id, [Option<&Entry>; 3]>::new();
     for (i, side) in [base, left, right].into_iter().enumerate() {
         for entry in side {
+            if entry.prior.count != 0 {
+                return Err(INVALID);
+            }
             rows.entry(entry.current.id()).or_default()[i] = Some(entry);
             if rows.len() > MAX_ROWS {
                 return Err(UNSUPPORTED);
@@ -236,7 +264,7 @@ pub(super) fn join(base: &[Entry], left: &[Entry], right: &[Entry]) -> Result<Ve
     rows.into_values()
         .map(|row| match row {
             [None, Some(new), None] | [None, None, Some(new)] => Ok(new.clone()),
-            [base, Some(left), Some(right)] => combine(base, left, right),
+            [base, Some(left), Some(right)] => combine(base, left, right, limit),
             _ => Err(INVALID),
         })
         .collect()
@@ -245,6 +273,7 @@ pub(super) fn join(base: &[Entry], left: &[Entry], right: &[Entry]) -> Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scoped::index::HISTORY;
     use std::slice::from_ref;
 
     fn ticket(version: usize) -> Ticket {
@@ -256,6 +285,7 @@ mod tests {
 
     fn row(version: usize) -> Entry {
         Entry {
+            prior: Default::default(),
             current: ticket(version),
             history: Vec::new(),
             alternatives: Vec::new(),
@@ -266,7 +296,7 @@ mod tests {
     }
 
     fn edit(entry: &Entry, version: usize) -> Result<Entry> {
-        let (history, depths) = advance(entry)?;
+        let (history, depths) = advance(entry, HISTORY)?;
         Ok(Entry {
             history,
             depths,
@@ -275,9 +305,9 @@ mod tests {
     }
 
     fn pair(left: &Entry, right: &Entry) -> Result<Entry> {
-        let mut result = join(&[], from_ref(left), from_ref(right))?;
+        let mut result = join(&[], from_ref(left), from_ref(right), HISTORY)?;
         let entry = result.pop().ok_or(INVALID)?;
-        check_depths(&entry)?;
+        check_depths(&entry, HISTORY)?;
         Ok(entry)
     }
 
@@ -304,9 +334,12 @@ mod tests {
     fn neither_a_missing_record_nor_an_omitted_revision_is_a_deletion() -> Result<()> {
         let base = [row(1)];
         let edited = [edit(&base[0], 2)?];
-        assert!(join(&base, &edited, &base)? == edited);
-        assert!(matches!(join(&base, &edited, &[]), Err(INVALID)));
-        assert!(matches!(join(&base, &edited, &[row(3)]), Err(INVALID)));
+        assert!(join(&base, &edited, &base, HISTORY)? == edited);
+        assert!(matches!(join(&base, &edited, &[], HISTORY), Err(INVALID)));
+        assert!(matches!(
+            join(&base, &edited, &[row(3)], HISTORY),
+            Err(INVALID)
+        ));
         Ok(())
     }
 
@@ -320,7 +353,7 @@ mod tests {
         let concurrent = pair(&b, &row(3))?;
         changed.history.push(ticket(3));
         changed.depths = vec![0, 0, 1];
-        check_depths(&changed)?;
+        check_depths(&changed, HISTORY)?;
         assert!(matches!(pair(&concurrent, &changed), Err(INVALID)));
         Ok(())
     }
@@ -336,7 +369,7 @@ mod tests {
         right.history.pop();
         let resolved = edit(&pair(&left, &right)?, HISTORY + 2)?;
         assert_eq!(resolved.history.len(), HISTORY);
-        assert!(matches!(advance(&resolved), Err(UNSUPPORTED)));
+        assert!(matches!(advance(&resolved, HISTORY), Err(UNSUPPORTED)));
         Ok(())
     }
 }

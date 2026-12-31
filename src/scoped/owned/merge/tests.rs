@@ -77,6 +77,12 @@ fn either_replica_can_supply_the_base_after_a_portable_copy() -> Result<()> {
         let result = target.merge_saved(&factors, base, source)?;
         assert_eq!(token.0.get(), before + 1);
         assert_eq!(source.current()?, there);
+        let exported = Memory::default();
+        assert_eq!(
+            target.copy_replica_to(&exported, &factors, base)?,
+            result.checkpoint
+        );
+        assert_eq!(exported.get(&base.address())?, packet);
         let reopened = OwnedVault::open(store, owner, vault, result.checkpoint)?;
         assert!(
             reopened

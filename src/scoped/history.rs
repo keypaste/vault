@@ -1,6 +1,7 @@
 //! Explicit history reads and an optional walk of the signed contents.
-use super::{Group, Id, Record, SigningKey, Store, Ticket};
+use super::{Group, Id, Record, SigningKey, Store, Ticket, index::Entry};
 use crate::{INVALID, Result, recovery::STALE};
+use std::borrow::Cow;
 
 /// A problem with one object. The identifiers can themselves be sensitive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,7 +12,8 @@ pub struct Issue {
     pub reason: &'static str,
 }
 
-/// Counts attempts. Files attached to unreadable records cannot be enumerated.
+/// Counts record revisions and file references, including repeated references.
+/// Files attached to unreadable records cannot be enumerated.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub records: usize,
@@ -25,37 +27,65 @@ impl Group {
     /// Use [Self::conflicts] for unresolved tips. Listing opens no record or file.
     pub fn history(&self, store: &dyn Store, id: Id) -> Result<Vec<Id>> {
         self.ensure_current(store)?;
-        Ok(self
+        let versions = self
             .entry(id)?
+            .expanded(&self.key, store)?
             .history
             .iter()
             .map(Ticket::version)
-            .collect())
+            .collect();
+        self.ensure_current(store)?;
+        Ok(versions)
     }
 
-    fn ticket(&self, id: Id, version: Id) -> Result<&Ticket> {
+    fn ticket(&self, store: &dyn Store, id: Id, version: Id) -> Result<Cow<'_, Ticket>> {
         let entry = self.entry(id)?;
-        entry
-            .versions()
+        if let Some(ticket) = entry
+            .tips()
+            .chain(&entry.history)
             .find(|t| t.version() == version)
+        {
+            return Ok(Cow::Borrowed(ticket));
+        }
+        entry
+            .expanded(&self.key, store)?
+            .history
+            .iter()
+            .find(|t| t.version() == version)
+            .cloned()
+            .map(Cow::Owned)
             .ok_or("missing_version")
     }
 
     /// Verify authorship from the index alone without decrypting the record.
     pub fn author(&self, store: &dyn Store, id: Id, version: Id) -> Result<[u8; 32]> {
         self.ensure_current(store)?;
-        let writer = self.ticket(id, version)?.verify_author(self.scope())?;
+        let writer = self
+            .ticket(store, id, version)?
+            .verify_author(self.scope())?;
+        self.ensure_current(store)?;
         self.writers.check(&writer)?;
         Ok(writer)
     }
 
-    /// Read exactly one version without loading its neighbors, including other revisions.
+    /// Open one record body. Older revisions can require the record’s history index.
     pub fn read_version(&self, store: &dyn Store, id: Id, version: Id) -> Result<Record> {
         self.ensure_current(store)?;
-        let ticket = self.ticket(id, version)?;
+        let ticket = self.ticket(store, id, version)?;
+        self.read_ticket(store, self.entry(id)?, &ticket)
+    }
+
+    pub(super) fn read_ticket(
+        &self,
+        store: &dyn Store,
+        entry: &Entry,
+        ticket: &Ticket,
+    ) -> Result<Record> {
+        self.ensure_current(store)?;
+        let id = ticket.id();
+        let version = ticket.version();
         self.writers.check(&ticket.writer())?;
         let record = Record::decode(self.key.version_key(ticket)?.read(store)?, id, version)?;
-        let entry = self.entry(id)?;
         if entry.alternatives.is_empty()
             && version == entry.current.version()
             && (record.search() != &entry.search
@@ -171,14 +201,16 @@ impl Group {
             records: self.len(),
             ..Default::default()
         };
+        let mut versions = std::collections::HashSet::new();
         for entry in &self.rows {
+            let entry = entry.checked_versions(&self.key, store, &mut versions)?;
             // Rotation reuses each immutable file version within this record.
             let mut files = std::collections::HashMap::new();
             for ticket in entry.versions() {
                 let record = ticket.id();
                 let revision = ticket.version();
                 counts.revisions += 1;
-                let contents = match self.read_version(store, record, revision) {
+                let contents = match self.read_ticket(store, &entry, ticket) {
                     Ok(contents) => contents,
                     Err(reason) => {
                         self.ensure_current(store)?;
@@ -196,9 +228,13 @@ impl Group {
                     counts.files += 1;
                     let id = file.ticket.id();
                     let digest = file.ticket.fingerprint()?;
-                    let known = files.entry(file.ticket.version()).or_insert(digest);
+                    // One authenticated read covers identical references within this inspection.
+                    let (known, verified) =
+                        files.entry(file.ticket.version()).or_insert_with(|| {
+                            (digest, self.read_file(store, &contents, id).map(drop))
+                        });
                     let result = if *known == digest {
-                        self.read_file(store, &contents, id).map(drop)
+                        *verified
                     } else {
                         Err(INVALID)
                     };

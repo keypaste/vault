@@ -14,6 +14,7 @@ use crate::{
 use std::collections::HashSet;
 
 const PREFIX: &[u8; 8] = b"VLTOWN\x01\x01";
+const PAGED: &[u8; 8] = b"VLTOWN\x02\x01";
 const MAX_GROUPS: usize = 4096;
 type Wrapped = Bytes<{ OVERHEAD + 32 }>;
 type Personal = Bytes<{ crypto::HEADER + 32 + crypto::TAG + 32 }>;
@@ -30,15 +31,17 @@ object! {
     }
 }
 
-object! {
-    struct Catalog {
-        owner: Id,
-        vault: Id,
-        personal: Personal,
-        signer: Wrapped,
-        #[serde(deserialize_with = "bounded::<MAX_GROUPS, _, _>")]
-        grants: Vec<Grant>,
-    }
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    #[serde(skip)]
+    paged: bool,
+    owner: Id,
+    vault: Id,
+    personal: Personal,
+    signer: Wrapped,
+    #[serde(deserialize_with = "bounded::<MAX_GROUPS, _, _>")]
+    grants: Vec<Grant>,
 }
 
 impl Grant {
@@ -61,10 +64,12 @@ impl Catalog {
         owner: Id,
         vault: Id,
         factors: &Factors<'_>,
+        paged: bool,
     ) -> Result<(Self, PersonalKey, SigningKey)> {
         let (personal, envelope) = PersonalKey::create(owner, vault, factors)?;
         let signer = SigningKey::generate()?;
         let catalog = Self {
+            paged,
             owner,
             vault,
             personal: fixed(envelope)?,
@@ -85,7 +90,12 @@ impl Catalog {
         let Err(index) = self.find(id) else {
             return Err(INVALID);
         };
-        let group = Group::new(key, Writers::new(1, vec![signer.writer()])?);
+        let writers = Writers::new(1, vec![signer.writer()])?;
+        let group = if self.paged {
+            Group::new_paged(key, writers)
+        } else {
+            Group::new(key, writers)
+        };
         let grant = Grant::prepare(store, group, personal, signer)?;
         self.grants.insert(index, grant);
         Ok(id)
@@ -96,7 +106,7 @@ impl Catalog {
     }
 
     fn stage(&self, local: &dyn Store, signer: &SigningKey) -> Result<Checkpoint> {
-        let mut packet = PREFIX.to_vec();
+        let mut packet = if self.paged { PAGED } else { PREFIX }.to_vec();
         serde_json::to_writer(&mut packet, self).map_err(|_| INVALID)?;
         let signature = signer.sign(&packet)?;
         packet.extend_from_slice(&signature);
@@ -109,7 +119,8 @@ impl Catalog {
     }
 
     fn decode(packet: &[u8], owner: Id, vault: Id, expected: Checkpoint) -> Result<Self> {
-        if packet.len() > LIMIT || !packet.starts_with(PREFIX) {
+        let paged = packet.starts_with(PAGED);
+        if packet.len() > LIMIT || (!paged && !packet.starts_with(PREFIX)) {
             return Err(UNSUPPORTED);
         }
         crypto::init()?;
@@ -118,8 +129,9 @@ impl Catalog {
         }
         let (message, signature) = packet.split_last_chunk::<64>().ok_or(INVALID)?;
         sign::verify(&expected.writer(), message, signature)?;
-        let body = message.strip_prefix(PREFIX).ok_or(INVALID)?;
-        let catalog: Self = serde_json::from_slice(body).map_err(|_| INVALID)?;
+        let body = message.get(PREFIX.len()..).ok_or(INVALID)?;
+        let mut catalog: Self = serde_json::from_slice(body).map_err(|_| INVALID)?;
+        catalog.paged = paged;
         if catalog.grants.len() > MAX_GROUPS {
             return Err(UNSUPPORTED);
         }
@@ -177,10 +189,31 @@ impl<'a> OwnedVault<'a> {
         vault: Id,
         factors: &Factors<'_>,
     ) -> Result<(Self, Id)> {
+        Self::create_with(local, owner, vault, factors, false)
+    }
+
+    /// Stage a new private vault whose groups use the draft paged index.
+    /// Existing catalogs keep their original format on all ordinary saves.
+    pub fn create_paged(
+        local: &'a dyn Store,
+        owner: Id,
+        vault: Id,
+        factors: &Factors<'_>,
+    ) -> Result<(Self, Id)> {
+        Self::create_with(local, owner, vault, factors, true)
+    }
+
+    fn create_with(
+        local: &'a dyn Store,
+        owner: Id,
+        vault: Id,
+        factors: &Factors<'_>,
+        paged: bool,
+    ) -> Result<(Self, Id)> {
         if local.head(&vault.hex())?.is_some() {
             return Err(STALE);
         }
-        let (mut catalog, personal, signer) = Catalog::enroll(owner, vault, factors)?;
+        let (mut catalog, personal, signer) = Catalog::enroll(owner, vault, factors, paged)?;
         let group = catalog.insert(local, &personal, &signer)?;
         drop(personal);
         let pin = catalog.stage(local, &signer)?;
@@ -210,7 +243,7 @@ impl<'a> OwnedVault<'a> {
         if local.head(&vault.hex())?.as_deref() != Some(address.as_str()) {
             return Err(STALE);
         }
-        let catalog = Catalog::decode(&local.get(&address)?, owner, vault, expected)?;
+        let catalog = Catalog::decode(&local.get_published(&address)?, owner, vault, expected)?;
         let opened = Self {
             local,
             catalog,
@@ -234,6 +267,11 @@ impl<'a> OwnedVault<'a> {
 
     pub fn vault(&self) -> Id {
         self.catalog.vault
+    }
+
+    /// Whether this private catalog requires paged group indexes.
+    pub fn is_paged(&self) -> bool {
+        self.catalog.paged
     }
 
     pub fn groups(&self) -> impl Iterator<Item = Scope> + '_ {
@@ -335,7 +373,11 @@ impl<'a> OwnedVault<'a> {
     fn open_group(&self, grant: &Grant, personal: &PersonalKey) -> Result<Group> {
         let key = personal.open_group(&grant.wrapped.0, grant.scope)?;
         let writers = Writers::new(1, vec![grant.checkpoint.writer()])?;
-        Group::open(self, key, writers, grant.checkpoint)
+        let group = Group::open(self, key, writers, grant.checkpoint)?;
+        if group.is_paged() != self.is_paged() {
+            return Err(INVALID);
+        }
+        Ok(group)
     }
 
     /// Open only the selected groups in request order, with one factor check.
@@ -384,7 +426,10 @@ impl<'a> OwnedVault<'a> {
         let pin = self.current()?;
         let index = self.catalog.find(group.scope().group).map_err(|_| STALE)?;
         let grant = &self.catalog.grants[index];
-        if grant.scope != group.scope() || Some(grant.checkpoint) != group.checkpoint() {
+        if grant.scope != group.scope()
+            || Some(grant.checkpoint) != group.checkpoint()
+            || self.is_paged() != group.is_paged()
+        {
             return Err(STALE);
         }
         if signer.writer() != pin.writer() {
@@ -417,7 +462,8 @@ impl<'a> OwnedVault<'a> {
             return Err(INVALID);
         }
         let (previous, authority) = self.credentials(old)?;
-        let (mut catalog, personal, signer) = Catalog::enroll(self.owner(), self.vault(), new)?;
+        let (mut catalog, personal, signer) =
+            Catalog::enroll(self.owner(), self.vault(), new, self.is_paged())?;
         let writers = Writers::new(1, vec![signer.writer()])?;
         for grant in &self.catalog.grants {
             let group = self.open_group(grant, &previous)?;
@@ -433,6 +479,10 @@ impl<'a> OwnedVault<'a> {
 }
 
 impl Store for OwnedVault<'_> {
+    fn get_published(&self, object: &str) -> Result<Vec<u8>> {
+        self.local.get_published(object)
+    }
+
     fn historical(&self) -> bool {
         self.local.historical()
     }

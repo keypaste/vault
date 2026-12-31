@@ -4,8 +4,8 @@ use crate::{
 };
 use zeroize::ZeroizeOnDrop;
 
-const MAX_PER_LIST: usize = 256;
-const MAX_TERM_BYTES: usize = 4096;
+pub(super) const MAX_PER_LIST: usize = 256;
+pub(super) const MAX_TERM_BYTES: usize = 4096;
 
 object! {
     /// Metadata explicitly disclosed to everyone who can read the group index.

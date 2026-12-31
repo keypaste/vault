@@ -33,21 +33,7 @@ pub struct Bytes<const N: usize>(pub(super) [u8; N]);
 
 impl<const N: usize> Bytes<N> {
     pub fn parse(text: &str) -> Result<Self> {
-        fn nibble(b: u8) -> Result<u8> {
-            match b {
-                b'0'..=b'9' => Ok(b - b'0'),
-                b'a'..=b'f' => Ok(b - b'a' + 10),
-                _ => Err(INVALID),
-            }
-        }
-        if text.len() != N * 2 {
-            return Err(INVALID);
-        }
-        let mut out = [0; N];
-        for (byte, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-            *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-        }
-        Ok(Self(out))
+        crypto::unhex(text).map(Self)
     }
 
     pub fn hex(&self) -> String {

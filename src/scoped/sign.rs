@@ -108,6 +108,7 @@ use crate::{INVALID, LIMIT, UNSUPPORTED};
 // This signature profile is independent of the device transport and the content cipher.
 const ED25519: u16 = 1;
 const PREFIX: &[u8; 8] = b"VLTUPD\x03\x01";
+pub(super) const PAGED: &[u8; 8] = b"VLTUPD\x04\x01";
 const HEADER: usize = 8 + 2 + 4;
 const ED_SIGNATURE: usize = 64;
 const MAX_SIGNATURE: usize = 65536;
@@ -115,11 +116,20 @@ const MAX_SIGNATURE: usize = 65536;
 impl GroupKey {
     /// Encrypt and sign one unpublished group update. The store never receives the signing key.
     pub fn seal_update(&self, writer: &SigningKey, body: &[u8]) -> Result<Vec<u8>> {
+        self.seal_index(writer, body, false)
+    }
+
+    pub(super) fn seal_index(
+        &self,
+        writer: &SigningKey,
+        body: &[u8],
+        paged: bool,
+    ) -> Result<Vec<u8>> {
         if body.len() > LIMIT - HEADER - OVERHEAD - ED_SIGNATURE {
             return Err(UNSUPPORTED);
         }
         let mut packet = Vec::with_capacity(HEADER + OVERHEAD + body.len() + ED_SIGNATURE);
-        packet.extend_from_slice(PREFIX);
+        packet.extend_from_slice(if paged { PAGED } else { PREFIX });
         packet.extend_from_slice(&ED25519.to_be_bytes());
         packet.extend_from_slice(&(ED_SIGNATURE as u32).to_be_bytes());
         let mut binding = self.scope.context(3);
@@ -137,7 +147,16 @@ impl GroupKey {
         expected_writer: &[u8; 32],
         packet: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if !packet.starts_with(PREFIX) || packet.len() > LIMIT {
+        self.open_index(expected_writer, packet, false)
+    }
+
+    pub(super) fn open_index(
+        &self,
+        expected_writer: &[u8; 32],
+        packet: &[u8],
+        paged: bool,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if !packet.starts_with(if paged { PAGED } else { PREFIX }) || packet.len() > LIMIT {
             return Err(UNSUPPORTED);
         }
         let (header, rest) = packet.split_at_checked(HEADER).ok_or(INVALID)?;

@@ -7,6 +7,9 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+mod package;
+pub use package::FileStore;
+
 pub(super) const MAX_OBJECT: usize = LIMIT + 128;
 
 /// Group IDs are random values encoded as 32 lowercase hex digits. Object IDs
@@ -16,7 +19,15 @@ pub trait Store {
     /// Read and check the size and digest of an immutable object. Return [IO] if absent.
     fn get(&self, object: &str) -> Result<Vec<u8>>;
 
-    /// Durably store an object. Repeating an identical upload succeeds.
+    /// Read an object without relying on uncommitted staging. Transactional
+    /// stores and their adapters must override this for saved-copy merges.
+    fn get_published(&self, object: &str) -> Result<Vec<u8>> {
+        self.get(object)
+    }
+
+    /// Stage an immutable object. Repeating an identical upload succeeds.
+    /// A transactional provider may keep unpublished objects private to this
+    /// handle until compare_exchange makes the objects and head durable together.
     fn put(&self, object: &str, bytes: &[u8]) -> Result<()>;
 
     /// Return the published object ID. Only an absent head yields `None`.
@@ -35,6 +46,7 @@ pub trait Store {
     }
 
     /// Publish an existing object atomically if the head still matches.
+    /// All uploads for the change must be durable before reporting success.
     /// A mismatch returns [STALE]. After [COMMIT_UNCERTAIN], use [Self::confirmed_head].
     fn compare_exchange(&self, group: &str, expected: Option<&str>, next: &str) -> Result<()>;
 }
@@ -130,10 +142,15 @@ fn current(path: &Path) -> Result<Option<String>> {
     Ok(Some(id))
 }
 
+enum BackupSource<'a> {
+    Directory(&'a DirectoryStore),
+    Package(package::Published),
+}
+
 /// An immutable historical view. Use an independently trusted checkpoint and
-/// inspect revisions explicitly. Shared objects remain in the same directory.
+/// inspect revisions explicitly. Shared objects remain in the underlying store.
 pub struct Backup<'a> {
-    local: &'a DirectoryStore,
+    source: BackupSource<'a>,
     namespace: String,
     address: String,
 }
@@ -143,7 +160,10 @@ impl Store for Backup<'_> {
         true
     }
     fn get(&self, object: &str) -> Result<Vec<u8>> {
-        self.local.get(object)
+        match &self.source {
+            BackupSource::Directory(store) => store.get(object),
+            BackupSource::Package(published) => published.get(object),
+        }
     }
 
     fn head(&self, group: &str) -> Result<Option<String>> {
@@ -172,7 +192,7 @@ impl DirectoryStore {
         };
         self.get(&address)?;
         Ok(Some(Backup {
-            local: self,
+            source: BackupSource::Directory(self),
             namespace: group.to_owned(),
             address,
         }))

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{INVALID, IO, Result, UNSUPPORTED, crypto, recovery::STALE};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashSet, VecDeque},
 };
 use zeroize::Zeroizing;
@@ -40,6 +40,7 @@ struct Combined<'a> {
     local: &'a dyn Store,
     peer: &'a dyn Store,
     checked: RefCell<HashSet<Bytes<32>>>,
+    copied: Cell<bool>,
 }
 
 impl Store for Combined<'_> {
@@ -52,13 +53,17 @@ impl Store for Combined<'_> {
         if checked.len() >= MAX_OBJECTS && !checked.contains(&address) {
             return Err(UNSUPPORTED);
         }
-        let bytes = match self.local.get(id) {
+        if checked.contains(&address) {
+            return self.local.get(id);
+        }
+        let bytes = match self.local.get_published(id) {
             Err(IO) => {
-                let bytes = self.peer.get(id)?;
+                let bytes = self.peer.get_published(id)?;
                 if crypto::sha256(&bytes)? != address.0 {
                     return Err(INVALID);
                 }
                 version::stage(self.local, &bytes)?;
+                self.copied.set(true);
                 bytes
             }
             result => result?,
@@ -110,11 +115,22 @@ impl Group {
                 result => result?,
             };
             remaining = remaining.checked_sub(packet.len()).ok_or(UNSUPPORTED)?;
-            let (index, _) = Self::verified_index(&self.key, &self.writers, pin, &packet)?;
-            queue.extend(index.previous);
-            queue.extend(index.merged);
+            queue.extend(self.parents(store, pin, &packet)?.into_iter().flatten());
         }
         Err("missing_common_ancestor")
+    }
+
+    /// Require the same continuity checks as a merge of two copies of the same tip.
+    pub(super) fn verify_base(&self, store: &dyn Store, base: Checkpoint) -> Result<()> {
+        self.ensure_current(store)?;
+        let saved = self.checkpoint().ok_or(STALE)?;
+        if saved != base {
+            let ancestor = self.base_entries(store, base)?;
+            self.descends(store, saved, base)?;
+            let saved_rows = self.expanded_rows(store, &self.rows)?;
+            order::join(&ancestor, &saved_rows, &saved_rows, self.history_limit())?;
+        }
+        self.ensure_current(store)
     }
 
     /// Stage a merge into this clean, saved group. Both stores must be local.
@@ -133,40 +149,48 @@ impl Group {
         self.ensure_current(local)?;
         let saved = self.checkpoint().ok_or(STALE)?;
         let remote = Self::open(peer, self.key.clone(), self.writers.clone(), incoming)?;
+        if remote.is_paged() != self.is_paged() {
+            return Err(INVALID);
+        }
         let combined = Combined {
             local,
             peer,
             checked: RefCell::new(HashSet::new()),
+            copied: Cell::new(false),
         };
-        let (ancestor, _) = Self::verified_index(
-            &self.key,
-            &self.writers,
-            base,
-            &combined.get(&base.address())?,
-        )?;
+        // A staged repair must be published even if every logical row is unchanged.
+        let mut draft = Self::open(&combined, self.key.clone(), self.writers.clone(), saved)?;
+        let ancestor = self.base_entries(&combined, base)?;
         self.descends(&combined, saved, base)?;
+        let left = self.expanded_rows(&combined, &self.rows)?;
         if saved == incoming {
             // Matching tips can share an omission from an earlier base.
             if saved != base {
-                order::join(&ancestor.rows, &self.rows, &remote.rows)?;
+                order::join(&ancestor, &left, &left, self.history_limit())?;
             }
             self.verify_all(&combined)?;
             remote.ensure_current(peer)?;
-            return self.review(local);
+            let report = self.review(local)?;
+            if combined.copied.get() {
+                self.prepare_repair(combined.checked.into_inner());
+            }
+            return Ok(report);
         }
         self.descends(&combined, incoming, base)?;
-
-        let rows = order::join(&ancestor.rows, &self.rows, &remote.rows)?;
+        let right = remote.expanded_rows(&combined, &remote.rows)?;
+        let rows = order::join(&ancestor, &left, &right, self.history_limit())?;
+        let changed = rows != *left;
         drop(ancestor);
+        drop(right);
         // Verify every retained revision and file before changing the caller's draft.
-        let mut draft = Self::open(local, self.key.clone(), self.writers.clone(), saved)?;
-        draft.install_merge(rows, incoming)?;
+        draft.install_merge(rows, incoming, &left)?;
+        drop(left);
         draft.verify_all(&combined)?;
         draft.check_resolution_space(local)?;
         remote.ensure_current(peer)?;
         let report = draft.review(local)?;
         draft.finish_staging(combined.checked.into_inner());
-        if draft.rows != self.rows {
+        if changed || combined.copied.get() {
             *self = draft;
         }
         Ok(report)

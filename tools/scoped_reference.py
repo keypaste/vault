@@ -262,9 +262,9 @@ def record(record_id, field_ids, empty, sample=None):
                 names=[], names_withheld=False, files=files)
 
 
-def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1):
+def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1, profile=None):
     """Create the public fixture. Tests may supply an encoder to exercise wire rules."""
-    require(not vector or (encode is None and not multipart and mask == 1),
+    require(not vector or (encode is None and not multipart and mask == 1 and profile is None),
             "fixed inputs are exclusive to the published vector")
     prefix = personal_prefix(mask)
     directory.mkdir(mode=0o700)
@@ -320,9 +320,14 @@ def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1
     history = ticket("record", record_id, serialize("history", old))
     current = ticket("record", record_id, serialize("record", new))
     index = group.index(draw(16).hex(), [history], current)
-    aad = group.prefix(3) + UPDATE
-    encrypted = seal(group_key, aad, serialize("index", index), draw(24))
-    update = put(UPDATE + encrypted + sign(signing_key, aad + digest(encrypted)))
+    if profile is None:
+        header, catalog_tag, body = UPDATE, CATALOG, serialize("index", index)
+    else:
+        header, catalog_tag = profile.update_header, profile.catalog_tag
+        body = profile.pages(group, group_key, index, put, draw)
+    aad = group.prefix(3) + header
+    encrypted = seal(group_key, aad, body, draw(24))
+    update = put(header + encrypted + sign(signing_key, aad + digest(encrypted)))
 
     salt, nonce = draw(16), draw(24)
     challenge = draw() if mask & 4 else bytes(32)
@@ -332,7 +337,7 @@ def write(directory: Path, *, vector=False, encode=None, multipart=False, mask=1
     signer = seal(personal_key, group.signer_aad(), seed, draw(24))
     wrapped = seal(personal_key, group.prefix(4), group_key, draw(24))
     catalog = group.catalog(personal, signer, wrapped, update)
-    message = CATALOG + serialize("catalog", catalog)
+    message = catalog_tag + serialize("catalog", catalog)
     head = put(message + sign(signing_key, message))
     (store / (group.vault.hex() + ".head")).write_bytes(head.encode("ascii"))
     identity = dict(owner=group.owner.hex(), vault=group.vault.hex(), group=group.group.hex(),
@@ -354,10 +359,10 @@ def get(store, address, limit=8 * MIB):
     return packet
 
 
-def open_catalog(group, packet, mask):
-    require(packet.startswith(CATALOG), "unexpected catalog header")
+def open_catalog(group, packet, mask, *, prefix=CATALOG):
+    require(packet.startswith(prefix), "unexpected catalog header")
     verify(group.writer, packet[:-64], packet[-64:])
-    encoded = packet[len(CATALOG):-64]
+    encoded = packet[len(prefix):-64]
     catalog = parse(encoded)
     grant, = catalog["grants"]
     head = grant["checkpoint"]["head"]

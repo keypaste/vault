@@ -9,7 +9,11 @@ use crate::{
     recovery::{COMMIT_UNCERTAIN, STALE},
     storage,
 };
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
+
+pub(super) mod paged;
+
+type Loaded = (Index, usize, Option<paged::Layout>);
 
 pub(super) const MAX_ROWS: usize = 16_384;
 pub(super) const HISTORY: usize = 256;
@@ -92,6 +96,8 @@ pub(super) struct Entry {
     // Existing full indexes must fit the same byte budget on re-encoding.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) trashed: bool,
+    #[serde(skip)]
+    pub(super) prior: paged::Prior,
     pub(super) history: Vec<Ticket>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) alternatives: Vec<Ticket>,
@@ -100,6 +106,33 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    pub(super) fn past_len(&self) -> usize {
+        self.prior.count + self.history.len()
+    }
+
+    fn terms(&self) -> usize {
+        let s = &self.search;
+        s.sites.len() + s.usernames.len() + s.tags.len() + s.places.len()
+    }
+
+    pub(super) fn slots(&self) -> usize {
+        self.past_len() + 1 + self.alternatives.len() + usize::from(!self.alternatives.is_empty())
+    }
+
+    pub(super) fn depth(&self, i: usize) -> u16 {
+        self.depths
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| self.prior.next + i.min(self.history.len()) as u16)
+    }
+
+    fn next_depth(&self) -> u16 {
+        (0..=self.alternatives.len())
+            .map(|i| self.depth(self.history.len() + i))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(super) fn tips(&self) -> impl Iterator<Item = &Ticket> {
         std::iter::once(&self.current).chain(&self.alternatives)
     }
@@ -143,6 +176,7 @@ impl<'de> serde::Deserialize<'de> for Entry {
             current,
             search,
             trashed,
+            prior: Default::default(),
             history,
             alternatives,
             depths,
@@ -161,15 +195,31 @@ object! {
     }
 }
 
-fn row_cost(row: &Entry) -> Result<usize> {
-    Ok(storage::encoded_size(row)? + 1)
+fn row_cost(row: &Entry, paged: bool) -> Result<usize> {
+    if paged {
+        paged::row_cost(row)
+    } else if row.prior.count == 0 {
+        Ok(storage::encoded_size(row)? + 1)
+    } else {
+        Err(INVALID)
+    }
 }
 
-pub(super) fn check_rows(rows: &[Entry]) -> Result<usize> {
+fn byte_limit(paged: bool) -> usize {
+    if paged { paged::ROW_BYTES } else { ROW_BYTES }
+}
+
+fn history_limit(paged: bool) -> usize {
+    if paged { paged::HISTORY } else { HISTORY }
+}
+
+fn check_rows(rows: &[Entry], paged: bool) -> Result<usize> {
     if rows.len() > MAX_ROWS {
         return Err(UNSUPPORTED);
     }
     let mut bytes = 0;
+    let mut slots = 0;
+    let mut terms = 0;
     let mut previous = None;
     let mut versions = HashSet::new();
     for entry in rows {
@@ -178,7 +228,12 @@ pub(super) fn check_rows(rows: &[Entry]) -> Result<usize> {
             return Err(INVALID);
         }
         previous = Some(id);
-        super::merge::order::check_depths(entry)?;
+        super::merge::order::check_depths(entry, history_limit(paged))?;
+        slots += entry.slots();
+        terms += entry.terms();
+        if paged && (slots > paged::VERSIONS || terms > paged::LIST_TERMS) {
+            return Err(UNSUPPORTED);
+        }
         entry.search.validate()?;
         for ticket in entry.versions() {
             ticket.check()?;
@@ -189,8 +244,8 @@ pub(super) fn check_rows(rows: &[Entry]) -> Result<usize> {
                 return Err(INVALID);
             }
         }
-        bytes += row_cost(entry)?;
-        if bytes > ROW_BYTES {
+        bytes += row_cost(entry, paged)?;
+        if bytes > byte_limit(paged) {
             return Err(UNSUPPORTED);
         }
     }
@@ -203,6 +258,7 @@ pub struct Group {
     pub(super) writers: Writers,
     pub(super) rows: Vec<Entry>,
     bytes: usize,
+    pages: Option<paged::Layout>,
     staged: HashSet<Bytes<32>>,
     accepted: Option<Checkpoint>,
     pending: Option<Checkpoint>,
@@ -219,6 +275,7 @@ impl Group {
             writers,
             rows: Vec::new(),
             bytes: 0,
+            pages: None,
             accepted: None,
             staged: HashSet::new(),
             pending: None,
@@ -227,11 +284,45 @@ impl Group {
             dirty: true,
         }
     }
+
+    /// Start a Scoped 4 draft with paged CBOR metadata and deferred history.
+    pub fn new_paged(key: GroupKey, writers: Writers) -> Self {
+        let mut group = Self::new(key, writers);
+        group.pages = Some(paged::Layout::default());
+        group
+    }
+
+    pub fn is_paged(&self) -> bool {
+        self.pages.is_some()
+    }
+
+    // The caller has verified and copied all reachable record and file packets.
+    pub(super) fn reindex(
+        mut self,
+        destination: &dyn Store,
+        signer: &SigningKey,
+    ) -> Result<Checkpoint> {
+        if self.is_paged() || self.is_dirty() || self.pending.is_some() {
+            return Err(INVALID);
+        }
+        let mut fresh = Self::new_paged(self.key, self.writers);
+        fresh.replace_rows(std::mem::take(&mut self.rows))?;
+        fresh.prepare_update(destination, signer)
+    }
+
+    pub(super) fn history_limit(&self) -> usize {
+        history_limit(self.is_paged())
+    }
+
     pub(super) fn successor(&self, key: GroupKey, writers: Writers) -> Result<Self> {
         if self.is_dirty() || self.pending.is_some() {
             return Err(STALE);
         }
-        let mut group = Self::new(key, writers);
+        let mut group = if self.is_paged() {
+            Self::new_paged(key, writers)
+        } else {
+            Self::new(key, writers)
+        };
         group.accepted = Some(self.accepted.ok_or(STALE)?);
         group.generation_start = true;
         Ok(group)
@@ -268,13 +359,14 @@ impl Group {
         if store.head(&key.scope.group.hex())?.as_deref() != Some(head.as_str()) {
             return Err(STALE);
         }
-        let packet = store.get(&head)?;
-        let (index, bytes) = Self::verified_index(&key, &writers, expected, &packet)?;
+        let packet = store.get_published(&head)?;
+        let (index, bytes, pages) = Self::verified_index(store, &key, &writers, expected, &packet)?;
         let group = Self {
             key,
             writers,
             rows: index.rows,
             bytes,
+            pages,
             accepted: Some(expected),
             staged: HashSet::new(),
             pending: None,
@@ -286,12 +378,34 @@ impl Group {
         Ok(group)
     }
 
-    pub(super) fn verified_index(
+    pub(super) fn base_entries(&self, store: &dyn Store, pin: Checkpoint) -> Result<Vec<Entry>> {
+        let (index, _, layout) = Self::verified_index(
+            store,
+            &self.key,
+            &self.writers,
+            pin,
+            &store.get_published(&pin.address())?,
+        )?;
+        if layout.is_some() != self.is_paged() {
+            return Err(INVALID);
+        }
+        if self.is_paged() {
+            Ok(self.expanded_rows(store, &index.rows)?.into_owned())
+        } else {
+            Ok(index.rows)
+        }
+    }
+
+    fn verified_index(
+        store: &dyn Store,
         key: &GroupKey,
         writers: &Writers,
         expected: Checkpoint,
         packet: &[u8],
-    ) -> Result<(Index, usize)> {
+    ) -> Result<Loaded> {
+        if packet.starts_with(super::sign::PAGED) {
+            return paged::load(store, key, writers, expected, packet);
+        }
         writers.check(&expected.writer())?;
         if packet.len() > crate::LIMIT || crypto::sha256(packet)? != expected.head.0 {
             return Err(INVALID);
@@ -304,8 +418,8 @@ impl Group {
         if index.merged.is_some() && (index.previous.is_none() || index.previous == index.merged) {
             return Err(INVALID);
         }
-        let bytes = check_rows(&index.rows)?;
-        Ok((index, bytes))
+        let bytes = check_rows(&index.rows, false)?;
+        Ok((index, bytes, None))
     }
 
     pub(super) fn install_generation(
@@ -316,9 +430,19 @@ impl Group {
         if !self.generation_start {
             return Err(INVALID);
         }
-        self.bytes = check_rows(&rows)?;
-        self.rows = rows;
+        self.replace_rows(rows)?;
         self.staged = staged;
+        Ok(())
+    }
+
+    fn replace_rows(&mut self, rows: Vec<Entry>) -> Result<()> {
+        self.bytes = check_rows(&rows, self.is_paged())?;
+        if let Some(layout) = &mut self.pages {
+            layout.slots = rows.iter().map(Entry::slots).sum();
+            layout.terms = rows.iter().map(Entry::terms).sum();
+            layout.changed.extend(rows.iter().map(|e| e.current.id()));
+        }
+        self.rows = rows;
         Ok(())
     }
 
@@ -326,9 +450,12 @@ impl Group {
     // reviewed choice and one new ticket per conflict before accepting the join.
     pub(super) fn check_resolution_space(&self, store: &dyn Store) -> Result<()> {
         let mut total = self.bytes;
+        let mut terms = self.pages.as_ref().map_or(0, |layout| layout.terms);
         for entry in self.rows.iter().filter(|e| !e.alternatives.is_empty()) {
-            let (history, depths) = super::merge::order::advance(entry)?;
+            let full = entry.expanded(&self.key, store)?;
+            let (history, depths) = super::merge::order::advance(&full, self.history_limit())?;
             let mut preview = Entry {
+                prior: Default::default(),
                 current: Ticket::record_layout(entry.current.id(), crate::LIMIT)?,
                 search: Search::new(""),
                 trashed: false,
@@ -336,15 +463,19 @@ impl Group {
                 alternatives: vec![],
                 depths,
             };
-            let mut largest = row_cost(entry)?;
+            let mut largest = row_cost(entry, self.is_paged())?;
+            let mut most_terms = 0;
             for tip in entry.tips() {
                 let row = self.read_version(store, tip.id(), tip.version())?;
                 preview.search = row.search().clone();
                 preview.trashed = row.metadata().trash.is_some();
-                largest = largest.max(row_cost(&preview)?);
+                largest = largest.max(row_cost(&preview, self.is_paged())?);
+                most_terms = most_terms.max(preview.terms());
             }
-            total += largest - row_cost(entry)?;
-            if total > ROW_BYTES {
+            total += largest - row_cost(entry, self.is_paged())?;
+            terms += most_terms;
+            if total > byte_limit(self.is_paged()) || (self.is_paged() && terms > paged::LIST_TERMS)
+            {
                 return Err(UNSUPPORTED);
             }
         }
@@ -355,10 +486,22 @@ impl Group {
         self.staged = staged;
     }
 
-    pub(super) fn install_merge(&mut self, rows: Vec<Entry>, incoming: Checkpoint) -> Result<()> {
-        let bytes = check_rows(&rows)?;
-        self.rows = rows;
-        self.bytes = bytes;
+    pub(super) fn prepare_repair(&mut self, staged: HashSet<Bytes<32>>) {
+        self.finish_staging(staged);
+        self.dirty = true;
+    }
+
+    pub(super) fn install_merge(
+        &mut self,
+        mut rows: Vec<Entry>,
+        incoming: Checkpoint,
+        left: &[Entry],
+    ) -> Result<()> {
+        if self.is_paged() {
+            self.reuse_pages(&mut rows, left)?;
+        } else {
+            self.replace_rows(rows)?;
+        }
         self.merge_parent = Some(incoming);
         self.dirty = true;
         Ok(())
@@ -411,7 +554,8 @@ impl Group {
     }
 
     pub fn read(&self, store: &dyn Store, id: Id) -> Result<Record> {
-        self.read_version(store, id, self.entry(id)?.single()?.version())
+        let entry = self.entry(id)?;
+        self.read_ticket(store, entry, entry.single()?)
     }
 
     pub(super) fn ensure_editable(&self, record: &Record) -> Result<()> {
@@ -458,14 +602,27 @@ impl Group {
             self.writers.check(&file.ticket.writer())?;
             self.key.version_key(&file.ticket)?;
         }
+        if self.is_paged()
+            && let Ok(i) = index
+        {
+            self.archive_full_block(store, i)?;
+        }
+        let old = index.ok().map(|i| &self.rows[i]);
         let mut cost = self.bytes;
-        let (history, depths) = if let Some(old) = old {
-            cost -= row_cost(old)?;
-            super::merge::order::advance(old)?
+        let (prior, history, depths) = if let Some(old) = old {
+            cost -= row_cost(old, self.is_paged())?;
+            let old = if old.alternatives.is_empty() && old.depths.is_empty() {
+                Cow::Borrowed(old)
+            } else {
+                old.expanded(&self.key, store)?
+            };
+            let (history, depths) = super::merge::order::advance(&old, self.history_limit())?;
+            (old.prior.clone(), history, depths)
         } else {
-            (vec![], vec![])
+            (Default::default(), vec![], vec![])
         };
         let mut row = Entry {
+            prior,
             current: Ticket::record_layout(id, bytes.len())?,
             search: record.search().clone(),
             trashed: record.metadata().trash.is_some(),
@@ -473,8 +630,15 @@ impl Group {
             alternatives: vec![],
             depths,
         };
-        cost += row_cost(&row)?;
-        if cost > ROW_BYTES {
+        cost += row_cost(&row, self.is_paged())?;
+        let used = self.pages.as_ref().map_or(0, |layout| {
+            layout.slots - old.map_or(0, Entry::slots) + row.slots()
+        });
+        let terms = self.pages.as_ref().map_or(0, |layout| {
+            layout.terms - old.map_or(0, Entry::terms) + row.terms()
+        });
+        if cost > byte_limit(self.is_paged()) || used > paged::VERSIONS || terms > paged::LIST_TERMS
+        {
             return Err(UNSUPPORTED);
         }
         row.current = self
@@ -492,6 +656,11 @@ impl Group {
         match index {
             Ok(i) => self.rows[i] = row,
             Err(i) => self.rows.insert(i, row),
+        }
+        if let Some(layout) = &mut self.pages {
+            layout.slots = used;
+            layout.terms = terms;
+            layout.changed.insert(id);
         }
         self.bytes = cost;
         self.dirty = true;
@@ -516,7 +685,10 @@ impl Group {
                 return Err(INVALID);
             }
         }
-        self.bytes = check_rows(&self.rows)?;
+        if self.is_paged() {
+            return self.prepare_paged(store, signer);
+        }
+        self.bytes = check_rows(&self.rows, false)?;
         let index = Index {
             previous: if self.generation_start {
                 None
@@ -600,7 +772,7 @@ impl Group {
         let pending = self.pending.ok_or(INVALID)?;
         let observed = store.confirmed_head(&self.scope().group.hex())?;
         if observed == Some(pending.address()) {
-            let bytes = store.get(&pending.address())?;
+            let bytes = store.get_published(&pending.address())?;
             if crypto::sha256(&bytes)? != pending.head.0 {
                 return Err(INVALID);
             }
@@ -645,7 +817,7 @@ mod tests {
         assert!(encoded.ends_with(suffix.as_bytes()));
         // UTF-8, quote/backslash/slash, five short escapes and two six-byte escapes.
         let cost = EMPTY_ROW_COST + 7 + 5 + 10 + 12;
-        assert_eq!(check_rows(&group.rows)?, cost);
+        assert_eq!(check_rows(&group.rows, false)?, cost);
 
         let mut next = group.read(&store, record.id())?;
         next.set_search(Search::new("e\u{301}"))?;
@@ -655,7 +827,7 @@ mod tests {
         group.rows[0].depths = vec![0, 1];
         let explicit = storage::encode(&group.rows[0])?;
         assert!(explicit.ends_with(br#","depths":[0,1]}"#));
-        assert_eq!(check_rows(&group.rows)?, edited_cost + 15);
+        assert_eq!(check_rows(&group.rows, false)?, edited_cost + 15);
         Ok(())
     }
 

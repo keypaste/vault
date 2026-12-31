@@ -1,15 +1,22 @@
 # Keypaste Vault
 
-The Rust library supports two formats. **Use synthetic data only.** The format tests establish compatibility within the [tested cases](docs/scoped-conformance.md). The implementation still needs [independent security review](SECURITY.md) before use with real secrets.
+The Rust library supports v1, Scoped 3 and a draft of Scoped 4. **Use synthetic data only.** The format tests establish compatibility within the [tested cases](docs/scoped-conformance.md). The implementation still needs [independent security review](SECURITY.md) before use with real secrets.
 
 | Format | What opens together | Rust feature |
 | --- | --- | --- |
+| [Scoped 4 draft](docs/paged-format.md) | Current pages in a selected group, then individual records and their history on demand | `scoped` |
 | [Scoped vault, version 3](docs/scoped-format.md) | A selected group’s encrypted index, then the requested record or file version | `scoped` |
 | [v1 snapshot](FORMAT.md) | One complete file, including retained history and attachments | Default |
 
+## Build this branch
+
+The `scoped` feature uses [Keypaste CBOR](https://github.com/keypaste/cbor#why-this-cbor). Cargo pins the codec to a reviewed commit and fetches it with the other locked dependencies. Run `cargo fetch --locked` once before using the offline commands below. The library also needs libsodium.
+
+[Try Scoped 4](docs/scoped.md#trying-scoped-4) to compare a directly editable [single file](docs/package-format.md) with a directory, test merging after restart and [compare JSON with CBOR](docs/scoped-performance.md).
+
 ## Integrate the scoped engine
 
-Scoped version 3 is the stable wire contract for independently locked groups, signed versions, offline merges and private catalogs. See the [engine guide](docs/scoped.md), [reusable files](vectors/scoped/README.md) and [native interface](docs/scoped.md#native-interface). Existing `scoped-experiment` builds select the same implementation. The formats have separate entry points. Opening a file never migrates it.
+Scoped version 3 is the stable wire contract for independently locked groups, signed versions, offline merges and private catalogs. See the [engine guide](docs/scoped.md), [reusable files](vectors/scoped/README.md) and [native interface](docs/scoped.md#native-interface). Existing `scoped-experiment` builds select the same implementation. The scoped reader detects version 3 or 4 on open. The v1 snapshot reader has a separate entry point. Opening a file never migrates it.
 
 Use a reviewed checkout and a trusted installation of libsodium with X-Wing support. From a sibling Rust project, enable the feature explicitly.
 
@@ -85,7 +92,9 @@ Run the [scoped verification suite](docs/scoped-conformance.md) for the cross-la
 
 The default suite covers the [v1 test vectors](vectors/README.md), an existing [synthetic example](example/Shop.vault), record identity, batch failure, history removal, lookup equivalence, exact restores, interrupted commits and competing editors. Rerun it after changing the decoder, writer, edit rules or persistence protocol. A passing run cannot establish power-loss durability or the safety of an integrating application.
 
-Run `cargo bench --frozen --bench lookup` to compare direct and indexed reads. Include construction time and additional memory when deciding whether to build an index.
+Use [Scoped 3 JSON as the baseline](docs/scoped-performance.md) for the Scoped 4 draft. Run `cargo bench --frozen --features scoped --bench scoped` for encrypted group operations. The comparison also gives commands to isolate encoding and measure bytes written.
+
+The separate `cargo bench --frozen --bench lookup` compares direct and indexed reads within v1. Include construction time and additional memory when deciding whether to build an index.
 
 ## License
 

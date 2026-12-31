@@ -61,6 +61,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "keypaste-cbor"
+version = "0.1.0"
+source = "git+https://github.com/keypaste/cbor?rev=d9422606c380787bf7a4d5a69df91e7639b4fbb0#d9422606c380787bf7a4d5a69df91e7639b4fbb0"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -208,6 +213,7 @@ dependencies = [
  "base64",
  "chrono",
  "flate2",
+ "keypaste-cbor",
  "libc",
  "memmap2",
  "roxmltree",

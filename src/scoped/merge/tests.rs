@@ -340,6 +340,72 @@ fn duplicate(source: &Memory) -> Memory {
 }
 
 #[test]
+fn an_unpublished_page_cannot_complete_a_saved_peer() -> Result<()> {
+    let (key, writers, signer) = keys()?;
+    let source = Memory::default();
+    let mut group = Group::new_paged(key.clone(), writers.clone());
+    let base = group.save(&source, &signer)?;
+    let local = duplicate(&source);
+    insert(&mut group, &source, &signer, "added offline")?;
+    let incoming = group.save(&source, &signer)?;
+    source.reads.borrow_mut().clear();
+    Group::open(&source, key.clone(), writers.clone(), incoming)?;
+    let reads = source.reads.borrow();
+    let [_, page] = reads.as_slice() else {
+        panic!("expected one current page")
+    };
+    let dir = Scratch(std::env::temp_dir().join(format!("pending-{}", crypto::identifier())));
+    platform::create_test_dir(&dir.0);
+    let peer = FileStore::open(&dir.0.join("peer"))?;
+    for (id, packet) in source.objects.borrow().iter() {
+        if id != page {
+            peer.put(id, packet)?;
+        }
+    }
+    peer.compare_exchange(&group.scope().group.hex(), None, &incoming.address())?;
+    peer.put(page, &source.objects.borrow()[page])?;
+    let mut receiver = Group::open(&local, key, writers, base)?;
+    assert_eq!(receiver.merge_saved(&local, base, &peer, incoming), Err(IO));
+    assert!(!receiver.is_dirty());
+    Ok(())
+}
+
+#[test]
+fn same_tip_repairs_a_missing_file_durably_even_after_abandoned_staging() -> Result<()> {
+    let (key, writers, signer) = keys()?;
+    let peer = Memory::default();
+    let mut original = Group::new_paged(key.clone(), writers.clone());
+    let item = insert(&mut original, &peer, &signer, "with file")?;
+    let base = original.save(&peer, &signer)?;
+    let file = original.read(&peer, item.id)?.files()[0].ticket.parts()[0].hex();
+    let dir = Scratch(std::env::temp_dir().join(format!("repair-{}", crypto::identifier())));
+    platform::create_test_dir(&dir.0);
+    let path = dir.0.join("copy");
+    let saved = {
+        let package = FileStore::open(&path)?;
+        for (address, packet) in peer.objects.borrow().iter() {
+            if *address != file {
+                package.put(address, packet)?;
+            }
+        }
+        package.compare_exchange(&key.scope().group.hex(), None, &base.address())?;
+        assert_eq!(package.get(&file), Err(IO));
+        package.put(&file, &peer.get(&file)?)?;
+        assert_eq!(package.get_published(&file), Err(IO));
+        let mut local = Group::open(&package, key.clone(), writers.clone(), base)?;
+        local.merge_saved(&package, base, &peer, base)?;
+        assert!(local.is_dirty());
+        local.save(&package, &signer)?
+    };
+    drop(peer);
+    let package = FileStore::open(&path)?;
+    let local = Group::open(&package, key, writers, saved)?;
+    let record = local.read(&package, item.id)?;
+    assert_eq!(&**local.read_file(&package, &record, item.file)?, b"base");
+    Ok(())
+}
+
+#[test]
 fn equal_tips_must_retain_the_base_record_and_version() -> Result<()> {
     let original = Memory::default();
     let (key, writers, signer) = keys()?;

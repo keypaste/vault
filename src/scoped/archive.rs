@@ -6,6 +6,7 @@ pub(super) struct Pinned<'a> {
     pub store: &'a dyn Store,
     pub group: Id,
     pub pin: Checkpoint,
+    pub allow_staged: bool,
 }
 
 impl Store for Pinned<'_> {
@@ -13,7 +14,11 @@ impl Store for Pinned<'_> {
         true
     }
     fn get(&self, object: &str) -> Result<Vec<u8>> {
-        self.store.get(object)
+        if self.allow_staged {
+            self.store.get(object)
+        } else {
+            self.store.get_published(object)
+        }
     }
     fn head(&self, group: &str) -> Result<Option<String>> {
         if group != self.group.hex() {
@@ -43,6 +48,7 @@ impl<'a> Archive<'a> {
         pin: Checkpoint,
     ) -> Result<Self> {
         let view = Pinned {
+            allow_staged: false,
             store,
             group: key.scope().group,
             pin,
