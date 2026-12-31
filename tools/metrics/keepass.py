@@ -13,7 +13,7 @@ fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scoped_fixtu
 UNLIMITED = -1
 
 
-def _source(rows, prior):
+def _source(rows, prior, identities):
     root = ET.Element("KeePassFile")
     meta = ET.SubElement(root, "Meta")
     # The default ten-version limit would silently discard older passwords on edit.
@@ -21,9 +21,10 @@ def _source(rows, prior):
     ET.SubElement(meta, "HistoryMaxSize").text = str(UNLIMITED)
     group = fixture["group"](ET.SubElement(root, "Root"), 1, "Synthetic")
     entry = fixture["entry"]
-    for number, (title, user, secret) in enumerate(rows, 2):
+    for position, (title, user, secret) in enumerate(rows):
+        number = int(identities[title][0], 16)
         current = entry(group, number, title, user=user, password=secret)
-        if number == 2 and prior:
+        if position == 0 and prior:
             history = ET.SubElement(current, "History")
             start = datetime.strptime(fixture["CREATED"], "%Y-%m-%dT%H:%M:%SZ")
             for index, previous in enumerate(prior):
@@ -61,12 +62,12 @@ def _settings(cli, db, password, env):
                 history_max_items=UNLIMITED, history_max_size=UNLIMITED)
 
 
-def prepare(cli, db, rows, prior, password, env):
+def prepare(cli, db, rows, prior, password, env, identities):
     with tempfile.NamedTemporaryFile(dir=db.parent, suffix=".xml") as source:
-        _source(rows, prior).write(source, encoding="utf-8", xml_declaration=True)
+        _source(rows, prior, identities).write(source, encoding="utf-8", xml_declaration=True)
         source.flush()
         _run(cli, env, "import", "-q", "-p", source.name, db, data=(password + b"\n") * 2)
-    verify(cli, db, rows, prior, password, env)
+    verify(cli, db, rows, prior, password, env, identities)
     return _settings(cli, db, password, env)
 
 
@@ -84,7 +85,7 @@ def _login(node):
                  for key in ("Title", "UserName", "Password"))
 
 
-def verify(cli, db, rows, prior, password, env):
+def verify(cli, db, rows, prior, password, env, identities):
     xml = _run(cli, env, "export", "-q", "-f", "xml", db, data=password + b"\n")
     root = ET.fromstring(xml)
     for key in ("HistoryMaxItems", "HistoryMaxSize"):
@@ -93,12 +94,12 @@ def verify(cli, db, rows, prior, password, env):
     current = {node.findtext("UUID"): node for node in root.findall("Root/Group/Entry")}
     if len(current) != len(rows) or len(root.findall(".//Entry")) != len(rows) + len(prior):
         raise ValueError("Unexpected KeePassXC entry or history count")
-    for number, row in enumerate(rows, 2):
-        uid = fixture["uuid"](number)
+    for position, row in enumerate(rows):
+        uid = fixture["uuid"](int(identities[row[0]][0], 16))
         if uid not in current or _login(current[uid]) != row:
             raise ValueError("KeePassXC current login mismatch")
         history = current[uid].findall("History/Entry")
-        expected = prior if number == 2 else []
+        expected = prior if position == 0 else []
         if len(history) != len(expected):
             raise ValueError("Unexpected KeePassXC history length")
         for node, previous in zip(history, expected):

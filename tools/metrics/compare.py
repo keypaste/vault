@@ -131,9 +131,9 @@ def session(meter, binary, db, env, rows, pin):
             child.wait()
 
 
-def verify(binary, db, env, pin, rows, prior):
+def verify(binary, db, env, pin, rows, prior, identities=None):
     if pin is None:
-        XC["verify"](binary, db, rows, prior, PASSWORD, env)
+        XC["verify"](binary, db, rows, prior, PASSWORD, env, identities)
     else:
         payload = PASSWORD + b"\n" + encode(pin) + encode(dict(rows=rows, prior=prior))
         output, _ = run([binary, "verify", db], env, payload)
@@ -205,7 +205,7 @@ def sample(meter, binary, base, pin, action, env, rows, prior, replacement, iden
                 stats.update(new_packets=added, staging_bytes=db.stat().st_size-before-36*added)
         elif output:
             raise ValueError("unexpected edit output")
-        restored = verify(binary, db, env, pin, [(title, user, replacement), *rows[1:]], prior + [secret])
+        restored = verify(binary, db, env, pin, [(title, user, replacement), *rows[1:]], prior + [secret], identities)
         if pin is not None:
             revision = restored[title][-1].pop()
             if restored != identities or revision in restored[title][-1]:
@@ -225,7 +225,6 @@ def compare(args, work):
     original, paged = json.loads(run([binary, "seed", work], env, payload)[0])
     cli = args.cli.resolve()
     db = work / "reference.kdbx"
-    settings = XC["prepare"](cli, db, rows, prior, PASSWORD, env)
     variants = {"json": (binary, work/"json.vault", original), "cbor": (binary, work/"cbor.vault", paged),
                 "keepassxc": (cli, db, None)}
     if args.baseline:
@@ -237,6 +236,7 @@ def compare(args, work):
             if identities is not None and identities != current:
                 raise ValueError("Scoped inputs disagree on record, field or version IDs")
             identities = current
+    settings = XC["prepare"](cli, db, rows, prior, PASSWORD, env, identities)
     samples = {name: {} for name in variants}
     names = list(variants)
     actions = ["read", "edit", "session", "profile"]
