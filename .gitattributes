@@ -1,4 +1,5 @@
 *.vault binary
+/Cargo.lock text eol=lf
 /vectors/compact/**/*.vlt binary
 /vectors/compact/**/identity.json text eol=lf
 /vectors/scoped/**/*.object binary
