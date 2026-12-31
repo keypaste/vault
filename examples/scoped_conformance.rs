@@ -84,17 +84,26 @@ fn token_info() -> FieldInfo {
     info
 }
 
-fn fresh_store(dir: &Path) -> Result<DirectoryStore> {
+fn private_directory(dir: &Path) -> Result<()> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).map_err(|_| IO)?;
+    builder.create(dir).map_err(|_| IO)
+}
+
+fn fresh_store(dir: &Path) -> Result<DirectoryStore> {
+    private_directory(dir)?;
     let store_dir = dir.join("store");
-    builder.create(&store_dir).map_err(|_| IO)?;
+    private_directory(&store_dir)?;
     DirectoryStore::open(&store_dir)
+}
+
+fn read_identity(dir: &Path) -> Result<Identity> {
+    let bytes = fs::read(dir.join("identity.json")).map_err(|_| IO)?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid_identity")
 }
 
 fn write_identity(dir: &Path, identity: &Identity) -> Result<()> {
@@ -252,6 +261,45 @@ fn check_contents(
     Ok((new, note))
 }
 
+fn login_search(detailed: bool) -> Search {
+    let mut search = Search::new("Café ☕");
+    search.usernames.push(LOGIN_USER.into());
+    if detailed {
+        search.sites.push("example.test".into());
+        search.tags.push("test".into());
+    }
+    search
+}
+
+fn write_compact(dir: &Path, store: &dyn Store, factors: &Factors<'_>) -> Result<()> {
+    let owner = Id::random()?;
+    let vault = Id::random()?;
+    let (mut owned, group) =
+        OwnedVault::create_with_format(store, owner, vault, factors, Format::CompactLogin)?;
+    owned.publish()?;
+    let (signer, mut groups) = owned.unlock(factors, &[group])?;
+    let mut opened = groups.pop().ok_or("missing_group")?;
+    let mut login = Record::new(login_search(true))?;
+    login.set_metadata(Metadata::new(ItemKind::Login))?;
+    login.add_field("UserName", LOGIN_USER.as_bytes())?;
+    let password = login.add_field("Password", LOGIN_PASSWORD)?;
+    login.set_field_info(password, token_info())?;
+    opened.put(&owned, &signer, &login)?;
+
+    // The attachments require a full body while the earlier login stays short.
+    let mut current = opened.read(&owned, login.id())?;
+    opened.attach(&owned, &signer, &mut current, EMPTY_NAME, b"")?;
+    opened.attach(&owned, &signer, &mut current, SAMPLE_NAME, SAMPLE)?;
+    opened.put(&owned, &signer, &current)?;
+    let identity = Identity {
+        owner,
+        vault,
+        group,
+        checkpoint: owned.save(&mut opened, &signer)?,
+    };
+    write_identity(dir, &identity)
+}
+
 fn check_login_body(
     record: &Record,
     user: Id,
@@ -259,16 +307,12 @@ fn check_login_body(
     detailed: bool,
     value: &[u8],
 ) -> Result<()> {
-    let mut search = Search::new("Café ☕");
-    search.usernames.push(LOGIN_USER.into());
     let (metadata, info) = if detailed {
-        search.sites.push("example.test".into());
-        search.tags.push("test".into());
         (Metadata::new(ItemKind::Login), token_info())
     } else {
         (Metadata::default(), FieldInfo::default())
     };
-    if record.search() != &search
+    if record.search() != &login_search(detailed)
         || record.metadata() != &metadata
         || record.names_withheld()
         || !record
@@ -333,6 +377,9 @@ enum Action<'a> {
     Validate,
     Check(&'a [u8]),
     Edit(&'a Path),
+    EditCompact,
+    CheckCompact,
+    CheckCompactBackup,
     Login {
         detailed: bool,
         out: Option<&'a Path>,
@@ -350,9 +397,17 @@ fn read_store(
     action: Action<'_>,
     factors: &Factors<'_>,
 ) -> Result<()> {
-    let bytes = fs::read(dir.join("identity.json")).map_err(|_| IO)?;
-    let mut identity: Identity = serde_json::from_slice(&bytes).map_err(|_| "invalid_identity")?;
-    let vault = OwnedVault::open(store, identity.owner, identity.vault, identity.checkpoint)?;
+    inspect(dir, read_identity(dir)?, store, action, factors)
+}
+
+fn inspect(
+    dir: &Path,
+    mut identity: Identity,
+    store: &dyn Store,
+    action: Action<'_>,
+    factors: &Factors<'_>,
+) -> Result<()> {
+    let mut vault = OwnedVault::open(store, identity.owner, identity.vault, identity.checkpoint)?;
     let mut selected = vec![identity.group];
     selected.extend(
         vault
@@ -375,6 +430,23 @@ fn read_store(
         return Err("expected_one_group");
     };
     let writer = identity.checkpoint.writer();
+    if matches!(
+        action,
+        Action::EditCompact | Action::CheckCompact | Action::CheckCompactBackup
+    ) {
+        let edited = matches!(action, Action::CheckCompact);
+        let (mut current, password) = check_login(&vault, group, writer, true, edited)?;
+        if vault.format() != Format::CompactLogin || current.attachments().count() != 2 {
+            return Err("unexpected_compact_fixture");
+        }
+        if matches!(action, Action::EditCompact) {
+            current.set_value(password, EDITED_PASSWORD)?;
+            group.put(&vault, &signer, &current)?;
+            identity.checkpoint = vault.save(group, &signer)?;
+            write_identity(dir, &identity)?;
+        }
+        return Ok(());
+    }
     let (mut current, field) = match action {
         Action::Login { detailed, out } => {
             check_login(&vault, group, writer, detailed, out.is_none())?
@@ -479,6 +551,59 @@ fn run() -> Result<()> {
         [action, dir, out] if action == "edit" => {
             read(Path::new(dir), Action::Edit(Path::new(out)), &factors)
         }
+        [action, kind, dir]
+            if matches!(
+                action.to_str(),
+                Some("write-compact" | "edit-compact" | "check-compact")
+            ) =>
+        {
+            let dir = Path::new(dir);
+            let create = action == "write-compact";
+            let store: Box<dyn Store> = match kind.to_str() {
+                Some("directory") if create => Box::new(fresh_store(dir)?),
+                Some("directory") => Box::new(DirectoryStore::open(&dir.join("store"))?),
+                Some("file") => {
+                    if create {
+                        private_directory(dir)?;
+                    }
+                    Box::new(FileStore::open(&dir.join("store.vlt"))?)
+                }
+                _ => return Err("invalid_store_kind"),
+            };
+            if create {
+                write_compact(dir, store.as_ref(), &factors)
+            } else {
+                let action = if action == "edit-compact" {
+                    Action::EditCompact
+                } else {
+                    Action::CheckCompact
+                };
+                read_store(dir, store.as_ref(), action, &factors)
+            }
+        }
+        [action, source, dir]
+            if action == "check-directory-backup" || action == "check-file-backup" =>
+        {
+            let source = Path::new(source);
+            let dir = Path::new(dir);
+            let sender = read_identity(source)?;
+            let namespace = sender.vault.hex();
+            let directory;
+            let backup = if action == "check-directory-backup" {
+                directory = DirectoryStore::open(&dir.join("store"))?;
+                directory.backup(&namespace)?
+            } else {
+                FileStore::open_backup(&dir.join("store.vlt"), &namespace)?
+            }
+            .ok_or("missing_backup")?;
+            inspect(
+                source,
+                sender,
+                &backup,
+                Action::CheckCompactBackup,
+                &factors,
+            )
+        }
         [action, dir, out]
             if matches!(
                 action.to_str(),
@@ -507,7 +632,7 @@ fn run() -> Result<()> {
             }
         }
         _ => Err(
-            "usage: scoped_conformance platform | edit-v1 IN OUT | check-v1 FILE | write|check DIR [MASK] | write-multipart|check-multipart|transfer|validate DIR | edit|edit-simple-login|edit-detailed-login|edit-simple-package|edit-detailed-package IN OUT",
+            "usage: scoped_conformance platform | edit-v1 IN OUT | check-v1 FILE | write|check DIR [MASK] | write-multipart|check-multipart|transfer|validate DIR | write-compact|edit-compact|check-compact directory|file DIR | check-directory-backup|check-file-backup SENDER EDITED | edit|edit-simple-login|edit-detailed-login|edit-simple-package|edit-detailed-package IN OUT",
         ),
     }
 }

@@ -54,17 +54,24 @@ def ticket(value, writers=None):
         + "5840" + proof["signature"])
 
 
-def read_ticket(data):
-    # Short and full records use one and two bytes respectively for the length argument.
-    width = {0x18: "B", 0x19: "H"}.get(data[35])
-    require(width, "unexpected ticket length argument")
-    layout = Struct(">2x16sx16sx" + width + "2x32s2x72s3x32s2x64s")
+FILE_TICKET = Struct(">2x16sx16sBx2x32s2x72s3x32s2x64s")
+
+
+def read_ticket(data, *, file=False):
+    if file:
+        layout = FILE_TICKET
+    else:
+        # Short and full records use one and two bytes respectively for the length argument.
+        width = {0x18: "B", 0x19: "H"}.get(data[35])
+        require(width, "unexpected ticket length argument")
+        layout = Struct(">2x16sx16sx" + width + "2x32s2x72s3x32s2x64s")
     record, version, length, part, wrapped, writer, signature = layout.unpack_from(data)
-    d = dict(kind="record", id=record.hex(), version=version.hex(), length=length,
+    d = dict(kind="file" if file else "record", id=record.hex(), version=version.hex(), length=length,
              parts=[part.hex()])
     proof = {"ed25519-v1": dict(writer=writer.hex(), signature=signature.hex())}
     result = dict(descriptor=d, wrapped=wrapped.hex(), proof=proof)
-    require(ticket(result) == data[:layout.size], "unexpected record ticket encoding")
+    encode = file_ticket if file else ticket
+    require(encode(result) == data[:layout.size], "unexpected ticket encoding")
     return result
 
 
@@ -107,6 +114,9 @@ class Fixture:
     def write(self, source):
         ref["write"](source, profile=self)
 
+    def history_aad(self, group, record_id):
+        return group.prefix(self.history_context) + record_id + pack(">I", 0)
+
     def pages(self, group, key, index, put, draw):
         def store(aad, body):
             return bytes.fromhex(put(ref["seal"](key, aad, self.frame(body), draw(24))))
@@ -115,8 +125,8 @@ class Fixture:
         self.versions = row["history"] + [row["current"]]
         self.record_id = bytes.fromhex(row["current"]["descriptor"]["id"])
         self.operation = bytes.fromhex(index["operation"])
-        self.aad = group.prefix(self.history_context) + self.record_id + pack(">I", 0)
-        history = store(self.aad, history_page(row["history"], self.indexed_writers))
+        history = store(self.history_aad(group, self.record_id),
+                        history_page(row["history"], self.indexed_writers))
         page = store(group.prefix(self.current_context),
                      current_page(row["current"], 1, history, self.search))
         return root(group, self.operation, page, None)
@@ -138,7 +148,20 @@ class Fixture:
         pin, key, wrappers = catalog(head)
         require(wrappers == enrollment, "edit changed credentials")
 
-        packet = get(store, pin)
+        operation, current, history = self.read_pages(
+            group, key, lambda address: get(store, address), pin, prior, 2)
+        require(operation != self.operation, "reused operation")
+        require(history == history_page(self.versions, self.indexed_writers),
+                "wrong order, writer encoding or retained tickets")
+
+        versions = self.versions + [current]
+        require(len({t["descriptor"]["version"] for t in versions}) == 3, "duplicate version")
+        require(all(bytes.fromhex(t["descriptor"]["id"]) == self.record_id for t in versions),
+                "changed record ID")
+        self.verify_records(group, store, key, versions)
+
+    def read_pages(self, group, key, load, pin, prior, count):
+        packet = load(pin)
         tag = self.update_header
         require(packet.startswith(tag), "unexpected root header")
         aad = group.prefix(3) + tag
@@ -148,23 +171,15 @@ class Fixture:
         # An ordinary edit has one 69-byte parent and a null second parent.
         operation = body[72:88]
         page = body[-32:]
-        require(len(operation) == 16 and any(operation) and operation != self.operation,
-                "missing or reused operation")
+        require(len(operation) == 16 and any(operation), "missing operation")
         require(body == root(group, operation, page, prior), "wrong root or parent")
-        data = unseal(key, group.prefix(self.current_context), get(store, page.hex()))
+        data = unseal(key, group.prefix(self.current_context), load(page.hex()))
         data = self.expand(data, 8 * ref["MIB"] - 40)
         current = read_ticket(data[2:])
-        require(data == current_page(current, 2, data[-32:], self.search), "wrong current page")
-        history = unseal(key, self.aad, get(store, data[-32:].hex()))
-        history = self.expand(history, 2 + 64 * 256)
-        require(history == history_page(self.versions, self.indexed_writers),
-                "wrong order, writer encoding or retained tickets")
-
-        versions = self.versions + [current]
-        require(len({t["descriptor"]["version"] for t in versions}) == 3, "duplicate version")
-        require(all(bytes.fromhex(t["descriptor"]["id"]) == self.record_id for t in versions),
-                "changed record ID")
-        self.verify_records(group, store, key, versions)
+        require(data == current_page(current, count, data[-32:], self.search), "wrong current page")
+        record_id = bytes.fromhex(current["descriptor"]["id"])
+        history = unseal(key, self.history_aad(group, record_id), load(data[-32:].hex()))
+        return operation, current, self.expand(history, 2 + 64 * 256)
 
     def verify_records(self, group, store, key, versions):
         old, middle, latest = [ref["open_record"](group, store, key, t) for t in versions]
@@ -403,9 +418,15 @@ def package(source):
     """Encode a first publication with no predecessor, directly from the fixture packets."""
     group, head = ref["read_identity"](source)
     store = source / "store"
-    objects = sorted((bytes.fromhex(p.stem), get(store, p.stem)) for p in store.glob("*.object"))
+    objects = {bytes.fromhex(p.stem): get(store, p.stem) for p in store.glob("*.object")}
+    return encode_package(group.vault, bytes.fromhex(head), objects)
+
+
+def encode_package(namespace, head, packets, backup=None):
+    objects = sorted(packets.items())
+    previous = bytes(33) if backup is None else b"\x01" + backup
     rows = b"".join(pack(">32sI", address, len(data)) for address, data in objects)
-    directory = pack(">I", len(objects)) + group.vault + bytes.fromhex(head) + bytes(33) + rows
+    directory = pack(">I", len(objects)) + namespace + head + previous + rows
     return (b"VLTPKG\x01\x01" + digest(directory) + directory
             + b"".join(data for _, data in objects))
 
