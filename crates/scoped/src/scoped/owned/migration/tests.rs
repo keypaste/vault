@@ -185,14 +185,26 @@ fn a_compact_copy_preserves_long_history_and_unresolved_alternatives() -> Result
     );
     let conflict = new.conflicts(&fresh)?.pop().unwrap();
     assert_eq!(conflict.revisions.len(), 2);
+    let chosen = changed[&tips[0].0];
     for (tip, value) in tips {
         let id = changed[&tip];
         assert!(conflict.revisions.contains(&id));
         assert_eq!(new.read_version(&fresh, record, id)?.value(field)?, &value);
     }
-    new.resolve_conflict(&fresh, &signer, &conflict, conflict.revisions[0])?;
-    fresh.save(new, &signer)?;
-    assert_eq!(new.check_all(&fresh, |_| {})?.revisions, history.len() + 3);
+    let resolved = new.resolve_conflict(&fresh, &signer, &conflict, chosen)?;
+    let saved = fresh.save(new, &signer)?;
+    drop((fresh, groups, signer));
+
+    let reopened = OwnedVault::open(&dest, owner, vault, saved)?;
+    let (_, groups) = reopened.unlock(&factors, &[id])?;
+    let group = &groups[0];
+    assert_eq!(group.current(&reopened, record)?, resolved);
+    assert_eq!(group.read(&reopened, record)?.value(field)?, b"A");
+    let mut expected: Vec<_> = history.iter().map(|v| changed[v]).collect();
+    expected.extend(conflict.revisions);
+    assert_eq!(group.history(&reopened, record)?, expected);
+    let report = group.check_all(&reopened, |issue| panic!("{}", issue.reason))?;
+    assert_eq!((report.issues, report.revisions), (0, expected.len() + 1));
     Ok(())
 }
 

@@ -281,3 +281,25 @@ fn enforce_the_actual_encoded_body_limit() -> Result<()> {
     assert_eq!(encode(FULL, &row).err(), Some(UNSUPPORTED));
     Ok(())
 }
+
+#[test]
+fn both_short_forms_apply_the_limit_to_the_complete_record() -> Result<()> {
+    for kind in [ItemKind::Unclassified, ItemKind::Login] {
+        let mut row = login()?;
+        row.set_metadata(Metadata::new(kind))?;
+        let password = row.fields().nth(1).unwrap().0;
+        // Both this probe and the boundary value use a four-byte length.
+        row.set_value(password, &vec![0; 65536])?;
+        let overhead = encode(COMPACT, &row)?.len() - row.value(password)?.len();
+        row.set_value(password, &vec![0x81; LIMIT - overhead])?;
+        let bytes = encode(COMPACT, &row)?;
+        assert_eq!(bytes.len(), LIMIT);
+        assert_eq!(bytes[1], u8::from(kind == ItemKind::Login));
+        assert!(read_compact(&bytes, row.id())?.contents() == row.contents());
+        drop(bytes);
+        row.set_value(password, &vec![0; LIMIT - overhead + 1])?;
+        assert_eq!(check_size(COMPACT, &row), Err(UNSUPPORTED));
+        assert_eq!(encode(COMPACT, &row).err(), Some(UNSUPPORTED));
+    }
+    Ok(())
+}
