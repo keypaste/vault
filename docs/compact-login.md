@@ -1,6 +1,6 @@
 # Scoped CBOR candidate
 
-**Local review candidate. Use synthetic data only.** `CompactLogin` is the complete storage profile for all record kinds. Each saved version has its own key and Ed25519 signature. A login can omit values that a reader can reconstruct exactly. Other records use the full CBOR layout. The [size study](size-lab.md) compares the costs of keeping those guarantees.
+**Review candidate. Use synthetic data only.** `CompactLogin` is the complete storage profile for all record kinds. Each saved version has its own key and Ed25519 signature. A login can omit values that a reader can reconstruct exactly. Other records use the full CBOR layout. The [size study](size-lab.md) compares the costs of keeping those guarantees.
 
 The byte contract below is fixed for this review. It uses the existing identifiers and [MIT license](../LICENSE). A change that reinterprets valid bytes needs a different authenticated identifier. This decision leaves Scoped 3 stable, preserves existing defaults and makes no production assurance. The [review brief](candidate-review.md) identifies the operations checked and the work still needed.
 

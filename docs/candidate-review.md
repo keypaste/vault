@@ -1,6 +1,6 @@
 # Review the scoped CBOR candidate
 
-**Review status.** The [CompactLogin byte contract](compact-login.md) and [two encrypted examples](../vectors/compact/README.md) define the local candidate. The existing profile identifiers, stable Scoped 3 readers and default constructors stay in place. Use invented data. An independent production assessment is still required.
+**Review status.** The [CompactLogin byte contract](compact-login.md) and [two encrypted examples](../vectors/compact/README.md) define the candidate. The existing profile identifiers, stable Scoped 3 readers and default constructors stay in place. Use invented data. An independent production assessment is still required.
 
 ## What to review
 
@@ -14,6 +14,10 @@ The engine stores records, references, signatures, retained history and encrypte
 | Who signed an earlier version? | [Full renewal](scoped.md#keeping-writer-evidence) exposes original and replacement tickets. The earlier archive can identify the original writer. | The host binds each pair to confirmed checkpoints. A signature covers one ticket. A selective rotation can omit earlier content. |
 | How much survives a smaller copy? | [Package measurements](package-format.md#measuring-and-reducing-growth) compare a current copy with a copy retaining merge ancestry. | Both retain all reachable record versions. Only the second carries the selected earlier base. Neither replaces the source or keeps its predecessor slot. |
 | Can a native host edit the same stores? | The [C and .NET probes](native-candidate.md) open one password-protected group in a file or directory and recheck field identity. | Both call the Rust implementation. Migration, merge, rotation and history management still require Rust. |
+
+## Check a desktop build
+
+Use the [platform matrix](scoped-conformance.md#platform-coverage) to match the release build to the source revision. Check both publishing and receiving jobs. Require the separate Linux [storage exhaustion test](scoped-conformance.md#recovery) as well as the ordinary workspace suite. Each sender supplies a new file and a directory. The other five desktops must read, edit and reopen each copy.
 
 ## Repeat the local checks
 

@@ -1,8 +1,8 @@
-# Verifying Scoped version 3
+# Verifying Scoped 3 and the CBOR candidate
 
 A stable [wire format](scoped-format.md) gives another author a fixed target for reading and writing a vault. A compatible reader can rely on the same packet identifiers, byte rules and meanings. A change that would reinterpret valid stored data needs a different identifier. The Rust API, native interface and host integration have their own lifetimes. **Use synthetic data pending independent security review.**
 
-For the draft profiles, see [checking the paged drafts](#checking-the-paged-drafts). The platform matrix below describes version 3. A successful build of that version provides no platform guarantee for a later draft.
+The desktop suite checks Scoped 3 and the [CompactLogin candidate](candidate-review.md) on the same build. The [paged checks](#checking-the-paged-drafts) also cover earlier drafts. Match the profile, platform and commit to the result you need. A successful run of Scoped 3 alone gives no evidence for a later draft.
 
 ## What to check
 
@@ -55,7 +55,7 @@ For each short login form, Python writes an empty password and then a binary pas
 
 Two more samples start with a short login. Adding two attachments requires a full record. The field IDs, labels, values and metadata stay the same. Rust edits the password, then reopens the copy and checks all three revisions. Python verifies the exact bytes of the original short login, both full revisions and both files. A separate Rust process validates each edited copy. Rust also rejects a signed sample whose index and record disagree on the username.
 
-These exchanges cover one group and one writer. Run them locally when changing a paged layout. The hosted version 3 exchange does not run these two Python draft checks.
+These exchanges cover one group and one writer. The hosted workflow runs the Python exchange on each desktop. Linux x86-64 also runs the schema check in a temporary environment with a pinned wheel. A schema check cannot validate signatures, key handling or relationships between packets.
 
 For a cross-version check, add `--earlier /path/to/previous/scoped_conformance` to the paged Python command. Supply a trusted binary that supports both earlier paged profiles and predates Scoped 5. Each binary must open the other's edits in both earlier formats. That binary must refuse Scoped 5 and CompactLogin. Add `--scoped5 /path/to/scoped5/scoped_conformance` for a reader built after Scoped 5 and before CompactLogin. This pair must exchange Scoped 5 edits in both directions. The older binary must refuse CompactLogin. Refusal must leave every source byte unchanged.
 
@@ -67,17 +67,23 @@ The Rust tests check the same fixed bytes, reject mixed profiles and invalid ref
 
 ### Platform coverage
 
-Run the workflow manually for the commit under review or push the test branch listed in the workflow. Require a successful job for each target you claim. A missing or skipped job gives no evidence for that target.
+Run the workflow manually on the branch under review. Set `desktop_only` to true for six native builds and six receiving jobs. The full run also requests emulation, mobile linkage and FreeBSD compilation. Check the actual commit and each job result. A missing or skipped job gives no evidence for that target.
+
+Each desktop records its OS, temporary filesystem, Rust toolchain, Python version, SDK versions, lockfile digest and the version and digest of the library loaded by Python. The [environment check](../.github/scripts/desktop-environment.py) compares that library with Linux loader output, macOS install names or Windows DLL locations for the Rust reader and the native bridge. These checks describe the test setup. They cannot establish what a deployed host loads.
 
 | Job | Targets | What a passing run demonstrates |
 | --- | --- | --- |
 | Native | Ubuntu 24.04 and macOS 15 on x86-64 and ARM64, Windows Server 2025 on x86-64 and Windows 11 on ARM64 | The desktop suite above runs on each architecture. The runner, Python process and Rust binary must agree on the architecture. |
-| Receive | Each native desktop reads files from the other five | Thirty directed exchanges of both formats across operating systems and processors |
+| Receive | Each native desktop reads files from the other five | Thirty directed exchanges of v1, Scoped 3 and both CompactLogin stores |
 | Emulate | Linux i686 and ARMv7 at 32 bits, RISC-V 64 and big-endian s390x at 64 bits | QEMU executes the target Rust binaries and libsodium. The v1 vector and host tests run. The guest opens the fixed Scoped 3 sample, creates a vault and edits it. Host Python verifies the results. The Linux kernel and filesystem belong to the host. |
 | Link | Android ARM64, ARMv7, x86-64 and x86 at API 24. iOS ARM64 device and ARM64 and x86-64 simulator targets | The target library links with libsodium and exports `vlt_open`. No application or device runs. |
 | Compile | FreeBSD x86-64, ARM64 and i686 | The Rust library with `scoped` builds. Native linkage and runtime behavior remain untested. |
 
-The [desktop exchange](../tools/check_portability.py) uploads only invented files for one day. Each sender replaces a binary attachment in the [v1 vector](../vectors/README.md) and creates a fresh Scoped 3 vault. Each recipient restores the earlier v1 attachment in memory and edits a copy of the Scoped 3 vault. Python verifies the new revision, both earlier revisions, files and backup address. A fresh Rust process reopens the backup with the sender's original checkpoint. Test identities travel alongside the examples solely for this check. An application must protect its accepted checkpoints separately.
+The [desktop exchange](../tools/check_portability.py) uploads invented files with one day of retention. Test identities travel alongside the examples solely for this check. An application must protect its accepted checkpoints separately.
+
+- Each sender replaces a binary attachment in the [v1 vector](../vectors/README.md). The recipient restores the earlier attachment in memory.
+- Each sender creates a fresh Scoped 3 vault. The recipient edits a copy. Python checks the new revision, both earlier revisions, files and backup address. Rust reopens the backup with the sender's original checkpoint.
+- Each sender creates a CompactLogin directory and a single file. A detailed short login becomes a full record when the sender adds an empty attachment and a binary attachment. The recipient edits a disposable copy of each store. Python checks the IDs, signatures, packet digests, retained history, search terms and file bytes. For single files, Python also reconstructs and compares every package byte before and after the edit. Separate Rust processes reopen the saved vault and its predecessor. The predecessor must open with the sender's original checkpoint.
 
 ### Testing another implementation
 
@@ -96,10 +102,20 @@ Success exits zero with empty standard error. For this adapter, failure exits on
 
 ## Recovery
 
-The [interruption tests](../crates/scoped/src/scoped/crash.rs) stop a child writer at each of 42 points during a save and six points during a password change across two groups. Each operation has an uninterrupted control. Unix uses SIGKILL. Windows exits without running Rust destructors. The parent reopens the published state and backup against the expected checkpoints. For rotation it checks the group generations, which password works, retained revisions and file bytes. A separate reader opens a portable copy after removal of the source store.
+The [interruption tests](../crates/scoped/src/scoped/crash.rs) stop a child writer at selected [publication steps](../crates/scoped/src/scoped/crash/restart.rs). Unix uses SIGKILL. Windows exits without running Rust destructors. Each operation also runs once without interruption to check the complete order of steps.
 
-The [directory tests](../crates/scoped/src/scoped/owned/reliability.rs) inject write refusals, read errors and short reads at the store interface. They check that the original stays usable and the same edit can be retried. A lost reply before or after publication must block another save until the engine confirms which exact checkpoint is on disk.
+| Profile and store | Stops during an edit | Stops during a password change across two groups |
+| --- | ---: | ---: |
+| Scoped 3 directory | 42 | 6 |
+| CompactLogin directory | 10 | 6 |
+| CompactLogin file | 12 | 6 |
 
-Two editors also stage competing changes to the same field and file. Only one may publish. After both sessions close, the test reconstructs the refused proposal in an isolated store from its independently retained checkpoint and the still-present encrypted objects. The merge must report both revisions and preserve them after explicit resolution. This depends on retaining the journal, common base and staged objects. The engine does not automatically save or recover discarded drafts.
+The parent checks the published vault and its predecessor against separately retained checkpoints. It checks group generations, which password works, retained revisions and file bytes. A package must stay byte-identical until replacement. A separate reader opens a portable copy after removal of the original store.
 
-These tests cover process interruption on the tested local filesystems. They cannot simulate power loss or an actual full disk, prove hardware flush behavior, verify a real hardware token or establish the safety of an application's protected checkpoint storage. The reversing hardware callback is a public test double. See [review before deployment](../SECURITY.md#review-before-deployment) for the remaining work.
+The [store tests](../crates/scoped/src/scoped/owned/reliability.rs) inject write refusals, read errors and short reads in both CompactLogin stores and a Scoped 3 directory. A refused edit must remain retryable. A lost reply before or after publication must block another save until the engine confirms which checkpoint is on disk. A successful ordinary read cannot substitute for confirmation.
+
+In each directory profile, two editors also stage competing changes to the same field and file. Only one may publish. After both sessions close, the test reconstructs the refused proposal in an isolated store from its independently retained checkpoint and the still-present encrypted objects. The merge must report both revisions and preserve them after explicit resolution. This depends on retaining the journal, common base and staged objects. The engine does not automatically recover discarded drafts.
+
+Linux x86-64 runs the [capacity test](../tests/limited_space.rs) explicitly on a disposable 1 MiB memory-backed filesystem. The ordinary workspace run skips this test. The dedicated job step requires a real out-of-space error. It checks interrupted attachment uploads, a refused publication, the prior checkpoint and its backup, then a retry in both stores. A separate directory case fills the last page with the first backup and checks that the original head still opens.
+
+These tests cover process interruption and specified storage errors. They cannot establish power-loss durability, disk-controller behavior or the safety of a deployed application's journal. The hardware callback is a public test double. See [review before deployment](../SECURITY.md#review-before-deployment) for the remaining checks.
