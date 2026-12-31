@@ -288,7 +288,8 @@ impl Store for Interrupted {
 #[test]
 fn failed_staging_and_lost_replies_preserve_a_single_recoverable_pin() -> Result<()> {
     check_interruption(Format::Scoped3)?;
-    check_interruption(Format::Scoped5)
+    check_interruption(Format::Scoped5)?;
+    check_interruption(Format::CompactLogin)
 }
 
 fn check_interruption(format: Format) -> Result<()> {

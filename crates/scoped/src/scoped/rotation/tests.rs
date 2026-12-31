@@ -19,10 +19,10 @@ struct Sample {
     deleted: Id,
 }
 
-fn sample() -> Result<Sample> {
+fn sample(format: Format) -> Result<Sample> {
     let store = Memory::default();
     let (key, writers, publisher) = keys()?;
-    let mut group = Group::new(key.clone(), writers.clone());
+    let mut group = Group::with_format(key.clone(), writers.clone(), format);
     let mut row = Record::new(Search::new("Synthetic item"))?;
     let id = row.id();
     let field = row.add_field("Earlier name", b"prior")?;
@@ -61,7 +61,7 @@ fn sample() -> Result<Sample> {
 
 #[test]
 fn present_only_releases_no_older_revision_and_no_old_key_opens_a_successor() -> Result<()> {
-    let s = sample()?;
+    let s = sample(Format::Scoped3)?;
     let old_ticket = s.group.entry(s.id)?.current.clone();
     let old_file = s.group.read(&s.store, s.id)?.files()[0].ticket.clone();
     let old_record_key = s.key.version_key(&old_ticket)?;
@@ -165,8 +165,13 @@ fn present_only_releases_no_older_revision_and_no_old_key_opens_a_successor() ->
 
 #[test]
 fn an_intentional_history_grant_names_exact_records_and_optional_file_versions() -> Result<()> {
+    check_history_grant(Format::Scoped3)?;
+    check_history_grant(Format::CompactLogin)
+}
+
+fn check_history_grant(format: Format) -> Result<()> {
     for include_file in [false, true] {
-        let s = sample()?;
+        let s = sample(format)?;
         let file = s.group.read_version(&s.store, s.id, s.first)?.files()[0]
             .ticket
             .version();
@@ -207,6 +212,7 @@ fn an_intentional_history_grant_names_exact_records_and_optional_file_versions()
             s.writers,
             pin,
         )?;
+        assert_eq!(group.format(), format);
         let history = group.history(&s.store, s.id)?;
         assert_eq!(history.len(), 1);
         let copy = group.read_version(&s.store, s.id, history[0])?;
@@ -289,7 +295,7 @@ fn selected_history_restore_requires_current_ownership_of_active_external_ids() 
 
 #[test]
 fn rewrapping_a_shared_grant_expressly_leaves_the_previous_group_key_usable() -> Result<()> {
-    let mut s = sample()?;
+    let mut s = sample(Format::Scoped3)?;
     let scope = s.key.scope();
     let (before, _) = PersonalKey::create(scope.owner, scope.vault, &Factors::password(b"first"))?;
     let (after, _) = PersonalKey::create(scope.owner, scope.vault, &Factors::password(b"second"))?;
