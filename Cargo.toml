@@ -53,6 +53,16 @@ required-features = ["scoped"]
 name = "paged_cost"
 required-features = ["scoped"]
 
+[[example]]
+name = "scoped_metrics"
+path = "tools/metrics/vault.rs"
+required-features = ["scoped"]
+
+[[example]]
+name = "scoped_allocations"
+path = "tools/metrics/allocations.rs"
+required-features = ["scoped"]
+
 [workspace]
 members = ["bindings/c"]
 default-members = ["."]
