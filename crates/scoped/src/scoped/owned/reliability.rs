@@ -1,7 +1,10 @@
-//! Exercise complete edits through the private catalog and the directory store.
+//! Exercise complete edits through the private catalog and both persistent stores.
 use super::*;
 use crate::{
-    scoped::{CONFLICT, DirectoryStore, Prepared, Record, Search, testing::Memory},
+    scoped::{
+        CONFLICT, Prepared, Record, Search,
+        testing::{LocalTarget, Memory, TestDisk},
+    },
     test_dir,
 };
 use std::{
@@ -36,6 +39,7 @@ struct Edit {
 }
 
 struct Fixture {
+    target: LocalTarget,
     dir: Scratch,
     scope: Scope,
     record: Id,
@@ -47,14 +51,22 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Result<Self> {
+    fn new(target: LocalTarget) -> Result<Self> {
         let owner = Id::random()?;
         let vault = Id::random()?;
         let path = std::env::temp_dir().join(format!("vault-edit-{}", vault.hex()));
         test_dir::create_test_dir(&path);
         let dir = Scratch(path);
-        let disk = DirectoryStore::open(&dir.0)?;
-        let (mut root, group) = OwnedVault::create(&disk, owner, vault, &factors())?;
+        let path = dir.0.join("vault");
+        target.prepare(&path);
+        let disk = target.open(&path)?;
+        let (mut root, group) = OwnedVault::create_with_format(
+            disk.as_ref(),
+            owner,
+            vault,
+            &factors(),
+            target.format(),
+        )?;
         let empty = root.publish()?;
         let (writer, mut groups) = root.unlock(&factors(), &[group])?;
         let mut row = Record::new(Search::new("sample"))?;
@@ -70,6 +82,7 @@ impl Fixture {
         let original = groups[0].put(&root, &writer, &row)?;
         let base = root.save(&mut groups[0], &writer)?;
         Ok(Self {
+            target,
             dir,
             scope: groups[0].scope(),
             record,
@@ -81,8 +94,8 @@ impl Fixture {
         })
     }
 
-    fn disk(&self) -> Result<DirectoryStore> {
-        DirectoryStore::open(&self.dir.0)
+    fn disk(&self) -> Result<Box<dyn TestDisk>> {
+        self.target.open(&self.dir.0.join("vault"))
     }
 
     fn open<'a>(&self, store: &'a dyn Store, pin: Checkpoint) -> Result<OwnedVault<'a>> {
@@ -92,10 +105,6 @@ impl Fixture {
     fn unlock(&self, root: &OwnedVault<'_>) -> Result<(SigningKey, Group)> {
         let (writer, mut groups) = root.unlock(&factors(), &[self.scope.group])?;
         Ok((writer, groups.pop().unwrap()))
-    }
-
-    fn backup<'a>(&self, disk: &'a DirectoryStore) -> Result<crate::scoped::Backup<'a>> {
-        disk.backup(&self.scope.vault.hex())?.ok_or(IO)
     }
 
     fn check_version(
@@ -122,6 +131,7 @@ impl Fixture {
         value: &[u8],
     ) -> Result<()> {
         let root = self.open(store, pin)?;
+        assert_eq!(root.format(), self.target.format());
         let (_, group) = self.unlock(&root)?;
         assert_eq!(group.current(&root, self.record)?, revision);
         let history = group.history(&root, self.record)?;
@@ -139,14 +149,14 @@ impl Fixture {
         let proposed = Cell::new(None);
         let journal = |pair: Prepared| {
             assert_eq!(pair.base, Some(self.base));
-            assert_eq!(pair.observed(&disk)?, pair.base);
+            assert_eq!(pair.observed(disk.as_ref())?, pair.base);
             assert!(proposed.replace(Some(pair)).is_none());
             // Both editors must finish staging before either can publish.
             ready.send(()).unwrap();
             peer.recv().unwrap();
             Ok(())
         };
-        let mut root = self.open(&disk, self.base)?;
+        let mut root = self.open(disk.as_ref(), self.base)?;
         root.journal(&journal);
         let (writer, mut group) = self.unlock(&root)?;
         let before = group.checkpoint();
@@ -182,7 +192,14 @@ impl Fixture {
 
 #[test]
 fn competing_editors_preserve_the_refused_draft_for_explicit_merge() -> Result<()> {
-    let src = Fixture::new()?;
+    for target in [LocalTarget::Scoped3, LocalTarget::CompactDirectory] {
+        race(target)?;
+    }
+    Ok(())
+}
+
+fn race(target: LocalTarget) -> Result<()> {
+    let src = Fixture::new(target)?;
     let (send_left, left) = mpsc::channel();
     let (send_right, right) = mpsc::channel();
     let (a, b) = std::thread::scope(|scope| {
@@ -198,15 +215,18 @@ fn competing_editors_preserve_the_refused_draft_for_explicit_merge() -> Result<(
     };
     let disk = src.disk()?;
     let saved = winner.proposal.candidate;
-    assert_eq!(winner.proposal.observed(&disk)?, Some(saved));
-    assert_eq!(refused.proposal.observed(&disk), Err(COMMIT_UNCERTAIN));
-    src.check_saved(&disk, saved, winner.revision, winner.value)?;
-    let backup = src.backup(&disk)?;
+    assert_eq!(winner.proposal.observed(disk.as_ref())?, Some(saved));
+    assert_eq!(
+        refused.proposal.observed(disk.as_ref()),
+        Err(COMMIT_UNCERTAIN)
+    );
+    src.check_saved(disk.as_ref(), saved, winner.revision, winner.value)?;
+    let backup = disk.predecessor(src.scope.vault)?;
     src.check_saved(&backup, src.base, src.original, b"original")?;
-    let mut current = src.open(&disk, saved)?;
+    let mut current = src.open(disk.as_ref(), saved)?;
     // Both editor sessions are gone. Only the independently retained proposal selects the draft.
     let copy = Memory::default();
-    for entry in fs::read_dir(&src.dir.0).unwrap() {
+    for entry in fs::read_dir(src.dir.0.join("vault")).unwrap() {
         let name = entry.unwrap().file_name();
         if let Some(id) = name.to_str().unwrap().strip_suffix(".object") {
             copy.put(id, &disk.get(id)?)?;
@@ -217,7 +237,7 @@ fn competing_editors_preserve_the_refused_draft_for_explicit_merge() -> Result<(
     src.check_saved(&copy, other, refused.revision, refused.value)?;
     let peer = src.open(&copy, other)?;
     let merged = current.merge_saved(&factors(), src.base, &peer)?;
-    let mut root = src.open(&disk, merged.checkpoint)?;
+    let mut root = src.open(disk.as_ref(), merged.checkpoint)?;
     let (writer, mut group) = src.unlock(&root)?;
     assert_eq!(group.current(&root, src.record), Err(CONFLICT));
     let conflicts = group.conflicts(&root)?;
@@ -232,7 +252,7 @@ fn competing_editors_preserve_the_refused_draft_for_explicit_merge() -> Result<(
     let choice = group.resolve_conflict(&root, &writer, &conflicts[0], refused.revision)?;
     let resolved = root.save(&mut group, &writer)?;
     let disk = src.disk()?;
-    let root = src.open(&disk, resolved)?;
+    let root = src.open(disk.as_ref(), resolved)?;
     let (_, group) = src.unlock(&root)?;
     assert_eq!(group.current(&root, src.record)?, choice);
     assert_eq!(
@@ -261,21 +281,25 @@ enum PublicationFailure {
 }
 
 struct Interrupted {
-    disk: DirectoryStore,
+    disk: Box<dyn TestDisk>,
+    prefix: &'static [u8; 8],
     next: Cell<Option<Failure>>,
     catalog_only: Cell<bool>,
     readback: RefCell<Option<(String, Failure)>>,
     publication: Cell<Option<PublicationFailure>>,
+    confirmation_unavailable: Cell<bool>,
 }
 
 impl Interrupted {
-    fn new(disk: DirectoryStore) -> Self {
+    fn new(disk: Box<dyn TestDisk>, format: Format) -> Self {
         Self {
+            prefix: format.catalog(),
             disk,
             next: Cell::default(),
             catalog_only: Cell::default(),
             readback: RefCell::default(),
             publication: Cell::default(),
+            confirmation_unavailable: Cell::default(),
         }
     }
 
@@ -294,6 +318,10 @@ impl Interrupted {
 }
 
 impl Store for Interrupted {
+    fn get_published(&self, id: &str) -> Result<Vec<u8>> {
+        self.disk.get_published(id)
+    }
+
     fn get(&self, id: &str) -> Result<Vec<u8>> {
         let mut bytes = self.disk.get(id)?;
         if let Some((_, failure)) = self
@@ -313,7 +341,7 @@ impl Store for Interrupted {
     }
 
     fn put(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        if (!self.catalog_only.get() || bytes.starts_with(PREFIX))
+        if (!self.catalog_only.get() || bytes.starts_with(self.prefix))
             && let Some(failure) = self.next.take()
         {
             if matches!(failure, Failure::Write) {
@@ -329,6 +357,9 @@ impl Store for Interrupted {
     }
 
     fn confirmed_head(&self, id: &str) -> Result<Option<String>> {
+        if self.confirmation_unavailable.get() {
+            return Err(IO);
+        }
         self.disk.confirmed_head(id)
     }
 
@@ -347,8 +378,19 @@ impl Store for Interrupted {
 
 #[test]
 fn failed_writes_and_readbacks_leave_the_same_edit_retryable() -> Result<()> {
-    let src = Fixture::new()?;
-    let store = Interrupted::new(src.disk()?);
+    for target in [
+        LocalTarget::Scoped3,
+        LocalTarget::CompactDirectory,
+        LocalTarget::CompactFile,
+    ] {
+        check_retry(target)?;
+    }
+    Ok(())
+}
+
+fn check_retry(target: LocalTarget) -> Result<()> {
+    let src = Fixture::new(target)?;
+    let store = Interrupted::new(src.disk()?, target.format());
     let prepared = Cell::new(None);
     let journal = |pair: Prepared| {
         assert_eq!(pair.base, Some(src.base));
@@ -384,28 +426,47 @@ fn failed_writes_and_readbacks_leave_the_same_edit_retryable() -> Result<()> {
     store.publication.set(Some(PublicationFailure::Refused));
     assert_eq!(root.save(&mut group, &writer), Err(IO));
     let disk = src.disk()?;
-    assert_eq!(prepared.get().unwrap().observed(&disk)?, Some(src.base));
+    assert_eq!(
+        prepared.get().unwrap().observed(disk.as_ref())?,
+        Some(src.base)
+    );
     assert_eq!(root.checkpoint(), Some(src.base));
     assert_eq!(root.pending(), None);
     assert_eq!(group.checkpoint(), before);
     assert!(group.is_dirty());
     src.check_version(&root, &group, revision, b"new")?;
-    src.check_saved(&disk, src.base, src.original, b"original")?;
-    src.open(&src.backup(&disk)?, src.empty)?;
+    src.check_saved(disk.as_ref(), src.base, src.original, b"original")?;
+    src.open(&disk.predecessor(src.scope.vault)?, src.empty)?;
 
     let saved = root.save(&mut group, &writer)?;
     assert!(!group.is_dirty());
     assert_eq!(root.checkpoint(), Some(saved));
     let disk = src.disk()?;
     assert_eq!(prepared.get().unwrap().candidate, saved);
-    src.check_saved(&disk, saved, revision, b"new")?;
-    src.check_saved(&src.backup(&disk)?, src.base, src.original, b"original")
+    src.check_saved(disk.as_ref(), saved, revision, b"new")?;
+    src.check_saved(
+        &disk.predecessor(src.scope.vault)?,
+        src.base,
+        src.original,
+        b"original",
+    )
 }
 
 #[test]
 fn lost_save_reply_requires_checking_the_published_checkpoint() -> Result<()> {
-    let src = Fixture::new()?;
-    let store = Interrupted::new(src.disk()?);
+    for target in [
+        LocalTarget::Scoped3,
+        LocalTarget::CompactDirectory,
+        LocalTarget::CompactFile,
+    ] {
+        check_reply(target)?;
+    }
+    Ok(())
+}
+
+fn check_reply(target: LocalTarget) -> Result<()> {
+    let src = Fixture::new(target)?;
+    let store = Interrupted::new(src.disk()?, target.format());
     let prepared = Cell::new(None);
     let journal = |pair: Prepared| {
         prepared.set(Some(pair));
@@ -426,28 +487,39 @@ fn lost_save_reply_requires_checking_the_published_checkpoint() -> Result<()> {
         store.publication.set(Some(failure));
         assert_eq!(root.save(&mut group, &writer), Err(COMMIT_UNCERTAIN));
         let proposal = prepared.take().unwrap();
+        // An ordinary head read may succeed while durable confirmation is unavailable.
+        store.confirmation_unavailable.set(true);
+        assert!(store.head(&src.scope.vault.hex())?.is_some());
+        assert_eq!(proposal.observed(&store), Err(IO));
+        assert_eq!(root.resolve(), Err(IO));
         assert_eq!(root.checkpoint(), Some(src.base));
         assert_eq!(root.pending(), Some(proposal.candidate));
         assert_eq!(root.save(&mut group, &writer), Err(COMMIT_UNCERTAIN));
         assert!(prepared.get().is_none());
+        store.confirmation_unavailable.set(false);
         let disk = src.disk()?;
         let expected = if committed {
             proposal.candidate
         } else {
             src.base
         };
-        assert_eq!(proposal.observed(&disk)?, Some(expected));
+        assert_eq!(proposal.observed(disk.as_ref())?, Some(expected));
         assert_eq!(root.resolve()?, committed);
         assert_eq!(root.pending(), None);
         assert_eq!(root.checkpoint(), Some(expected));
         if committed {
             assert_eq!(root.save(&mut group, &writer), Err(STALE));
-            src.check_saved(&disk, expected, revision, b"edited")?;
-            src.check_saved(&src.backup(&disk)?, src.base, src.original, b"original")?;
+            src.check_saved(disk.as_ref(), expected, revision, b"edited")?;
+            src.check_saved(
+                &disk.predecessor(src.scope.vault)?,
+                src.base,
+                src.original,
+                b"original",
+            )?;
         } else {
             assert!(group.is_dirty());
-            src.check_saved(&disk, expected, src.original, b"original")?;
-            src.open(&src.backup(&disk)?, src.empty)?;
+            src.check_saved(disk.as_ref(), expected, src.original, b"original")?;
+            src.open(&disk.predecessor(src.scope.vault)?, src.empty)?;
         }
     }
     Ok(())

@@ -1,20 +1,20 @@
 //! Test-only stopping points for child writers that skip Rust destructors.
-use std::cell::Cell;
+use std::{cell::Cell, collections::VecDeque};
 pub(crate) const EXIT_CODE: i32 = 73;
 
 thread_local! {
     static LABEL: Cell<Option<&'static str>> = const { Cell::new(None) };
-    static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+    static REMAINING: Cell<Option<VecDeque<&'static str>>> = const { Cell::new(None) };
 }
 
 pub(crate) fn stop_at(label: &'static str) {
     LABEL.set(Some(label));
 }
-pub(crate) fn stop_after(count: usize) {
-    REMAINING.set(Some(count));
+pub(crate) fn stop_after(points: &[&'static str]) {
+    REMAINING.set(Some(points.iter().copied().collect()));
 }
 pub(crate) fn remaining() -> Option<usize> {
-    REMAINING.take()
+    REMAINING.take().map(|points| points.len())
 }
 
 #[cfg(unix)]
@@ -33,11 +33,12 @@ fn interrupt(_: &str) -> ! {
 }
 
 pub(crate) fn hit(point: &str) {
-    if let Some(n) = REMAINING.get() {
-        if n == 1 {
+    if let Some(mut expected) = REMAINING.take() {
+        assert_eq!(expected.pop_front(), Some(point), "unexpected writer hook");
+        if expected.is_empty() {
             interrupt(point);
         }
-        REMAINING.set(Some(n - 1));
+        REMAINING.set(Some(expected));
     }
     if LABEL.get() == Some(point) {
         std::process::exit(EXIT_CODE);

@@ -1,5 +1,7 @@
-//! Synthetic byte examples and a volatile store with an observable read set.
-use super::Store;
+//! Synthetic examples and store fixtures shared by scoped tests.
+use super::{Backup, DirectoryStore, FileStore, Format, Store};
+use crate::test_dir;
+use std::path::Path;
 use std::{cell::RefCell, collections::HashMap};
 use vault_base::STALE;
 use vault_base::{INVALID, IO, Result, crypto};
@@ -56,4 +58,49 @@ pub(super) fn keys() -> Result<(GroupKey, Writers, SigningKey)> {
         Writers::new(1, vec![signer.writer()])?,
         signer,
     ))
+}
+
+pub(super) trait TestDisk: Store {
+    fn predecessor(&self, vault: Id) -> Result<Backup<'_>>;
+}
+
+impl TestDisk for DirectoryStore {
+    fn predecessor(&self, vault: Id) -> Result<Backup<'_>> {
+        self.backup(&vault.hex())?.ok_or(IO)
+    }
+}
+
+impl TestDisk for FileStore {
+    fn predecessor(&self, vault: Id) -> Result<Backup<'_>> {
+        self.backup(&vault.hex())?.ok_or(IO)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalTarget {
+    Scoped3,
+    CompactDirectory,
+    CompactFile,
+}
+
+impl LocalTarget {
+    pub(super) fn format(self) -> Format {
+        match self {
+            Self::Scoped3 => Format::Scoped3,
+            Self::CompactDirectory | Self::CompactFile => Format::CompactLogin,
+        }
+    }
+
+    pub(super) fn open(self, path: &Path) -> Result<Box<dyn TestDisk>> {
+        match self {
+            Self::CompactFile => Ok(Box::new(FileStore::open(path)?)),
+            _ => Ok(Box::new(DirectoryStore::open(path)?)),
+        }
+    }
+
+    pub(super) fn prepare(self, path: &Path) {
+        if self != Self::CompactFile {
+            test_dir::create_test_dir(path);
+        }
+    }
 }

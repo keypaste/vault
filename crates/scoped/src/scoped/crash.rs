@@ -1,20 +1,13 @@
 //! Terminate a real child writer between syscalls. Nothing in this module is present in a library build.
+use super::testing::LocalTarget as Target;
 use super::{
-    Checkpoint, DirectoryStore, Factors, Group, Id, OwnedVault, Prepared, Record, Search,
-    SigningKey, Store,
+    Checkpoint, Factors, Format, Group, Id, OwnedVault, Prepared, Record, Search, SigningKey, Store,
 };
-use crate::{
-    interruption::{self, hit},
-    test_dir,
-};
-#[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use crate::interruption::{self, hit};
+use std::{fs, path::Path};
 use vault_base::{IO, Result};
+
+mod restart;
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 enum Operation {
@@ -25,11 +18,45 @@ enum Operation {
 const VALUES: [[&str; 2]; 2] = [["original", "changed"], ["second before", "second after"]];
 
 #[derive(serde::Serialize, serde::Deserialize)]
+struct Login {
+    record: Id,
+    username: Id,
+    password: Id,
+}
+
+impl Login {
+    // The site changes the simple login to the detailed form while the file stays on a full record.
+    fn search(edited: bool) -> Search {
+        let mut search = Search::new("login");
+        search.usernames.push("reader".into());
+        if edited {
+            search.sites.push("login.example".into());
+        }
+        search
+    }
+
+    fn verify(&self, root: &OwnedVault<'_>, group: &Group, values: &[&str]) -> Result<()> {
+        let mut versions = group.history(root, self.record)?;
+        versions.push(group.current(root, self.record)?);
+        assert_eq!(versions.len(), values.len());
+        for (i, (version, expected)) in versions.into_iter().zip(values).enumerate() {
+            let row = group.read_version(root, self.record, version)?;
+            assert_eq!(row.value(self.username)?, b"reader");
+            assert_eq!(row.value(self.password)?, expected.as_bytes());
+            assert!(row.search() == &Self::search(i != 0));
+        }
+        assert_eq!(group.search(root, "reader")?, [self.record]);
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Item {
     group: Id,
     record: Id,
     field: Id,
     file: Id,
+    login: Option<Login>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -42,12 +69,6 @@ struct Fixture {
     old: Checkpoint,
 }
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
 fn factors() -> Factors<'static> {
     Factors::password(b"Invented for the process restart test")
 }
@@ -72,13 +93,20 @@ fn edit(
     row.set_search(Search::new(value))?;
     group.replace_file(root, writer, &mut row, item.file, &attachment(value))?;
     group.put(root, writer, &row)?;
+    if let Some(login) = &item.login {
+        let mut row = group.read(root, login.record)?;
+        row.set_value(login.password, value.as_bytes())?;
+        row.set_search(Login::search(true))?;
+        group.put(root, writer, &row)?;
+    }
     root.save(group, writer)
 }
 
-fn fixture(store: &dyn Store, operation: Operation) -> Result<Fixture> {
+fn fixture(store: &dyn Store, operation: Operation, format: Format) -> Result<Fixture> {
     let owner = Id::random()?;
     let vault = Id::random()?;
-    let (mut root, group) = OwnedVault::create(store, owner, vault, &factors())?;
+    let (mut root, group) =
+        OwnedVault::create_with_format(store, owner, vault, &factors(), format)?;
     let mut previous = root.publish()?;
     let mut ids = vec![group];
     if operation == Operation::ChangePassword {
@@ -87,12 +115,25 @@ fn fixture(store: &dyn Store, operation: Operation) -> Result<Fixture> {
     let (writer, groups) = root.unlock(&factors(), &ids)?;
     let mut items = Vec::new();
     for (mut group, [before, after]) in groups.into_iter().zip(VALUES) {
+        let login = if format == Format::CompactLogin {
+            let mut row = Record::new(Login::search(false))?;
+            let login = Login {
+                record: row.id(),
+                username: row.add_field("UserName", b"reader")?,
+                password: row.add_field("Password", before.as_bytes())?,
+            };
+            group.put(&root, &writer, &row)?;
+            Some(login)
+        } else {
+            None
+        };
         let mut row = Record::new(Search::new(before))?;
         let item = Item {
             group: group.scope().group,
             record: row.id(),
             field: row.add_field("value", before.as_bytes())?,
             file: group.attach(&root, &writer, &mut row, "file", &attachment(before))?,
+            login,
         };
         group.put(&root, &writer, &row)?;
         let saved = root.save(&mut group, &writer)?;
@@ -113,9 +154,8 @@ fn fixture(store: &dyn Store, operation: Operation) -> Result<Fixture> {
     })
 }
 
-fn child(path: &Path, at: usize) -> Result<()> {
+fn child(store: &dyn Store, path: &Path, points: &[&'static str]) -> Result<()> {
     let src: Fixture = serde_json::from_slice(&fs::read(path.join("fixture")).unwrap()).unwrap();
-    let store = DirectoryStore::open(&path.join("vault"))?;
     let journal = |prepared: Prepared| {
         let final_path = path.join("proposal");
         let bytes = serde_json::to_vec(&prepared).unwrap();
@@ -133,9 +173,9 @@ fn child(path: &Path, at: usize) -> Result<()> {
         hit("saved proposal");
         Ok(())
     };
-    let mut root = OwnedVault::open(&store, src.owner, src.vault, src.old)?;
+    let mut root = OwnedVault::open(store, src.owner, src.vault, src.old)?;
     root.journal(&journal);
-    interruption::stop_after(at);
+    interruption::stop_after(points);
     let saved = match src.operation {
         Operation::Save => {
             let item = &src.items[0];
@@ -152,8 +192,9 @@ fn child(path: &Path, at: usize) -> Result<()> {
     Ok(())
 }
 
-fn verify(s: &dyn Store, src: &Fixture, pin: Checkpoint) -> Result<()> {
+fn verify(s: &dyn Store, src: &Fixture, pin: Checkpoint, format: Format) -> Result<()> {
     let root = OwnedVault::open(s, src.owner, src.vault, pin)?;
+    assert_eq!(root.format(), format);
     let ids: Vec<_> = src.items.iter().map(|item| item.group).collect();
     assert_eq!(root.groups().count(), ids.len());
     let rotated =
@@ -170,6 +211,8 @@ fn verify(s: &dyn Store, src: &Fixture, pin: Checkpoint) -> Result<()> {
     assert_eq!(writer.writer(), pin.writer());
     assert_eq!(groups.len(), ids.len());
     for (i, (group, item)) in groups.iter().zip(&src.items).enumerate() {
+        assert_eq!(group.format(), format);
+        assert_eq!(group.checkpoint().unwrap().writer(), pin.writer());
         assert_eq!(group.scope().group, item.group);
         assert_eq!(group.scope().generation, if rotated { 2 } else { 1 });
         let count = match src.operation {
@@ -202,6 +245,9 @@ fn verify(s: &dyn Store, src: &Fixture, pin: Checkpoint) -> Result<()> {
         assert_eq!(group.search(&root, current)?, vec![item.record]);
         let row = group.read(&root, item.record)?;
         check(&row, current)?;
+        if let Some(login) = &item.login {
+            login.verify(&root, group, &VALUES[i][..count])?;
+        }
         if s.historical() {
             assert_eq!(
                 group.with_value(
@@ -214,10 +260,11 @@ fn verify(s: &dyn Store, src: &Fixture, pin: Checkpoint) -> Result<()> {
                 Err(vault_base::STALE)
             );
         }
+        let records = if format == Format::CompactLogin { 2 } else { 1 };
         let checked = group.check_all(&root, |issue| panic!("{issue:?}"))?;
         assert_eq!(
             (checked.records, checked.revisions, checked.files),
-            (1, count, count)
+            (records, records * count, count)
         );
     }
     Ok(())
@@ -225,7 +272,7 @@ fn verify(s: &dyn Store, src: &Fixture, pin: Checkpoint) -> Result<()> {
 
 #[test]
 fn whole_save_survives_each_process_termination() -> Result<()> {
-    restarts(
+    Target::Scoped3.restarts(
         "scoped::crash::whole_save_survives_each_process_termination",
         Operation::Save,
     )
@@ -233,153 +280,56 @@ fn whole_save_survives_each_process_termination() -> Result<()> {
 
 #[test]
 fn password_change_survives_process_termination_across_groups() -> Result<()> {
-    restarts(
+    Target::Scoped3.restarts(
         "scoped::crash::password_change_survives_process_termination_across_groups",
         Operation::ChangePassword,
     )
 }
 
-fn restarts(test: &str, operation: Operation) -> Result<()> {
-    // Replacement precedes directory sync on Unix and destination readback on Windows.
-    const STEPS: usize = 6;
-    // A password change stages two files, two records and one index per group.
-    const STAGED_GROUP: usize = 5 * STEPS;
-    let catalog = match operation {
-        Operation::Save => 4 * STEPS,
-        Operation::ChangePassword => 2 * STAGED_GROUP + STEPS,
-    };
-    let journal = catalog + STEPS - 1;
-    let backup = journal + STEPS;
-    let head = backup + STEPS;
-    let control = head + 2;
-    let directory = |id: Id| std::env::temp_dir().join(format!("save-{}", id.hex()));
-    if let Ok(writer) = std::env::var("VAULT_TEST_WRITER") {
-        let at: usize = std::env::var("VAULT_TEST_BOUNDARY")
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!((1..=control).contains(&at));
-        return child(&directory(Id::parse(&writer)?).join(at.to_string()), at);
-    }
-    let id = Id::random()?;
-    let dir = Scratch(directory(id));
-    test_dir::create_test_dir(&dir.0);
-    let original = dir.0.join("original");
-    test_dir::create_test_dir(&original);
-    // The save covers each hook. For rotation, stop during group renewal and at publication boundaries.
-    let cuts: Vec<_> = match operation {
-        Operation::Save => (1..control).collect(),
-        Operation::ChangePassword => vec![STAGED_GROUP, catalog, journal, backup, head, head + 1],
-    };
-    let src = fixture(&DirectoryStore::open(&original)?, operation)?;
-    for boundary in cuts.into_iter().chain([control]) {
-        let trial = dir.0.join(boundary.to_string());
-        let path = trial.join("vault");
-        test_dir::create_test_dir(&trial);
-        test_dir::create_test_dir(&path);
-        fs::write(trial.join("fixture"), serde_json::to_vec(&src).unwrap()).unwrap();
-        for entry in fs::read_dir(&original).unwrap() {
-            let entry = entry.unwrap();
-            fs::copy(entry.path(), path.join(entry.file_name())).unwrap();
-        }
-        let run = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--test-threads=1"])
-            .env("VAULT_TEST_WRITER", id.hex())
-            .env("VAULT_TEST_BOUNDARY", boundary.to_string())
-            .output()
-            .unwrap();
-        if boundary < control {
-            #[cfg(unix)]
-            assert_eq!(
-                run.status.signal(),
-                Some(libc::SIGKILL),
-                "cut {boundary}: {run:?}"
-            );
-            #[cfg(windows)]
-            assert_eq!(
-                run.status.code(),
-                Some(interruption::EXIT_CODE),
-                "cut {boundary}: {run:?}"
-            );
-        } else {
-            assert!(run.status.success(), "{run:?}");
-            assert!(String::from_utf8_lossy(&run.stdout).contains("1 passed"));
-        }
+#[test]
+fn compact_directory_edit_survives_process_termination() -> Result<()> {
+    Target::CompactDirectory.restarts(
+        "scoped::crash::compact_directory_edit_survives_process_termination",
+        Operation::Save,
+    )
+}
 
-        let store = DirectoryStore::open(&path)?;
-        let proposal = trial.join("proposal");
-        let published = proposal.try_exists().unwrap();
-        assert_eq!(published, boundary >= journal, "cut {boundary}");
-        let pin = if published {
-            let prepared: Prepared = serde_json::from_slice(&fs::read(proposal).unwrap()).unwrap();
-            assert_eq!(
-                (prepared.namespace, prepared.base),
-                (src.vault, Some(src.old))
-            );
-            assert!(![src.previous, src.old].contains(&prepared.candidate));
-            assert_eq!(
-                prepared.candidate.writer() != src.old.writer(),
-                src.operation == Operation::ChangePassword
-            );
-            store.get(&prepared.candidate.address())?;
-            let (expected, stale) = if boundary < head {
-                (src.old, prepared.candidate)
-            } else {
-                (prepared.candidate, src.old)
-            };
-            assert_eq!(prepared.observed(&store)?, Some(expected), "cut {boundary}");
-            assert_eq!(
-                OwnedVault::open(&store, src.owner, src.vault, stale).err(),
-                Some(vault_base::STALE)
-            );
-            expected
-        } else {
-            src.old
-        };
-        verify(&store, &src, pin)?;
-        let previous = if boundary >= backup {
-            src.old
-        } else {
-            src.previous
-        };
-        let backup = store.backup(&src.vault.hex())?.ok_or(IO)?;
-        verify(&backup, &src, previous)?;
-        fs::remove_dir_all(&trial).unwrap();
-    }
-    Ok(())
+#[test]
+fn compact_file_edit_survives_process_termination() -> Result<()> {
+    Target::CompactFile.restarts(
+        "scoped::crash::compact_file_edit_survives_process_termination",
+        Operation::Save,
+    )
+}
+
+#[test]
+fn compact_directory_password_change_survives_process_termination_across_groups() -> Result<()> {
+    Target::CompactDirectory.restarts(
+        "scoped::crash::compact_directory_password_change_survives_process_termination_across_groups",
+        Operation::ChangePassword,
+    )
+}
+
+#[test]
+fn compact_file_password_change_survives_process_termination_across_groups() -> Result<()> {
+    Target::CompactFile.restarts(
+        "scoped::crash::compact_file_password_change_survives_process_termination_across_groups",
+        Operation::ChangePassword,
+    )
 }
 
 #[test]
 fn portable_root_opens_in_a_clean_reader_process() -> Result<()> {
-    if let Some(path) = std::env::var_os("VAULT_TEST_CLEAN_COPY") {
-        let path = PathBuf::from(path);
-        let src: Fixture = serde_json::from_slice(&fs::read(path.join("ids")).unwrap()).unwrap();
-        let imported = DirectoryStore::open(&path.join("destination"))?;
-        assert!(imported.get(&src.previous.address()).is_err());
-        return verify(&imported, &src, src.old);
-    }
-    let dir = Scratch(std::env::temp_dir().join(format!("copy-{}", Id::random()?.hex())));
-    test_dir::create_test_dir(&dir.0);
-    let destination = dir.0.join("destination");
-    test_dir::create_test_dir(&destination);
-    {
-        let source = super::testing::Memory::default();
-        let src = fixture(&source, Operation::Save)?;
-        let root = OwnedVault::open(&source, src.owner, src.vault, src.old)?;
-        let imported = DirectoryStore::open(&destination)?;
-        assert_eq!(root.copy_to(&imported, &factors())?, src.old);
-        fs::write(dir.0.join("ids"), serde_json::to_vec(&src).unwrap()).unwrap();
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "scoped::crash::portable_root_opens_in_a_clean_reader_process",
-            "--test-threads=1",
-        ])
-        .env("VAULT_TEST_CLEAN_COPY", &dir.0)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-    Ok(())
+    Target::Scoped3.portable("scoped::crash::portable_root_opens_in_a_clean_reader_process")
+}
+
+#[test]
+fn compact_directory_copy_opens_in_a_clean_reader_process() -> Result<()> {
+    Target::CompactDirectory
+        .portable("scoped::crash::compact_directory_copy_opens_in_a_clean_reader_process")
+}
+
+#[test]
+fn compact_file_copy_opens_in_a_clean_reader_process() -> Result<()> {
+    Target::CompactFile.portable("scoped::crash::compact_file_copy_opens_in_a_clean_reader_process")
 }
