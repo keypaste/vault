@@ -18,6 +18,16 @@ Opening a package through this bridge checks every packet’s digest. Saving an 
 
 Refresh rejects missing or trashed targets, conflicting revisions, references and stale handles. It exposes no historical views. A caller that needs an older version must use the Rust history API.
 
+## Save a literal edit
+
+`vlt_edit` replaces one field's bytes. It clears that field's supplier and supply time even if the replacement bytes are identical. Search terms are declared separately. Changing `UserName` leaves the previous search username in place, so a lookup by the new value can miss the record. Use the Rust API to change the field and its search terms together.
+
+Serialize writers and pass a journal callback to every `vlt_save`. A clean save returns the current pin without invoking the callback. For an edit, persist the base and candidate pins together in one atomic operation in protected storage separate from the vault. Return zero only after that operation succeeds. A refusal returns `VLT_JOURNAL` and leaves the edit ready to retry.
+
+On `VLT_UNCERTAIN`, keep both journaled pins and call `vlt_lock`. Reopen the same store and group against the retained pins. Only accept a pin that reopens successfully. The base means the old revision remains current. The candidate means the edit was published. If neither opens, keep the journal and investigate before writing again.
+
 ## Check the bridge
 
-Run `python3 -I -B bindings/c/tests/check.py` from the repository root with cached Rust dependencies, a C11 compiler and .NET 10. The [fixture](../bindings/c/tests/support/fixture.rs) makes a [CompactLogin](compact-login.md) directory and copies the same saved catalog to a package. The [C probe](../bindings/c/tests/probe.c) checks field identity and refusal cases. The [.NET probe](../bindings/c/tests/dotnet/Program.cs) tests a declined journal, retry, stale handles and reopening. Its journal is a test file. These checks cannot establish how a deployed host protects checkpoints or enforces permissions.
+Run `python3 -I -B bindings/c/tests/check.py` from the repository root with cached Rust dependencies, a C11 compiler and .NET 10. The [fixture](../bindings/c/tests/support/fixture.rs) makes a [CompactLogin](compact-login.md) directory and copies the same saved catalog to a package. The [C probe](../bindings/c/tests/probe.c) checks field identity and refusal cases. The [.NET probe](../bindings/c/tests/dotnet/Program.cs) checks clean saves, a declined journal, retry and stale handles. After reopening, it checks a saved selection and its original password bytes in the other group. The runner checks the saved catalog prefix, predecessor and retained packets in both stores.
+
+Run `cargo test --frozen -p vault-ffi --lib` for the [recovery check](../bindings/c/src/state/recovery.rs). It simulates a lost reply before and after publication in each store and checks the reopened revision and its history. The synthetic journals and simulated failures cannot establish power-loss durability or how a deployed host protects checkpoints and enforces permissions.

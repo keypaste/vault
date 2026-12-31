@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +12,17 @@ import tempfile
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[2]
+inventory = runpy.run_path(str(ROOT / "tools/metrics/stores.py"))["inventory"]
+
+
+def check_publication(store, original, prefix):
+    before, base, _ = original
+    packets = {}
+    after, head, backup = inventory(store, capture=packets)
+    if backup != base or not before.items() <= after.items():
+        raise ValueError(f"{store} lost a predecessor or an immutable packet")
+    if head in before or not packets[head].startswith(prefix):
+        raise ValueError(f"{store} did not publish a new catalog with prefix {prefix!r}")
 
 
 def build_native(release):
@@ -88,17 +100,19 @@ def main():
         if os.name == "posix":
             previous.chmod(0o700)
             (previous / "store").chmod(0o700)
-        for fixture, mode in ((current, ""), (previous, ""), (draft, ""),
-                              (compact, "d"), (compact, "f")):
+        scoped3 = b"VLTOWN\x01\x01"
+        scoped5 = b"VLTOWN\x05\x01"
+        login = b"VLTOWN\x85\x01"
+        for fixture, mode, prefix in ((current, "", scoped3), (previous, "", scoped3),
+                                      (draft, "", scoped5), (compact, "d", login),
+                                      (compact, "f", login)):
             store = fixture / ("store.vlt" if mode == "f" else "store")
             options = [mode] if mode else []
             print(f"Testing {store.relative_to(work)} with {library}", flush=True)
+            original = inventory(store)
             subprocess.run([probe, store, *options], cwd=fixture, check=True)
             subprocess.run(["dotnet", managed, fixture, library, *options], cwd=fixture, check=True)
-        head, = (draft / "store").glob("*.head")
-        saved = head.parent / (head.read_text() + ".object")
-        if not saved.read_bytes().startswith(b"VLTOWN\x05\x01"):
-            raise ValueError("native edit changed the Scoped 5 catalog format")
+            check_publication(store, original, prefix)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ static class Probe
         byte[] path = System.Text.Encoding.UTF8.GetBytes(store);
         byte[] scope = File.ReadAllBytes(Path.Combine(args[0], "scope.bin"));
         Require(scope.Length == ScopeSize, "Invalid fixture scope length.");
+        byte[] otherScope = compact ? File.ReadAllBytes(Path.Combine(args[0], "other.bin")) : [];
+        Require(!compact || otherScope.Length == ScopeSize, "Invalid second group scope length.");
         string journal = Path.Combine(args[0], package ? "file-journal.bin" : "journal.bin");
 
         ReadOnlySpan<byte> password = "synthetic password"u8;
@@ -39,17 +41,24 @@ static class Probe
         }
         Open(path, scope, "wrong"u8, Auth, package);
         ulong handle = Open(path, scope, password, Ok, package);
-        ulong observer = compact ? Open(path, scope, password, Ok, package) : 0;
+        ulong observer = compact ? Open(path, otherScope, password, Ok, package) : 0;
         var selection = new byte[SelectionSize];
+        var other = new byte[SelectionSize];
         var draft = new byte[SelectionSize];
         var pin = new byte[PinSize];
         ReadOnlySpan<byte> original = [65, 0, 66, 255];
         ReadOnlySpan<byte> replacement = [0, 255, 67, 0, 68];
         try
         {
-            byte[] term = "Demo login"u8.ToArray();
-            byte[] label = "Password"u8.ToArray();
-            Status(vlt_find(handle, term, (uint)term.Length, label, (uint)label.Length, selection), Ok, "find");
+            bool called = false;
+            JournalCallback refuse = (_, _, _) => { called = true; return 1; };
+            Status(vlt_save(handle, refuse, 0, pin), Ok, "clean save");
+            Require(!called, "A clean save invoked the journal.");
+            Require(pin.AsSpan().SequenceEqual(scope.AsSpan(ScopeSize - PinSize)), "Clean save changed the pin.");
+
+            Find(handle, "Demo login"u8, selection);
+            if (observer != 0)
+                Find(observer, "Separate login"u8, other);
             Read(handle, selection, Small, 3, original);
             Read(handle, selection, Ok, original.Length, original);
 
@@ -57,9 +66,9 @@ static class Probe
             Status(vlt_edit(handle, selection, edit, (uint)edit.Length, draft), Ok, "edit");
             CheckCleared(edit, "edit input");
 
-            bool called = false;
-            Status(vlt_save(handle, (_, _, _) => { called = true; return 1; }, 0, pin), Journal, "cancel save");
+            Status(vlt_save(handle, refuse, 0, pin), Journal, "cancel save");
             Require(called, "The refusing journal callback did not run.");
+            CheckCleared(pin, "refused save pin");
             Read(handle, draft, Dirty, replacement.Length);
             Refresh(handle, selection, Dirty);
 
@@ -67,7 +76,7 @@ static class Probe
             Read(handle, selection, Stale, original.Length);
             Refresh(handle, selection, Ok, draft);
             if (observer != 0)
-                Refresh(observer, selection, Stale);
+                Refresh(observer, other, Stale);
         }
         finally
         {
@@ -93,6 +102,19 @@ static class Probe
         finally
         {
             Status(vlt_lock(reopened), Ok, "lock reopened store");
+        }
+        if (compact)
+        {
+            pin.CopyTo(otherScope, ScopeSize - PinSize);
+            ulong unchanged = Open(path, otherScope, password, Ok, package);
+            try
+            {
+                Read(unchanged, other, Ok, original.Length, original);
+            }
+            finally
+            {
+                Status(vlt_lock(unchanged), Ok, "lock unchanged group");
+            }
         }
         Console.WriteLine("Synthetic .NET ABI probe passed.");
 
@@ -131,6 +153,12 @@ static class Probe
         Status(result, expected, "open");
         Require((handle != 0) == (expected == Ok), "Unexpected handle after open.");
         return handle;
+    }
+
+    static void Find(ulong handle, ReadOnlySpan<byte> term, byte[] selection)
+    {
+        byte[] label = "Password"u8.ToArray();
+        Status(vlt_find(handle, term.ToArray(), (uint)term.Length, label, (uint)label.Length, selection), Ok, "find");
     }
 
     static void Refresh(ulong handle, byte[] saved, int expected, ReadOnlySpan<byte> selection = default)
@@ -205,7 +233,7 @@ static class Probe
         uint valueLength, [Out] byte[] draft);
 
     [DllImport(Library, CallingConvention = Cdecl)]
-    static extern int vlt_save(ulong handle, JournalCallback retain, nint context, [Out] byte[] pin);
+    static extern int vlt_save(ulong handle, JournalCallback retain, nint context, [In, Out] byte[] pin);
 
     [DllImport(Library, CallingConvention = Cdecl)]
     static extern int vlt_lock(ulong handle);

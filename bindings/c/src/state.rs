@@ -1,4 +1,7 @@
 //! Per-handle state never exposes a raw Rust pointer or a decrypted group.
+#[cfg(test)]
+mod recovery;
+
 use std::{
     collections::BTreeMap,
     path::Path,

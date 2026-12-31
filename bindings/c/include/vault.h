@@ -59,12 +59,14 @@ int32_t vlt_refresh(uint64_t handle, const uint8_t saved[VLT_SELECTION],
 int32_t vlt_read(uint64_t handle, const uint8_t selection[VLT_SELECTION],
                  uint8_t *out, uint32_t capacity, uint32_t *written);
 
-/* Stage a single literal edit. Clears the input. The new selection becomes usable
+/* Stage a single literal edit. Clears the input. Replacement clears the field's
+ * supplier and supply time even for identical bytes. Search terms stay unchanged,
+ * including search usernames when editing UserName. The new selection becomes usable
  * only on save. Find, refresh, read and edit refuse a handle with a staged edit. */
 int32_t vlt_edit(uint64_t handle, const uint8_t selection[VLT_SELECTION],
                  uint8_t *value, uint32_t value_len, uint8_t draft[VLT_SELECTION]);
 
-/* Persist the exact pair independently before returning 0. Any other result cancels
+/* Persist both pins atomically outside the vault before returning 0. Any other result cancels
  * publication with VLT_JOURNAL and leaves the draft ready for retry.
  * A clean save returns the current pin without calling the required callback.
  * The pointers expire on return. Never unwind or re-enter this handle.
