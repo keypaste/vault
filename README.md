@@ -12,7 +12,7 @@ The Rust library supports v1, Scoped 3 and a draft of Scoped 4. **Use synthetic 
 
 The `scoped` feature uses [Keypaste CBOR](https://github.com/keypaste/cbor#why-this-cbor). Cargo pins the codec to a reviewed commit and fetches it with the other locked dependencies. Run `cargo fetch --locked` once before using the offline commands below. The library also needs libsodium.
 
-[Try Scoped 4](docs/scoped.md#trying-scoped-4) to compare a directly editable [single file](docs/package-format.md) with a directory, test merging after restart and [compare JSON with CBOR](docs/scoped-performance.md).
+[Try Scoped 4](docs/scoped.md#trying-scoped-4) to compare a directly editable [single file](docs/package-format.md) with a directory, test merging after restart and [compare JSON with CBOR](docs/scoped-performance.md). See [Scoped 3, Scoped 4 and KeePassXC on the same logins](docs/scoped-metrics.md) for full commands, open sessions, memory and file sizes.
 
 ## Integrate the scoped engine
 
