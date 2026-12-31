@@ -84,7 +84,13 @@ fn one_object_package_has_fixed_bytes_and_private_staging() -> Result<()> {
 fn damaged_directory_cannot_hide_behind_a_valid_checksum() -> Result<()> {
     crypto::init()?;
     let sizes = BTreeMap::from([([1; 32], 3), ([2; 32], 4)]);
-    let original = format::encode([1; 16], [2; 32], Some([1; 32]), &sizes)?;
+    let original = format::encode(
+        [1; 16],
+        [2; 32],
+        Some([1; 32]),
+        sizes.len(),
+        sizes.iter().map(|(id, &size)| (id, size)),
+    )?;
     let length = (original.len() + 7) as u64;
     let checked = Index::read(original.as_slice(), length, None)?;
     let cached = Index::read(&original[..125], length, Some(&checked))?;
@@ -120,7 +126,13 @@ fn damaged_directory_cannot_hide_behind_a_valid_checksum() -> Result<()> {
     reject(157, &0u32.to_be_bytes())?;
     for size in [MAX_OBJECT as u32, MAX_OBJECT as u32 + 1] {
         let sizes = BTreeMap::from([([1; 32], size)]);
-        let bytes = format::encode([1; 16], [1; 32], None, &sizes)?;
+        let bytes = format::encode(
+            [1; 16],
+            [1; 32],
+            None,
+            sizes.len(),
+            sizes.iter().map(|(id, &size)| (id, size)),
+        )?;
         let length = bytes.len() as u64 + u64::from(size);
         assert_eq!(
             Index::read(bytes.as_slice(), length, None).is_ok(),
@@ -191,7 +203,7 @@ fn damaged_pending_and_committed_objects_cannot_be_published() -> Result<()> {
 
     let index = Index::read(original.as_slice(), original.len() as u64, None)?;
     let mut damaged = original;
-    damaged[index.objects[&crypto::unhex(&older)?].offset as usize] ^= 1;
+    damaged[index.span(&crypto::unhex(&older)?).unwrap().offset as usize] ^= 1;
     fs::write(&path.0, &damaged).unwrap();
     let reopened = FileStore::open(&path.0)?;
     assert_eq!(reopened.get(&id)?, b"base");
@@ -203,7 +215,7 @@ fn damaged_pending_and_committed_objects_cannot_be_published() -> Result<()> {
         Err(INVALID)
     );
     assert_eq!(fs::read(&path.0).unwrap(), damaged);
-    damaged[index.objects[&crypto::unhex(&id)?].offset as usize] ^= 1;
+    damaged[index.span(&crypto::unhex(&id)?).unwrap().offset as usize] ^= 1;
     fs::write(&path.0, damaged).unwrap();
     assert!(FileStore::open(&path.0).is_err());
     Ok(())
@@ -225,6 +237,43 @@ fn confirmation_preserves_unpublished_work_and_releases_a_replaced_draft() -> Re
     assert_eq!(store.confirmed_head(GROUP)?, Some(id.clone()));
     assert!(store.state()?.pending.is_none());
     assert_eq!(store.get(&id)?, b"candidate");
+    Ok(())
+}
+
+#[test]
+fn merge_duplicate_packets_checks_both_sources_and_emits_each_once() -> Result<()> {
+    for damaged in [false, true] {
+        let path = Fixture::new()?;
+        let current = FileStore::open(&path.0)?;
+        let draft = FileStore::open(&path.0)?;
+        let common = vec![9; 9001];
+        let shared = put(&draft, &common)?;
+        let next = put(&draft, b"new head")?;
+        let old = put(&current, b"old head")?;
+        put(&current, &common)?;
+        let retained = put(&current, b"retained")?;
+        current.compare_exchange(GROUP, None, &old)?;
+        if damaged {
+            let state = draft.state()?;
+            let mut file = &state.pending.as_ref().unwrap().file;
+            file.seek(SeekFrom::Start(common.len() as u64 - 1)).unwrap();
+            file.write_all(&[0]).unwrap();
+            drop(state);
+            assert_eq!(
+                draft.compare_exchange(GROUP, Some(&old), &next),
+                Err(INVALID)
+            );
+            assert_eq!(current.confirmed_head(GROUP)?, Some(old));
+            continue;
+        }
+        draft.compare_exchange(GROUP, Some(&old), &next)?;
+        let saved = Package::open(&path.0, None)?;
+        assert_eq!(saved.index.objects.len(), 4);
+        assert_eq!(saved.get(&crypto::unhex(&shared)?)?, common);
+        assert_eq!(saved.get(&crypto::unhex(&retained)?)?, b"retained");
+        assert_eq!(current.confirmed_head(GROUP)?, Some(next));
+        assert_eq!(current.backup(GROUP)?.unwrap().head(GROUP)?, Some(old));
+    }
     Ok(())
 }
 
@@ -309,7 +358,7 @@ fn a_damaged_head_allows_only_explicit_predecessor_recovery() -> Result<()> {
 
     let mut bytes = fs::read(&path.0).unwrap();
     let index = Index::read(bytes.as_slice(), bytes.len() as u64, None)?;
-    bytes[index.objects[&index.head].offset as usize] ^= 1;
+    bytes[index.span(&index.head).unwrap().offset as usize] ^= 1;
     fs::write(&path.0, &bytes).unwrap();
     assert!(FileStore::open(&path.0).is_err());
     let prior = FileStore::open_backup(&path.0, GROUP)?.ok_or(IO)?;
@@ -319,7 +368,7 @@ fn a_damaged_head_allows_only_explicit_predecessor_recovery() -> Result<()> {
     assert_eq!(prior.get(&next), Err(INVALID));
     assert!(prior.compare_exchange(GROUP, Some(&old), &next).is_err());
     assert_eq!(fs::read(&path.0).unwrap(), bytes);
-    bytes[index.objects[&index.previous.unwrap()].offset as usize] ^= 1;
+    bytes[index.span(&index.previous.unwrap()).unwrap().offset as usize] ^= 1;
     fs::write(&path.0, bytes).unwrap();
     assert!(FileStore::open_backup(&path.0, GROUP).is_err());
     Ok(())

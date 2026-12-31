@@ -11,13 +11,12 @@ use crate::{INVALID, IO, Result, UNSUPPORTED, crypto, platform, storage};
 use format::{Index, MAX_OBJECTS};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 type Address = [u8; 32];
 type Namespace = [u8; 16];
-type Objects = BTreeMap<Address, Span>;
 
 fn namespace(text: &str) -> Result<Namespace> {
     let id = crypto::unhex(text)?;
@@ -32,12 +31,50 @@ struct Span {
     size: u32,
 }
 
+// Together the two stream buffers cost at most one decoded directory.
+fn stream_capacity(count: usize) -> usize {
+    (count * size_of::<(Address, Span)>() / 2).min(8 * 1024)
+}
+
 impl Span {
     fn read(&self, mut file: &File, id: &Address) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; self.size as usize];
         file.seek(SeekFrom::Start(self.offset)).map_err(|_| IO)?;
-        file.read_exact(&mut bytes).map_err(|_| IO)?;
-        if crypto::sha256(&bytes)? != *id {
+        let mut bytes = Vec::new();
+        self.checked(&mut file, id, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    // Compare a staged duplicate to the verified packet without a second packet buffer.
+    fn compare(&self, mut file: &File, checked: &[u8]) -> Result<()> {
+        if self.size as usize != checked.len() {
+            return Err(INVALID);
+        }
+        file.seek(SeekFrom::Start(self.offset)).map_err(|_| IO)?;
+        let mut scratch = [0; 4096];
+        for expected in checked.chunks(scratch.len()) {
+            let actual = &mut scratch[..expected.len()];
+            file.read_exact(actual).map_err(|_| IO)?;
+            if actual != expected {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    }
+
+    fn checked<'a>(
+        &self,
+        input: &mut impl Read,
+        id: &Address,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8]> {
+        let len = self.size as usize;
+        if scratch.len() < len {
+            scratch.reserve_exact(len - scratch.len());
+            scratch.resize(len, 0);
+        }
+        let bytes = &mut scratch[..len];
+        input.read_exact(bytes).map_err(|_| IO)?;
+        if crypto::sha256(bytes)? != *id {
             return Err(INVALID);
         }
         Ok(bytes)
@@ -66,7 +103,7 @@ impl Package {
     }
 
     fn get(&self, id: &Address) -> Result<Vec<u8>> {
-        self.index.objects.get(id).ok_or(IO)?.read(&self.file, id)
+        self.index.span(id).ok_or(IO)?.read(&self.file, id)
     }
 
     fn backup(self, path: PathBuf, group: &str) -> Result<Option<Backup<'static>>> {
@@ -86,9 +123,21 @@ impl Package {
         }))
     }
 
+    fn payloads(&self) -> Result<BufReader<&File>> {
+        let (_, first) = self.index.objects.first().ok_or(INVALID)?;
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(first.offset)).map_err(|_| IO)?;
+        Ok(BufReader::with_capacity(
+            stream_capacity(self.index.objects.len()),
+            file,
+        ))
+    }
+
     fn verify(&self) -> Result<()> {
+        let mut input = self.payloads()?;
+        let mut scratch = Vec::new();
         for (id, span) in &self.index.objects {
-            span.read(&self.file, id)?;
+            span.checked(&mut input, id, &mut scratch)?;
         }
         Ok(())
     }
@@ -104,7 +153,7 @@ pub(super) struct Published {
 impl Published {
     pub(super) fn get(&self, object: &str) -> Result<Vec<u8>> {
         let id = crypto::unhex(object)?;
-        if !self.captured.objects.contains_key(&id) {
+        if self.captured.span(&id).is_none() {
             return Err(IO);
         }
         let mut cached = self.cached.lock().map_err(|_| IO)?;
@@ -118,7 +167,7 @@ impl Published {
 struct Pending {
     file: File,
     _staged: Staged,
-    objects: Objects,
+    objects: BTreeMap<Address, Span>,
     unpublished: usize,
     end: u64,
 }
@@ -129,7 +178,7 @@ impl Pending {
         Ok(Self {
             file,
             _staged: staged,
-            objects: Objects::new(),
+            objects: BTreeMap::new(),
             unpublished: 0,
             end: 0,
         })
@@ -149,6 +198,11 @@ impl Pending {
         self.unpublished += 1;
         Ok(())
     }
+}
+
+enum Source<'a> {
+    Published { duplicate: Option<&'a Span> },
+    Pending,
 }
 
 enum Check {
@@ -192,7 +246,7 @@ impl State {
             pending.unpublished = pending
                 .objects
                 .keys()
-                .filter(|id| !package.index.objects.contains_key(*id))
+                .filter(|id| package.index.span(id).is_none())
                 .count();
         }
         self.cached = Some(Arc::clone(&package.index));
@@ -209,7 +263,7 @@ impl State {
 
     fn find(&self, current: Option<&Package>, id: &Address) -> Result<Option<Vec<u8>>> {
         if let Some(package) = current
-            && let Some(span) = package.index.objects.get(id)
+            && let Some(span) = package.index.span(id)
         {
             return span.read(&package.file, id).map(Some);
         }
@@ -221,6 +275,59 @@ impl State {
         Ok(None)
     }
 
+    // The package and the pending map both iterate in strict address order.
+    fn packets<'a>(
+        &'a self,
+        current: Option<&'a Package>,
+    ) -> impl Iterator<Item = (&'a Address, &'a Span, Source<'a>)> {
+        let mut old = current
+            .into_iter()
+            .flat_map(|p| &p.index.objects)
+            .peekable();
+        let mut new = self.pending.iter().flat_map(|p| &p.objects).peekable();
+        std::iter::from_fn(move || {
+            if new
+                .peek()
+                .is_some_and(|(id, _)| old.peek().is_none_or(|(key, _)| *id < key))
+            {
+                return new.next().map(|(id, span)| (id, span, Source::Pending));
+            }
+            let (id, span) = old.next()?;
+            let duplicate = new.next_if(|(key, _)| *key == id).map(|(_, span)| span);
+            Some((id, span, Source::Published { duplicate }))
+        })
+    }
+
+    fn copy_packets(&self, current: Option<&Package>, out: &mut impl Write) -> Result<()> {
+        let mut committed = current.map(Package::payloads).transpose()?;
+        let mut scratch = Vec::new();
+        let staged = || {
+            self.pending
+                .as_ref()
+                .map(|pending| &pending.file)
+                .ok_or(INVALID)
+        };
+        for (id, span, source) in self.packets(current) {
+            let bytes = match source {
+                Source::Published { duplicate } => {
+                    let bytes =
+                        span.checked(committed.as_mut().ok_or(INVALID)?, id, &mut scratch)?;
+                    if let Some(other) = duplicate {
+                        other.compare(staged()?, bytes)?;
+                    }
+                    bytes
+                }
+                Source::Pending => {
+                    let mut file = staged()?;
+                    file.seek(SeekFrom::Start(span.offset)).map_err(|_| IO)?;
+                    span.checked(&mut file, id, &mut scratch)?
+                }
+            };
+            out.write_all(bytes).map_err(|_| IO)?;
+        }
+        Ok(())
+    }
+
     fn stage(
         &self,
         path: &Path,
@@ -228,35 +335,16 @@ impl State {
         namespace: Namespace,
         next: Address,
     ) -> Result<(Staged, Arc<Index>)> {
-        if self.object_count() > MAX_OBJECTS {
-            return Err(UNSUPPORTED);
-        }
-        let mut sizes = BTreeMap::new();
-        if let Some(package) = current {
-            for (id, span) in &package.index.objects {
-                sizes.insert(*id, span.size);
-            }
-        }
-        if let Some(pending) = &self.pending {
-            for (id, span) in &pending.objects {
-                if sizes.insert(*id, span.size).is_some()
-                    && current.ok_or(INVALID)?.get(id)? != span.read(&pending.file, id)?
-                {
-                    return Err(INVALID);
-                }
-            }
-        }
-
+        let sizes = self.packets(current).map(|(id, span, _)| (id, span.size));
         let previous = current.map(|package| package.index.head);
-        let directory = format::encode(namespace, next, previous, &sizes)?;
-        let (mut file, staged) = storage::create_staged(path)?;
+        let directory = format::encode(namespace, next, previous, self.object_count(), sizes)?;
+        let (file, staged) = storage::create_staged(path)?;
         #[cfg(test)]
         tests::hit("package create");
-        file.write_all(&directory).map_err(|_| IO)?;
-        for id in sizes.keys() {
-            let bytes = self.find(current, id)?.ok_or(IO)?;
-            file.write_all(&bytes).map_err(|_| IO)?;
-        }
+        let mut out = BufWriter::with_capacity(stream_capacity(self.object_count()), file);
+        out.write_all(&directory).map_err(|_| IO)?;
+        self.copy_packets(current, &mut out)?;
+        let file = out.into_inner().map_err(|_| IO)?;
         #[cfg(test)]
         tests::hit("package write");
         file.sync_all().map_err(|_| IO)?;
