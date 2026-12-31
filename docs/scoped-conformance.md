@@ -102,15 +102,17 @@ Success exits zero with empty standard error. For this adapter, failure exits on
 
 ## Recovery
 
-The [interruption tests](../crates/scoped/src/scoped/crash.rs) stop a child writer at selected [publication steps](../crates/scoped/src/scoped/crash/restart.rs). Unix uses SIGKILL. Windows exits without running Rust destructors. Each operation also runs once without interruption to check the complete order of steps.
+The [interruption tests](../crates/scoped/src/scoped/crash.rs) stop a child writer at [publication steps](../crates/scoped/src/scoped/crash/restart.rs). Unix uses SIGKILL. Windows exits without running Rust destructors. Each operation also runs once without interruption to check the complete order of steps.
 
-| Profile and store | Stops during an edit | Stops during a password change across two groups |
-| --- | ---: | ---: |
-| Scoped 3 directory | 42 | 6 |
-| CompactLogin directory | 10 | 6 |
-| CompactLogin file | 12 | 6 |
+Each desktop job sets `VAULT_TEST_ALL_STOPS=1`. This stops a separate child after every instrumented step in the two fixtures, including repeated object writes. The ordinary local run selects a smaller set of steps. The counts below exclude successful controls. Use `--show-output` to see the count for each passing test.
 
-The parent checks the published vault and its predecessor against separately retained checkpoints. It checks group generations, which password works, retained revisions and file bytes. A package must stay byte-identical until replacement. A separate reader opens a portable copy after removal of the original store.
+| Profile and store | Local edit | Local password change | Hosted edit | Hosted password change |
+| --- | ---: | ---: | ---: | ---: |
+| Scoped 3 directory | 42 | 6 | 42 | 84 |
+| CompactLogin directory | 10 | 6 | 66 | 144 |
+| CompactLogin file | 12 | 6 | 20 | 33 |
+
+The parent checks the published vault and its predecessor against separately retained checkpoints. The password change spans two groups. The test checks both generations, which password works, retained revisions and file bytes. A package must stay byte-identical until replacement. A separate reader opens a portable copy after removal of the original store.
 
 The [store tests](../crates/scoped/src/scoped/owned/reliability.rs) inject write refusals, read errors and short reads in both CompactLogin stores and a Scoped 3 directory. A refused edit must remain retryable. A lost reply before or after publication must block another save until the engine confirms which checkpoint is on disk. A successful ordinary read cannot substitute for confirmation.
 

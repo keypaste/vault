@@ -67,9 +67,11 @@ jobs:
           "$python" -I -B tools/check_schema.py
       - name: Run Rust tests including process interruption and restart
         shell: bash
+        env:
+          VAULT_TEST_ALL_STOPS: "1"
         run: |
           set -euo pipefail
-          cargo test --frozen --release --workspace --all-features -- --test-threads=1
+          cargo test --frozen --release --workspace --all-features -- --test-threads=1 --show-output
           cargo doc --frozen --release --workspace --all-features --no-deps
       - name: Recover from storage exhaustion on a dedicated 1 MiB filesystem
         if: matrix.target == 'linux-x86_64'

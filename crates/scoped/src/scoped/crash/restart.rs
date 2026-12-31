@@ -194,6 +194,13 @@ impl Target {
         let original = dir.0.join("original");
         self.prepare(&original);
         let src = fixture(self.open(&original)?.as_ref(), operation, self.format())?;
+        // The hosted desktop suite also stops inside each repeated object write.
+        let cuts = if std::env::var("VAULT_TEST_ALL_STOPS").as_deref() == Ok("1") {
+            (1..control).collect()
+        } else {
+            cuts
+        };
+        let total = cuts.len();
         for boundary in cuts.into_iter().chain([control]) {
             let trial = dir.0.join(boundary.to_string());
             let path = trial.join("vault");
@@ -279,6 +286,7 @@ impl Target {
             self.verify_backup(&path, &src, previous)?;
             fs::remove_dir_all(&trial).unwrap();
         }
+        println!("Verified {total} process stops and one control for {test}");
         Ok(())
     }
 
