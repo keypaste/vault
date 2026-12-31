@@ -18,6 +18,8 @@ Opening a package through this bridge checks every packet’s digest. Saving an 
 
 Refresh rejects missing or trashed targets, conflicting revisions, references and stale handles. It exposes no historical views. A caller that needs an older version must use the Rust history API.
 
+An empty password is a valid value. A zero-capacity `vlt_read` with a null output pointer returns `VLT_OK` and a length of zero for that value. A nonempty value returns `VLT_SMALL` and the required length. Always check the status before interpreting the length.
+
 ## Save a literal edit
 
 `vlt_edit` replaces one field's bytes. It clears that field's supplier and supply time even if the replacement bytes are identical. Search terms are declared separately. Changing `UserName` leaves the previous search username in place, so a lookup by the new value can miss the record. Use the Rust API to change the field and its search terms together.
@@ -28,6 +30,6 @@ On `VLT_UNCERTAIN`, keep both journaled pins and call `vlt_lock`. Reopen the sam
 
 ## Check the bridge
 
-Run `python3 -I -B bindings/c/tests/check.py` from the repository root with cached Rust dependencies, a C11 compiler and .NET 10. The [fixture](../bindings/c/tests/support/fixture.rs) makes a [CompactLogin](compact-login.md) directory and copies the same saved catalog to a package. The [C probe](../bindings/c/tests/probe.c) checks field identity and refusal cases. The [.NET probe](../bindings/c/tests/dotnet/Program.cs) checks clean saves, a declined journal, retry and stale handles. After reopening, it checks a saved selection and its original password bytes in the other group. The runner checks the saved catalog prefix, predecessor and retained packets in both stores.
+Run `python3 -I -B bindings/c/tests/check.py` from the repository root with cached Rust dependencies, a C11 compiler and .NET 10. The [fixture](../bindings/c/tests/support/fixture.rs) makes a [CompactLogin](compact-login.md) directory and copies the same saved catalog to a package. The [C probe](../bindings/c/tests/probe.c) checks field identity, refusals and reading an empty password after a save and reopen. The [.NET probe](../bindings/c/tests/dotnet/Program.cs) checks clean saves, a declined journal, retry and stale handles. After reopening, it checks a saved selection and its original password bytes in the other group. The runner checks the saved catalog prefix, predecessor and retained packets in both stores.
 
 Run `cargo test --frozen -p vault-ffi --lib` for the [recovery check](../bindings/c/src/state/recovery.rs). It simulates a lost reply before and after publication in each store and checks the reopened revision and its history. The synthetic journals and simulated failures cannot establish power-loss durability or how a deployed host protects checkpoints and enforces permissions.

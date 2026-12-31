@@ -94,6 +94,9 @@ def main():
         subprocess.run([generator, draft, "scoped5"], cwd=work, check=True)
         compact = work / "compact"
         subprocess.run([generator, compact, "compact"], cwd=work, check=True)
+        # Let the empty and binary edits publish independently from the same saved root.
+        empty = work / "empty-password"
+        shutil.copytree(compact, empty)
         # The managed probe saves a new head and writes a journal alongside the store.
         previous = work / "6fb3468"
         shutil.copytree(ROOT / "vectors/scoped/6fb3468", previous)
@@ -110,7 +113,10 @@ def main():
             options = [mode] if mode else []
             print(f"Testing {store.relative_to(work)} with {library}", flush=True)
             original = inventory(store)
-            subprocess.run([probe, store, *options], cwd=fixture, check=True)
+            native = empty / store.name if mode else store
+            subprocess.run([probe, native, *options], cwd=native.parent, check=True)
+            if mode:
+                check_publication(native, original, prefix)
             subprocess.run(["dotnet", managed, fixture, library, *options], cwd=fixture, check=True)
             check_publication(store, original, prefix)
 
