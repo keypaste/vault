@@ -27,13 +27,12 @@ impl Group {
     /// Use [Self::conflicts] for unresolved tips. Listing opens no record or file.
     pub fn history(&self, store: &dyn Store, id: Id) -> Result<Vec<Id>> {
         self.ensure_current(store)?;
-        let versions = self
-            .entry(id)?
-            .expanded(&self.key, store)?
-            .history
-            .iter()
-            .map(Ticket::version)
-            .collect();
+        let entry = self.entry(id)?;
+        let mut versions = Vec::with_capacity(entry.past_len());
+        entry.visit_prior(&self.key, store, |ticket, _| {
+            versions.push(ticket.version())
+        })?;
+        versions.extend(entry.history.iter().map(Ticket::version));
         self.ensure_current(store)?;
         Ok(versions)
     }
@@ -47,14 +46,13 @@ impl Group {
         {
             return Ok(Cow::Borrowed(ticket));
         }
-        entry
-            .expanded(&self.key, store)?
-            .history
-            .iter()
-            .find(|t| t.version() == version)
-            .cloned()
-            .map(Cow::Owned)
-            .ok_or("missing_version")
+        let mut found = None;
+        entry.visit_prior(&self.key, store, |ticket, _| {
+            if ticket.version() == version {
+                found = Some(ticket);
+            }
+        })?;
+        found.map(Cow::Owned).ok_or("missing_version")
     }
 
     /// Verify authorship from the index alone without decrypting the record.

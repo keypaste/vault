@@ -19,7 +19,13 @@ fn size(write: &impl Fn(&mut Encoder<'_>) -> Encoded<()>) -> Result<usize> {
 }
 
 fn encode(write: impl Fn(&mut Encoder<'_>) -> Encoded<()>) -> Result<Zeroizing<Vec<u8>>> {
-    let len = size(&write)?;
+    encode_sized(size(&write)?, write)
+}
+
+fn encode_sized(
+    len: usize,
+    write: impl FnOnce(&mut Encoder<'_>) -> Encoded<()>,
+) -> Result<Zeroizing<Vec<u8>>> {
     if len > LIMIT - OVERHEAD {
         return Err(UNSUPPORTED);
     }
@@ -145,7 +151,9 @@ fn read_search(d: &mut Decoder<'_>) -> Result<Search> {
     }
     let mut s = Search::new(term(d)?);
     for members in [&mut s.sites, &mut s.usernames, &mut s.tags, &mut s.places] {
-        for _ in 0..list(d, MAX_PER_LIST)? {
+        let n = list(d, MAX_PER_LIST)?;
+        members.reserve_exact(n);
+        for _ in 0..n {
             members.push(term(d)?);
         }
     }
@@ -247,8 +255,20 @@ fn read_row(d: &mut Decoder<'_>) -> Result<Entry> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn page(entries: &[Entry]) -> Result<Zeroizing<Vec<u8>>> {
-    encode(|e| {
+    let bytes = entries
+        .iter()
+        .try_fold(0, |total, entry| row_cost(entry).map(|n| total + n))?;
+    page_with_size(entries, bytes)
+}
+
+pub(super) fn page_with_size(entries: &[Entry], row_bytes: usize) -> Result<Zeroizing<Vec<u8>>> {
+    if !(1..=BLOCK).contains(&entries.len()) {
+        return Err(INVALID);
+    }
+    let header = if entries.len() < 24 { 1 } else { 2 };
+    encode_sized(header + row_bytes, |e| {
         e.array(entries.len())?;
         for entry in entries {
             row(e, entry, false)?;
@@ -290,11 +310,24 @@ pub(super) fn read_history(
     record: Id,
     expected: usize,
 ) -> Result<Vec<(Ticket, u16)>> {
+    let mut past = Vec::with_capacity(expected);
+    visit_history(bytes, record, expected, |ticket, depth| {
+        past.push((ticket, depth));
+        Ok(())
+    })?;
+    Ok(past)
+}
+
+pub(super) fn visit_history(
+    bytes: &[u8],
+    record: Id,
+    expected: usize,
+    mut visit: impl FnMut(Ticket, u16) -> Result<()>,
+) -> Result<()> {
     let mut d = Decoder::new(bytes);
     if d.array() != Ok(expected) {
         return Err(INVALID);
     }
-    let mut past = Vec::with_capacity(expected);
     for _ in 0..expected {
         if d.array() != Ok(2) {
             return Err(INVALID);
@@ -303,8 +336,7 @@ pub(super) fn read_history(
         if ticket.id() != record {
             return Err(INVALID);
         }
-        past.push((ticket, short(&mut d)?));
+        visit(ticket, short(&mut d)?)?;
     }
-    d.finish().map_err(|_| INVALID)?;
-    Ok(past)
+    d.finish().map_err(|_| INVALID)
 }

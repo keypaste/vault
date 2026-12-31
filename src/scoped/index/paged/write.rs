@@ -39,7 +39,8 @@ impl Entry {
         let tail = if self.prior.count.is_multiple_of(BLOCK) {
             vec![]
         } else {
-            let tail = self.block(key, store, full)?;
+            let plain = self.open_history(key, store, full)?;
+            let tail = codec::read_history(&plain, self.current.id(), self.prior.count % BLOCK)?;
             if tail.last().and_then(|(_, depth)| depth.checked_add(1)) != Some(self.prior.next) {
                 return Err(INVALID);
             }
@@ -135,7 +136,8 @@ impl Group {
             }
             while start < end {
                 let mut stop = start;
-                let mut space = LIMIT - OVERHEAD - 2;
+                let budget = LIMIT - OVERHEAD - 2;
+                let mut space = budget;
                 let count = (end - start).div_ceil((end - start).div_ceil(BLOCK));
                 for row in &mut self.rows[start..start + count] {
                     let Some(remaining) = space.checked_sub(row_cost(row)?) else {
@@ -148,7 +150,7 @@ impl Group {
                 if stop == start {
                     return Err(UNSUPPORTED);
                 }
-                let bytes = codec::page(&self.rows[start..stop])?;
+                let bytes = codec::page_with_size(&self.rows[start..stop], budget - space)?;
                 let address = stage_block(store, &self.key, &aad, &bytes, &mut self.staged)?;
                 leaves.push(Leaf {
                     last: self.rows[stop - 1].current.id(),

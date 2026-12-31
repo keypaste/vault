@@ -59,38 +59,59 @@ fn capacity(history: usize, alternatives: usize, limit: usize) -> Result<()> {
         .ok_or(UNSUPPORTED)
 }
 
-pub(in crate::scoped) fn check_depths(entry: &Entry, limit: usize) -> Result<()> {
-    capacity(entry.past_len(), entry.alternatives.len(), limit)?;
-    if entry.prior.next as usize > entry.prior.count {
-        return Err(INVALID);
-    }
-    let extra = entry.history.len() + entry.alternatives.len();
-    if (!entry.depths.is_empty() && entry.depths.len() != extra + 1)
-        || (!entry.alternatives.is_empty() && (entry.trashed || entry.search != Search::new("")))
-    {
-        return Err(INVALID);
-    }
-    let mut previous = None;
-    let mut next_depth = entry.prior.next;
-    let mut last_tip = None;
-    let mut greatest = 0;
-    for revision in revisions(entry) {
-        if revision.historical {
-            if revision.depth > next_depth || previous.is_some_and(|p| p >= revision.order()) {
-                return Err(INVALID);
-            }
-            previous = Some(revision.order());
-            next_depth = revision.depth.checked_add(1).ok_or(INVALID)?;
-        } else {
-            let id = revision.ticket.version();
-            if last_tip.is_some_and(|last| last >= id) {
-                return Err(INVALID);
-            }
-            last_tip = Some(id);
-            greatest = greatest.max(revision.depth);
+#[derive(Default)]
+pub(in crate::scoped) struct HistoryOrder {
+    previous: Option<(u16, Id)>,
+    next: u16,
+}
+
+impl HistoryOrder {
+    pub(in crate::scoped) fn push(&mut self, depth: u16, version: Id) -> Result<()> {
+        let key = (depth, version);
+        if depth > self.next || self.previous.is_some_and(|p| p >= key) {
+            return Err(INVALID);
         }
+        self.previous = Some(key);
+        self.next = depth.checked_add(1).ok_or(INVALID)?;
+        Ok(())
     }
-    (greatest == next_depth).then_some(()).ok_or(INVALID)
+
+    pub(in crate::scoped) fn finish(mut self, entry: &Entry, limit: usize) -> Result<()> {
+        capacity(entry.past_len(), entry.alternatives.len(), limit)?;
+        if self.next != entry.prior.next || entry.prior.next as usize > entry.prior.count {
+            return Err(INVALID);
+        }
+        let extra = entry.history.len() + entry.alternatives.len();
+        if (!entry.depths.is_empty() && entry.depths.len() != extra + 1)
+            || (!entry.alternatives.is_empty()
+                && (entry.trashed || entry.search != Search::new("")))
+        {
+            return Err(INVALID);
+        }
+        let mut last_tip = None;
+        let mut greatest = 0;
+        for revision in revisions(entry) {
+            if revision.historical {
+                self.push(revision.depth, revision.ticket.version())?;
+            } else {
+                let id = revision.ticket.version();
+                if last_tip.is_some_and(|last| last >= id) {
+                    return Err(INVALID);
+                }
+                last_tip = Some(id);
+                greatest = greatest.max(revision.depth);
+            }
+        }
+        (greatest == self.next).then_some(()).ok_or(INVALID)
+    }
+}
+
+pub(in crate::scoped) fn check_depths(entry: &Entry, limit: usize) -> Result<()> {
+    HistoryOrder {
+        previous: None,
+        next: entry.prior.next,
+    }
+    .finish(entry, limit)
 }
 
 /// A normal edit or explicit resolution supersedes every live tip.

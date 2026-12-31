@@ -94,6 +94,72 @@ fn the_final_history_slot_is_usable_and_another_edit_keeps_the_tip() -> Result<(
 }
 
 #[test]
+fn looking_up_the_first_version_still_checks_the_final_page() -> Result<()> {
+    let (key, writers, signer) = keys()?;
+    let store = Memory::default();
+    let mut draft = Group::new_paged(key, writers);
+    let row = Record::new(Search::new("two pages"))?;
+    let id = row.id();
+    let first = draft.put(&store, &signer, &row)?;
+    let first_ticket = draft.rows[0].current.clone();
+    let mut previous = vec![];
+    for _ in 0..=BLOCK {
+        let row = draft.read(&store, id)?;
+        previous.push(row.revision().unwrap());
+        draft.put(&store, &signer, &row)?;
+    }
+    assert_eq!(draft.rows[0].prior.count, BLOCK);
+    assert_eq!(draft.rows[0].history.len(), 1);
+    assert_eq!(draft.history(&store, id)?, previous);
+    draft.save(&store, &signer)?;
+    assert_eq!(draft.history(&store, id)?, previous);
+    assert_eq!(
+        draft.read_version(&store, id, first)?.revision(),
+        Some(first)
+    );
+    let last = draft.rows[0].prior.blocks[1];
+    let page = store.objects.borrow_mut().remove(&last.hex()).unwrap();
+    assert_eq!(draft.read_version(&store, id, first).err(), Some(IO));
+    store.put(&last.hex(), &page)?;
+
+    // Repeat the first version in the final page at an otherwise valid depth.
+    let bytes = codec::history(&[(&first_ticket, BLOCK as u16)])?;
+    let aad = history_aad(&draft.key, id, 1);
+    let duplicate = draft.key.key.seal(&aad, &bytes)?;
+    let address = crate::scoped::version::stage(&store, &duplicate)?;
+    Arc::make_mut(&mut draft.rows[0].prior.blocks)[1] = address;
+    assert_eq!(draft.history(&store, id), Err(INVALID));
+    assert_eq!(draft.read_version(&store, id, first).err(), Some(INVALID));
+
+    Arc::make_mut(&mut draft.rows[0].prior.blocks)[1] = last;
+    draft.rows[0].prior.next -= 1;
+    assert_eq!(draft.history(&store, id), Err(INVALID));
+    Ok(())
+}
+
+#[test]
+fn page_sizing_matches_both_array_header_widths() -> Result<()> {
+    let (key, writers, signer) = keys()?;
+    let store = Memory::default();
+    let mut draft = Group::new_paged(key, writers);
+    for n in 1..=BLOCK {
+        let mut search = Search::new(format!("item {n}"));
+        search.usernames.push("sample".into());
+        draft.put(&store, &signer, &Record::new(search)?)?;
+        if matches!(n, 1 | 23 | 24 | BLOCK) {
+            let page = codec::page_with_size(&draft.rows, draft.bytes)?;
+            assert_eq!(page.len(), draft.bytes + if n < 24 { 1 } else { 2 });
+            let mut copy = Vec::new();
+            codec::read_page(&page, &mut copy)?;
+            assert!(copy == draft.rows);
+            assert!(codec::page_with_size(&draft.rows, draft.bytes + 1).is_err());
+            assert!(codec::page_with_size(&draft.rows, draft.bytes - 1).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn an_inspection_reads_shared_file_bytes_once_and_keeps_each_reference() -> Result<()> {
     let (key, writers, signer) = keys()?;
     let store = Memory::default();

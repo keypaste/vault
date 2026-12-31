@@ -221,7 +221,7 @@ fn check_rows(rows: &[Entry], paged: bool) -> Result<usize> {
     let mut slots = 0;
     let mut terms = 0;
     let mut previous = None;
-    let mut versions = HashSet::new();
+    let mut versions = HashSet::with_capacity(rows.len());
     for entry in rows {
         let id = entry.current.id();
         if previous.is_some_and(|last| last >= id) {

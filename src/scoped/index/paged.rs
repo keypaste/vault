@@ -233,24 +233,56 @@ fn history_aad(key: &GroupKey, id: Id, ordinal: usize) -> Vec<u8> {
 }
 
 impl Entry {
-    fn block(
+    fn open_history(
         &self,
         key: &GroupKey,
         store: &dyn Store,
         ordinal: usize,
-    ) -> Result<Vec<(Ticket, u16)>> {
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let id = self.current.id();
         let address = *self.prior.blocks.get(ordinal).ok_or(INVALID)?;
         let aad = history_aad(key, id, ordinal);
         // A signed record ticket plus its depth needs less than 256 bytes.
-        let plain = open_block(
+        open_block(
             key,
             &store.get(&address.hex())?,
             address,
             &aad,
             2 + BLOCK * 256,
-        )?;
-        codec::read_history(&plain, id, (self.prior.count - ordinal * BLOCK).min(BLOCK))
+        )
+    }
+
+    // Keep results private until every page, the in-memory tail and the tips agree.
+    pub(in crate::scoped) fn visit_prior(
+        &self,
+        key: &GroupKey,
+        store: &dyn Store,
+        mut collect: impl FnMut(Ticket, u16),
+    ) -> Result<()> {
+        if self.prior.count == 0 {
+            return Ok(());
+        }
+        let mut ids = HashSet::with_capacity(self.slots());
+        let mut order = order::HistoryOrder::default();
+        if self.prior.blocks.len() != self.prior.count.div_ceil(BLOCK) {
+            return Err(INVALID);
+        }
+        for ordinal in 0..self.prior.blocks.len() {
+            let plain = self.open_history(key, store, ordinal)?;
+            let count = (self.prior.count - ordinal * BLOCK).min(BLOCK);
+            codec::visit_history(&plain, self.current.id(), count, |ticket, depth| {
+                if !ids.insert(ticket.version()) {
+                    return Err(INVALID);
+                }
+                order.push(depth, ticket.version())?;
+                collect(ticket, depth);
+                Ok(())
+            })?;
+        }
+        if self.versions().any(|t| !ids.insert(t.version())) {
+            return Err(INVALID);
+        }
+        order.finish(self, HISTORY)
     }
 
     pub(in crate::scoped) fn checked_versions<'a>(
@@ -276,17 +308,10 @@ impl Entry {
         }
         let mut history = Vec::with_capacity(self.past_len());
         let mut depths = Vec::with_capacity(self.slots());
-        for ordinal in 0..self.prior.blocks.len() {
-            for (ticket, depth) in self.block(key, store, ordinal)? {
-                history.push(ticket);
-                depths.push(depth);
-            }
-        }
-        if history.len() != self.prior.count
-            || depths.last().and_then(|d| d.checked_add(1)) != Some(self.prior.next)
-        {
-            return Err(INVALID);
-        }
+        self.visit_prior(key, store, |ticket, depth| {
+            history.push(ticket);
+            depths.push(depth);
+        })?;
         history.extend_from_slice(&self.history);
         depths.extend((0..=self.history.len() + self.alternatives.len()).map(|i| self.depth(i)));
         if depths
@@ -305,11 +330,6 @@ impl Entry {
             depths,
             prior: Prior::default(),
         };
-        order::check_depths(&full, HISTORY)?;
-        let mut ids = HashSet::with_capacity(full.slots());
-        if full.versions().any(|t| !ids.insert(t.version())) {
-            return Err(INVALID);
-        }
         Ok(Cow::Owned(full))
     }
 }
