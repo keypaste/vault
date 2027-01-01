@@ -132,6 +132,7 @@ impl Host {
             ids: keys.writers,
             writers: Writers::new(1, keys.writers[..2].to_vec())?,
             proofs: [proof(OWNER)?, proof(PEER)?, proof(READER)?],
+            personal,
             host: self,
         })
     }
@@ -139,6 +140,7 @@ impl Host {
 
 pub struct Fixture {
     host: Host,
+    personal: PersonalKey,
     pub key: GroupKey,
     pub writers: Writers,
     pub signers: [SigningKey; 2],
@@ -147,6 +149,19 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    pub fn retain_rotation(&self, path: &str, pin: Checkpoint, key: &GroupKey) -> Result<GroupKey> {
+        retain(path, &(pin, self.personal.wrap_group(key)?))?;
+        self.open_rotation(path, pin, key.scope())
+    }
+
+    pub fn open_rotation(&self, path: &str, pin: Checkpoint, scope: Scope) -> Result<GroupKey> {
+        let (saved, wrapped): (Checkpoint, Vec<u8>) = load(path)?;
+        if saved != pin {
+            return Err(INVALID);
+        }
+        self.personal.open_group(&wrapped, scope)
+    }
+
     pub fn connect(&self, i: usize) -> Result<Client<'_>> {
         Client::https(
             &self.host.endpoint,

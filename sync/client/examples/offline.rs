@@ -13,6 +13,8 @@ use vault::{
 };
 use vault_sync::{COMMIT_UNCERTAIN, Receipt, STALE};
 
+// Start with one complete history page so later edits can reuse it across devices.
+const IMPORTED: usize = 64;
 const ORIGINAL: &str = "owner.vault";
 const FIRST_JOIN: &str = "first-join.vault";
 const SECOND_JOIN: &str = "second-join.vault";
@@ -45,7 +47,12 @@ fn verify(group: &IndexedGroup, store: &LogStore, value: &[u8], revisions: usize
     assert_eq!((audit.records, audit.issues), (1, 0));
     let (record, field) = row(group, store)?;
     assert_eq!(record.value(field)?, value);
-    assert_eq!(group.history(store, record.id())?.len() + 1, revisions);
+    let history = group.history(store, record.id())?;
+    assert_eq!(history.len() + 1, IMPORTED + revisions);
+    for index in [0, IMPORTED - 1] {
+        let saved = group.read_version(store, record.id(), history[index])?;
+        assert_eq!(saved.value(field)?, format!("earlier-{index}").as_bytes());
+    }
     Ok(())
 }
 
@@ -56,7 +63,13 @@ fn offline(f: &Fixture) -> Result<()> {
     let mut group = IndexedGroup::new(f.key.clone(), f.writers.clone());
     let signer = &f.signers[OWNER];
     let mut record = Record::new(Search::new("shared"))?;
-    record.add_field("value", b"initial")?;
+    let field = record.add_field("value", b"initial")?;
+    for index in 0..IMPORTED {
+        record.set_value(field, format!("earlier-{index}").as_bytes())?;
+        group.put(&store, signer, &record)?;
+        record = group.read(&store, record.id())?;
+    }
+    record.set_value(field, b"initial")?;
     group.put(&store, signer, &record)?;
     let pin = group.save(&store, signer)?;
     // The owner's signature binds both trusted writers, independent of SQL membership.
@@ -137,6 +150,7 @@ fn lost_reply(f: &Fixture) -> Result<()> {
     for (revision, value) in updated
         .history(&reader.store, record.id())?
         .into_iter()
+        .skip(IMPORTED)
         .zip(["initial", "two", "three"])
     {
         let prior = updated.read_version(&reader.store, record.id(), revision)?;
@@ -167,6 +181,24 @@ fn sibling(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+fn prepare_rotation(
+    f: &Fixture,
+    group: &IndexedGroup,
+    store: &LogStore,
+    destination: &LogStore,
+    grant: &str,
+) -> Result<IndexedGroup> {
+    let signer = &f.signers[OWNER];
+    group.rotate_into(
+        store,
+        destination,
+        Writers::new(2, vec![signer.writer()])?,
+        signer,
+        |_| Ok(()),
+        |prepared, key| f.retain_rotation(grant, prepared.candidate, key),
+    )
+}
+
 fn rotate(f: &Fixture) -> Result<()> {
     let mut owner = f.resume(OWNER, FIRST_JOIN)?;
     let mine = load("sibling.json")?;
@@ -175,23 +207,20 @@ fn rotate(f: &Fixture) -> Result<()> {
 
     let mut peer = f.resume(PEER, REMOTE)?;
     let mut group = peer.open(peer.accepted()?.pin)?;
+    peer.client.take_traffic();
+    owner.client.take_traffic();
     let source = publish_peer(&mut peer, &mut group, b"before renewal")?;
     let previous = owner.pull()?;
+    let sent = peer.client.take_traffic();
+    let received = owner.client.take_traffic();
+    assert!(sent.uploaded_packets > 0 && sent.uploaded_packets < IMPORTED as u64);
+    assert_eq!(sent.uploaded_packets, received.downloaded_packets);
+    assert_eq!(sent.uploaded_bytes, received.downloaded_bytes);
     assert_eq!(owner.accepted()?, source);
     let signer = &f.signers[OWNER];
     assert_ne!(source.pin.writer(), signer.writer());
-    let prepare = |group: &IndexedGroup, store: &LogStore, destination: &LogStore| {
-        group.rotate_into(
-            store,
-            destination,
-            Writers::new(2, vec![signer.writer()])?,
-            signer,
-            |_| Ok(()),
-            |_, key| Ok(key.clone()),
-        )
-    };
     let old_store = LogStore::open(Path::new("stale.vault"))?;
-    let old = prepare(&previous, &owner.store, &old_store)?;
+    let old = prepare_rotation(f, &previous, &owner.store, &old_store, "stale.grant")?;
     assert_eq!(old.renewed_from(), Some(source.pin));
 
     // The server receives the request only after a valid edit advances the old generation.
@@ -200,6 +229,29 @@ fn rotate(f: &Fixture) -> Result<()> {
         Err(COMMIT_UNCERTAIN)
     );
     let current = publish_peer(&mut peer, &mut group, b"after renewal draft")?;
+    assert_eq!(current.sequence, source.sequence + 1);
+    assert_eq!(
+        owner.journal.pending().ok_or(INVALID)?.pin,
+        old.checkpoint().ok_or(INVALID)?
+    );
+    Ok(())
+}
+
+// Recover both generations and the competing writer's receipt from disk in a new process.
+fn settle_rotation(f: &Fixture) -> Result<()> {
+    let mut owner = f.resume(OWNER, SECOND_JOIN)?;
+    let source = owner.accepted()?;
+    let current = f.resume(PEER, REMOTE)?.accepted()?;
+    let previous = owner.open(source.pin)?;
+    let pending = owner.journal.pending().ok_or(INVALID)?;
+    let old_store = LogStore::open(Path::new("stale.vault"))?;
+    let old = IndexedGroup::open(
+        &old_store,
+        f.open_rotation("stale.grant", pending.pin, pending.scope)?,
+        Writers::new(2, vec![f.signers[OWNER].writer()])?,
+        pending.pin,
+    )?;
+    assert_eq!(old.renewed_from(), Some(source.pin));
     assert_eq!(
         owner.client.resolve(&mut owner.journal, &old, &old_store),
         Err(COMMIT_UNCERTAIN)
@@ -229,7 +281,7 @@ fn rotate(f: &Fixture) -> Result<()> {
 
     // Same authorized signer and writer list, now derived from the current predecessor.
     let fresh_store = LogStore::open(Path::new("fresh.vault"))?;
-    let fresh = prepare(&latest, &owner.store, &fresh_store)?;
+    let fresh = prepare_rotation(f, &latest, &owner.store, &fresh_store, "fresh.grant")?;
     assert_eq!(fresh.renewed_from(), Some(current.pin));
     let next = owner
         .client
@@ -248,6 +300,7 @@ fn main() -> Result<()> {
         Some("lost") => lost_reply(&host.unlock()?),
         Some("sibling") => sibling(&host.unlock()?),
         Some("rotate") => rotate(&host.unlock()?),
+        Some("settle") => settle_rotation(&host.unlock()?),
         _ => Err("run through sync/server/check/offline.mjs"),
     }
 }
