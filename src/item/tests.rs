@@ -3,6 +3,7 @@ use super::*;
 use crate::crypto::Key;
 use crate::testing::{Numbers, refused};
 use crate::tree::Content;
+use crate::wire::encode;
 
 fn id(numbers: &mut Numbers) -> Id {
     Id::new(numbers.bytes()).unwrap()

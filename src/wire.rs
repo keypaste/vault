@@ -13,6 +13,8 @@ pub use unlock_box::{Factors, UnlockBox, seal_unlock_box};
 
 const DAMAGED: Error = Error::Damaged(Place::Input);
 const MARK: usize = 32;
+/// The least length of a lock.
+const LOCKED: usize = MARK + NONCE + TAG;
 const WRAP_METHOD: u8 = 1;
 
 #[derive(Clone, Copy, Debug)]
@@ -83,14 +85,22 @@ impl From<keypaste_cbor::Error> for Error {
 
 /// Encodes one value. The writer runs twice, first to measure, so no secret is copied.
 pub fn encode(write: impl Fn(&mut Encoder<'_>) -> keypaste_cbor::Result<()>) -> Result<Vec<u8>> {
+    encode_secret(write).map(SecretBytes::into_public)
+}
+
+/// As `encode`. The bytes are wiped also after an error.
+pub fn encode_secret(
+    write: impl Fn(&mut Encoder<'_>) -> keypaste_cbor::Result<()>,
+) -> Result<SecretBytes> {
     let run = |mut encoder: Encoder<'_>| {
         write(&mut encoder)?;
         encoder.finish()
     };
     let size = run(Encoder::sizing()).map_err(|_| Error::InvalidInput)?;
-    let mut bytes = vec![0; size];
-    run(Encoder::new(&mut bytes)).map_err(|_| Error::InvalidInput)?;
-    Ok(bytes)
+    SecretBytes::filled(size, |bytes| {
+        let written = run(Encoder::new(bytes));
+        written.map(|_| ()).map_err(|_| Error::InvalidInput)
+    })
 }
 
 /// Decodes one value that uses all the bytes.
@@ -215,14 +225,11 @@ pub fn lock(key: &Key, label: LockLabel, context: &[u8], plain: &[u8]) -> Result
 
 /// A wrong key, label or context did not open. Anything else that was changed is damaged.
 pub fn unlock(key: &Key, label: LockLabel, context: &[u8], locked: &[u8]) -> Result<SecretBytes> {
-    if locked.len() > MAX_BLOCK {
+    if !(LOCKED..=MAX_BLOCK).contains(&locked.len()) {
         return Err(DAMAGED);
     }
     let (stored, rest) = locked.split_first_chunk::<MARK>().ok_or(DAMAGED)?;
     let (nonce, cipher) = rest.split_first_chunk::<NONCE>().ok_or(DAMAGED)?;
-    if cipher.len() < TAG {
-        return Err(DAMAGED);
-    }
     if !crypto::same(stored, &mark(key, label, context, nonce)?) {
         return Err(Error::DidNotOpen);
     }

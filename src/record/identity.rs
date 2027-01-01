@@ -5,8 +5,8 @@ use crate::contract::{
 };
 use crate::crypto::{self, Key, SecretBytes, SecretText, sha256};
 use crate::wire::{
-    LockLabel, SignLabel, array, decode, encode, fixed, hash, list, optional, pad, unpad, unwrap,
-    wrap, write_list, write_optional,
+    LockLabel, SignLabel, array, decode, encode_secret, fixed, hash, list, optional, pad, unpad,
+    unwrap, wrap, write_list, write_optional,
 };
 use keypaste_cbor::{Decoder, Encoder};
 
@@ -84,13 +84,12 @@ impl Keyring {
     }
 
     pub fn encode(&self) -> Result<SecretBytes> {
-        encode(|ring| {
+        encode_secret(|ring| {
             ring.array(3)?;
             ring.bytes(&self.id.0)?;
             self.current.write(ring)?;
             write_list(ring, &self.earlier, |ring, pair| pair.write(ring))
         })
-        .map(SecretBytes::new)
     }
 
     pub fn commitment(&self) -> Result<Hash> {
@@ -292,6 +291,7 @@ impl RecoveryCode {
 
 mod base32 {
     use crate::crypto::SecretBytes;
+    use zeroize::Zeroizing;
 
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -308,7 +308,7 @@ mod base32 {
 
     /// Accepts any case. Refuses another letter, a wrong length and nonzero unused bits.
     pub fn decode(text: &str) -> Option<SecretBytes> {
-        let mut bytes = Vec::with_capacity(text.len());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(text.len()));
         let (mut value, mut bits) = (0_u32, 0_u32);
         for letter in text.bytes() {
             let letter = letter.to_ascii_uppercase();
@@ -321,7 +321,7 @@ mod base32 {
                 bits = left;
             }
         }
-        let bytes = SecretBytes::new(bytes);
+        let bytes = SecretBytes::new(std::mem::take(&mut *bytes));
         (bits < 5 && value == 0).then_some(bytes)
     }
 }

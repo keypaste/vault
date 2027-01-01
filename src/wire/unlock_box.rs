@@ -1,5 +1,8 @@
 //! The box that the factors of an identity open.
-use super::{DAMAGED, LockLabel, array, decode, encode, fixed, length, lock, pad, unlock, unpad};
+use super::{
+    DAMAGED, LOCKED, LockLabel, array, decode, encode, encode_secret, fixed, length, lock, pad,
+    unlock, unpad,
+};
 use crate::contract::{Error, Hash, MAX_UNLOCK_BOX, MAX_UNLOCK_HEADER, Result};
 use crate::crypto::{self, Cost, Key, SecretBytes, sha256};
 
@@ -25,13 +28,13 @@ impl Factors<'_> {
         if parts.iter().all(Option::is_none) || parts.contains(&Some(b"")) {
             return Err(Error::InvalidInput);
         }
-        let factors = SecretBytes::new(encode(|list| {
+        let factors = encode_secret(|list| {
             list.array(parts.len())?;
             parts.iter().try_for_each(|part| match part {
                 Some(bytes) => list.bytes(bytes),
                 None => list.null(),
             })
-        })?);
+        })?;
         Ok(sha256(&[b"KPV2 factors", factors.bytes()]))
     }
 
@@ -64,6 +67,9 @@ impl<'a> UnlockBox<'a> {
         let (header, locked) = rest.split_at_checked(size).ok_or(DAMAGED)?;
         if newer(header)? {
             return Err(Error::NeedsNewerApp);
+        }
+        if locked.len() < LOCKED {
+            return Err(DAMAGED);
         }
         decode(header, |fields| {
             array(fields, 5)?;

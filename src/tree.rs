@@ -5,7 +5,7 @@ use crate::contract::{
 };
 use crate::crypto::{self, Key, SecretBytes, sha256};
 use crate::wire::{
-    LockLabel, array, decode, encode, fixed, hash, list, lock, optional, pad, unlock, unpad,
+    LockLabel, array, decode, encode_secret, fixed, hash, list, lock, optional, pad, unlock, unpad,
     write_list,
 };
 use keypaste_cbor::{Decoder, Encoder};
@@ -145,7 +145,7 @@ pub fn seal_top(
     list: &Hash,
     root: &Option<Edge>,
 ) -> Result<Vec<u8>> {
-    let plain = SecretBytes::new(encode(|encoder| write_edge(encoder, root))?);
+    let plain = encode_secret(|encoder| write_edge(encoder, root))?;
     let context = [section.0, list.0].concat();
     lock(key, top.label(), &context, pad(plain.bytes())?.bytes())
 }
@@ -359,7 +359,7 @@ pub enum Node<R> {
 
 impl<R: Row> Node<R> {
     pub fn encode(&self, path: &Path) -> Result<SecretBytes> {
-        let bytes = encode(|node| {
+        let bytes = encode_secret(|node| {
             node.map(3)?;
             node.uint(1)?;
             node.uint(path.depth.into())?;
@@ -376,10 +376,10 @@ impl<R: Row> Node<R> {
                 }
             }
         })?;
-        if bytes.len() > MAX_NODE {
+        if bytes.bytes().len() > MAX_NODE {
             return Err(Error::TooLarge);
         }
-        Ok(SecretBytes::new(bytes))
+        Ok(bytes)
     }
 
     /// Reads the node that an edge with this count names at this place.

@@ -5,7 +5,9 @@ use crate::contract::{
 };
 use crate::crypto::{SecretBytes, SecretText, sha256};
 use crate::tree::{CurrentRow, ObjectKind, OpenNode, Pointer, Version, read_id, read_version_id};
-use crate::wire::{array, decode, encode, flag, hash, list, optional, write_list, write_optional};
+use crate::wire::{
+    array, decode, encode_secret, flag, hash, list, optional, write_list, write_optional,
+};
 use keypaste_cbor::{Decoder, Encoder};
 use std::collections::BTreeSet;
 
@@ -235,7 +237,7 @@ fn write_entries(
 }
 
 fn write_map(write: impl Fn(&mut MapWriter<'_, '_>) -> Written) -> Result<SecretBytes> {
-    encode(|encoder| write_entries(encoder, &write)).map(SecretBytes::new)
+    encode_secret(|encoder| write_entries(encoder, &write))
 }
 
 /// An empty array is absent.
@@ -765,13 +767,12 @@ impl FileRecord {
     }
 
     pub fn encode(&self) -> Result<SecretBytes> {
-        encode(|file| {
+        encode_secret(|file| {
             file.array(3)?;
             file.bytes(self.id.bytes())?;
             file.uint(self.size)?;
             write_list(file, &self.pieces, |file, piece| piece.write(file))
         })
-        .map(SecretBytes::new)
     }
 
     /// Each piece with its exact length.
@@ -841,32 +842,45 @@ impl History {
         current: Option<&CurrentRow>,
         open: &OpenNode<'_>,
     ) -> Result<Self> {
-        need(current.is_some(), "orphan history")?;
+        let at_first = |error: Error| error.at(Place::Block(first.address));
+        need(current.is_some(), "orphan history").map_err(at_first)?;
         let (mut found, mut pages) = (Self::default(), BTreeSet::new());
         let mut next = Some(first.clone());
         while let Some(pointer) = next {
-            need(pages.insert(pointer.address), "history cycle")?;
-            let bytes = open(ObjectKind::HistoryPage, &pointer)?;
-            let page = HistoryPage::decode(bytes.bytes(), item)
+            need(pages.insert(pointer.address), "history cycle")
                 .map_err(|error| error.at(Place::Block(pointer.address)))?;
-            if pages.len() == 1 {
-                found.earlier = page.earlier;
-            } else {
-                let is_overflow = page.earlier.is_empty() && !page.erased.is_empty();
-                need(is_overflow, "overflow page")?;
-            }
-            found.erased.extend(page.erased);
-            next = page.next;
+            let bytes = open(ObjectKind::HistoryPage, &pointer)?;
+            next = HistoryPage::decode(bytes.bytes(), item)
+                .and_then(|page| found.add(page, pages.len() == 1))
+                .map_err(|error| error.at(Place::Block(pointer.address)))?;
         }
-        let earlier = &found.earlier;
+        found.check_ids(current).map_err(at_first)?;
+        Ok(found)
+    }
+
+    /// Returns the pointer to the next page.
+    fn add(&mut self, page: HistoryPage, is_first: bool) -> Result<Option<Pointer>> {
+        if is_first {
+            self.earlier = page.earlier;
+        } else {
+            let is_overflow = page.earlier.is_empty() && !page.erased.is_empty();
+            need(is_overflow, "overflow page")?;
+        }
+        let last = self.erased.last().into_iter();
+        let in_order = last.chain(&page.erased).is_sorted_by(|a, b| a > b);
+        need(in_order, "erased order")?;
+        self.erased.extend(page.erased);
+        Ok(page.next)
+    }
+
+    fn check_ids(&self, current: Option<&CurrentRow>) -> Result<()> {
+        let earlier = &self.earlier;
         need(earlier.is_sorted_by(|a, b| a.id > b.id), "earlier order")?;
-        need(found.erased.is_sorted_by(|a, b| a > b), "erased order")?;
-        let mut ids: BTreeSet<_> = found.erased.iter().copied().collect();
+        let mut ids: BTreeSet<_> = self.erased.iter().copied().collect();
         let apart = earlier.iter().all(|version| ids.insert(version.id));
         need(apart, "earlier and erased")?;
         let current = current.map_or(&[][..], |row| &row.versions);
         let retired = current.iter().any(|version| ids.contains(&version.id));
-        need(!retired, "retired version")?;
-        Ok(found)
+        need(!retired, "retired version")
     }
 }

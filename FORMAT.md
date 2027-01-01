@@ -104,7 +104,7 @@ delivery = wrap(devicePublic,"device",P,U)      [2]
 
 An absent factor is null. At least one is present and none is empty. Password bytes are UTF-8 after NFC. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32. Another method needs a new first number in the header. The file does not say which factors are required.
 
-Each salt and challenge is random, also without hardware. A new box can keep the challenge. Passes are 3–16. Memory is 65,536–1,048,576 KiB. The header is at most 1,024 bytes and `U` 65,536.
+Each salt and challenge is random, also without hardware. A new box can keep the challenge. Passes are 3–16. Memory is 65,536–1,048,576 KiB. The header is at most 1,024 bytes and `U` 65,536. The lock in `U` has at least 72 bytes: mark, nonce and tag.
 
 A printed code is two unpadded RFC 4648 Base32 strings separated by a space, in uppercase. A reader accepts any case and refuses nonzero unused bits. The first is the first 16 bytes of `P`. It only finds a record. The second is the random 32-byte `code`. Its two keys match position 5, and it opens the keyring of position 7.
 

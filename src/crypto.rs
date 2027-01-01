@@ -66,8 +66,20 @@ impl SecretBytes {
         Self(bytes)
     }
 
+    /// Makes zero bytes and lets `write` change them.
+    pub fn filled(length: usize, write: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
+        let mut secret = Self(vec![0; length]);
+        write(&mut secret.0)?;
+        Ok(secret)
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// Gives up the protection, for bytes that hold no secret.
+    pub fn into_public(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
     }
 }
 

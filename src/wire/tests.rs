@@ -298,6 +298,7 @@ fn an_unlock_header_outside_the_limits_is_refused_before_any_key_is_derived() {
         &boxed(&[0x80]),
         &boxed(&[0; MAX_UNLOCK_HEADER + 1]),
         b"KPB2\xff\xff\xff\xff",
+        &valid[..valid.len() - 1],
     ] {
         assert_eq!(error(UnlockBox::read(wrong)), Some(DAMAGED));
     }
