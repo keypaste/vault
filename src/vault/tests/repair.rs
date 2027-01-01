@@ -4,8 +4,7 @@ use crate::verify::GivenUp;
 
 /// Stores an item with this raw content, as another app would.
 fn raw_item(change: &mut Change<'_>, open: &Open, item: Id, kind: u64) -> Hash {
-    use crate::tree::{Content, update};
-    let contents = change.contents(open.line.head().unwrap()).unwrap();
+    use crate::tree::Content;
     let section = open.line.section;
     let id = VersionId::new(std::array::from_fn(|at| u8::from(at > 6))).unwrap();
     let map = |kind: Option<u64>| {
@@ -34,14 +33,7 @@ fn raw_item(change: &mut Change<'_>, open: &Open, item: Id, kind: u64) -> Hash {
             content: Some(content),
         }],
     };
-    let read = |kind, pointer: &crate::tree::Pointer| contents.object(kind, pointer);
-    let root = update(&contents.roots().0, vec![row], &read, &seal).unwrap();
-    let head = open.line.head().unwrap();
-    let keys = crate::verify::open_keys(change.reader, head, &change.session.keyring).unwrap();
-    let list = &head.save.list;
-    let top = crate::tree::seal_top(Top::Current, &keys.current, &section, list, &root).unwrap();
-    let top = change.writer.add_block(&top).unwrap();
-    bare_save(change, open, |save| save.current_top = top)
+    with_rows(change, open, vec![row])
 }
 
 #[test]

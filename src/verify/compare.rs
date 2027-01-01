@@ -96,27 +96,45 @@ pub fn compare(
 fn compare_change(old: &Contents<'_>, new: &Contents<'_>, losses: &mut Losses) -> Checked<()> {
     let open_old = |kind, pointer: &Pointer| old.object(kind, pointer);
     let open_new = |kind, pointer: &Pointer| new.object(kind, pointer);
-    let mut touched = BTreeSet::new();
+    let mut rows = BTreeMap::new();
     for (before, after) in changes::<CurrentRow>(&old.current, &new.current, &open_old, &open_new)?
     {
         rule(before.is_none() || after.is_some(), "item disappeared")?;
         count_deletion(before.as_ref(), after.as_ref(), losses);
-        touched.extend(after.map(|row| row.item));
+        rows.extend(after.map(|after| (after.item, (before, after))));
     }
     let (Some(old_past), Some(new_past)) = (&old.past, &new.past) else {
         return Ok(());
     };
-    for (before, after) in changes::<HistoryRow>(old_past, new_past, &open_old, &open_new)? {
-        touched.extend(before.or(after).map(|row| row.item));
-    }
-    for item in &touched {
+    let past = changes::<HistoryRow>(old_past, new_past, &open_old, &open_new)?;
+    let past = past
+        .into_iter()
+        .filter_map(|(before, after)| before.or(after));
+    let past: BTreeSet<_> = past.map(|row| row.item).collect();
+    let limit = new.head.access.list.history_limit;
+    let mut follows = |item: &Id, before: Option<CurrentRow>, after: CurrentRow| {
+        // History needs a current row, so a new item without a changed history has none.
+        let is_bare = before.is_none() && !past.contains(item);
+        let history = |contents: &Contents<'_>| {
+            if is_bare {
+                return Ok(History::default());
+            }
+            contents.history(item)
+        };
+        let before = (before, history(old)?);
+        let after = (Some(after), history(new)?);
+        let gone = compare_versions(&before, &after, limit, losses)?;
+        rule(gone.is_empty(), "version disappeared")
+    };
+    for item in past.iter().filter(|item| !rows.contains_key(item)) {
         let after = new.row(item)?;
         rule(after.is_some(), "item disappeared")?;
-        let before = (old.row(item)?, old.history(item)?);
-        let after = (after, new.history(item)?);
-        let limit = new.head.access.list.history_limit;
-        let gone = compare_versions(&before, &after, limit, losses)?;
-        rule(gone.is_empty(), "version disappeared")?;
+        if let Some(after) = after {
+            follows(item, old.row(item)?, after)?;
+        }
+    }
+    for (item, (before, after)) in rows {
+        follows(&item, before, after)?;
     }
     Ok(())
 }

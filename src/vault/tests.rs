@@ -18,6 +18,7 @@ mod damage;
 mod keys;
 mod repair;
 mod saves;
+mod size;
 
 const PASSWORD: &str = "invented password";
 
@@ -197,6 +198,21 @@ fn bare_save(change: &Change<'_>, open: &Open, edit: impl FnOnce(&mut Save)) -> 
         .writer
         .add_block(&seal(seed, &save).unwrap())
         .unwrap()
+}
+
+/// A save that adds these rows to the current list, without a look at what they name.
+fn with_rows(change: &Change<'_>, open: &Open, rows: Vec<CurrentRow>) -> Hash {
+    let head = open.line.head().unwrap();
+    let contents = change.contents(head).unwrap();
+    let section = open.line.section;
+    let read = |kind, pointer: &crate::tree::Pointer| contents.object(kind, pointer);
+    let seal = |kind, bytes: &[u8]| change.sealed(&section, kind, bytes);
+    let root = crate::tree::update(&contents.roots().0, rows, &read, &seal).unwrap();
+    let keys = crate::verify::open_keys(change.reader, head, &change.session.keyring).unwrap();
+    let list = &head.save.list;
+    let top = crate::tree::seal_top(Top::Current, &keys.current, &section, list, &root).unwrap();
+    let top = change.writer.add_block(&top).unwrap();
+    bare_save(change, open, |save| save.current_top = top)
 }
 
 /// A save that lost every item.
