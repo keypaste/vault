@@ -89,10 +89,11 @@ def describe(folder, test):
             return {"error": word(str(error))}
 
 
-def main():
-    tests = json.loads((FOLDER / "expected.json").read_text())
+def main(folder=FOLDER):
+    """Another folder holds vaults of the engine, with the results that the engine gives."""
+    tests = json.loads((folder / "expected.json").read_text())
     for test in tests:
-        found = describe(FOLDER, test)
+        found = describe(folder, test)
         assert found == test["expected"], test["file"]
     for test in json.loads((FOLDER / "signatures.json").read_text()):
         parts = (bytes.fromhex(test[k]) for k in ("public", "message", "signature"))
@@ -102,4 +103,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(*map(Path, sys.argv[1:]))

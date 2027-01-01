@@ -9,11 +9,14 @@ use keypaste_cbor::Decoder;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use vault::contract::{Error, Hash, HeadName, Id, Place, Result};
-use vault::crypto::{sha256, verify};
+use vault::crypto::{Cost, random, sha256, verify};
+use vault::item::{Item, ItemKind};
 use vault::record::RecoveryCode;
 use vault::store::Store;
 use vault::tree::Version;
+use vault::vault::{Edit, NewLock, NewVault};
 use vault::verify::{
     Contents, LastSeen, OpenFile, OpenSection, Reader, Remembered, Unlock, Warning,
 };
@@ -217,8 +220,8 @@ fn write(encoder: &mut keypaste_cbor::Encoder<'_>, value: &Value) -> keypaste_cb
     }
 }
 
-fn open(test: &Value) -> Result<Value> {
-    let path = folder().join(test["file"].as_str().unwrap());
+fn open(folder: &Path, test: &Value) -> Result<Value> {
+    let path = folder.join(test["file"].as_str().unwrap());
     let store = Store::open_import(&path)?;
     store.read(|view| {
         let reader = Reader::new(view);
@@ -286,7 +289,7 @@ fn every_example_opens_with_the_expected_result() {
     let tests = read("expected.json");
     assert_eq!(tests.len(), 19);
     for test in tests {
-        let found = open(&test).unwrap_or_else(|error| json!({"error": word(error)}));
+        let found = open(&folder(), &test).unwrap_or_else(|error| json!({"error": word(error)}));
         let expected = &test["expected"];
         for part in ["error", "identity", "faults", "warnings"] {
             assert_eq!(
@@ -311,4 +314,109 @@ fn every_signature_case_has_the_expected_result() {
         let valid = verify(&public, &part("message"), &signature);
         assert_eq!(Value::Bool(valid), test["valid"], "{}", test["case"]);
     }
+}
+
+fn note(text: &str) -> Item {
+    let mut note = Item::new(ItemKind::Note).unwrap();
+    note.summary.title = Some(text.to_owned());
+    note
+}
+
+/// Uses the commands in a new folder and describes each file for the model.
+fn make_vaults(folder: &Path) -> Vec<Value> {
+    let lock = |file| NewLock {
+        factors: Factors {
+            password: Some("example password e\u{301}"),
+            file,
+            hardware: None,
+        },
+        cost: Cost::new(3, 65_536).unwrap(),
+        challenge: None,
+    };
+    let path = folder.join("engine.vault");
+    let new = NewVault::prepare();
+    let code = new.code().print().text().to_owned();
+    let mut vault = new.create(&path, &code, &lock(None)).unwrap().value;
+    let home = vault.home();
+    let home = vault.open_section(home).unwrap().value.0;
+    let side = vault.create_section().unwrap().value;
+    let side = vault.open_section(side).unwrap().value.0;
+    // More than one leaf, a long history and a file of two pieces.
+    let edits = (0..100).map(|number| Edit::add(note(&number.to_string())));
+    let saved = vault.save(&side, edits.collect()).unwrap().value;
+    let (item, mut version) = saved[0];
+    for number in 0..13 {
+        let edit = Edit::replace(item, vec![version], note(&format!("edit {number}")));
+        version = vault.save(&side, vec![edit]).unwrap().value[0].1;
+    }
+    let data = vec![5; 300_000];
+    let mut source = data.as_slice();
+    let edit = Edit::add(note("file")).with_file("a.bin", &mut source);
+    let with_file = vault.save(&side, vec![edit]).unwrap().value[0];
+    let moved = vault.move_item(&side, with_file.0, with_file.1, &home);
+    let moved = moved.unwrap().value;
+    let _ = vault.change_history_limit(&side, 3).unwrap();
+    let kept = vault.kept_saves(side.id()).unwrap();
+    let _ = vault.go_back(&kept[3]).unwrap();
+    let review = vault.review(side.id()).unwrap();
+    let _ = vault.sign_check(review).unwrap();
+    vault
+        .back_up(&folder.join("backup.vault"), {
+            vault::vault::Unlock::Factors(lock(None).factors)
+        })
+        .unwrap();
+    let before = vault.remembered();
+    let new_code = vault.new_code();
+    let printed = new_code.print();
+    let typed = Some((&new_code, printed.text()));
+    let key_file = b"example key file";
+    let _ = vault.change_keys(&lock(Some(key_file)), typed).unwrap();
+    let seen = vault.history(&home, moved).unwrap().current[0].0;
+    let _ = vault
+        .save(&home, vec![Edit::delete(moved, vec![seen])])
+        .unwrap();
+    vault.clean_up().unwrap();
+    let known = vault.remembered();
+    vault.lock().unwrap();
+
+    let password = "example password \u{e9}";
+    let value = |known: &Remembered| any_value(&mut Decoder::new(&known.encode().unwrap()));
+    let open = json!({"password": password, "file": shown_bytes(key_file)});
+    vec![
+        json!({"file": "engine.vault", "open": open, "remembered": value(&known),
+            "code": printed.text()}),
+        json!({"file": "backup.vault", "open": {"password": password},
+            "remembered": value(&before), "code": code}),
+    ]
+}
+
+#[test]
+fn the_reader_of_the_model_opens_the_vaults_of_the_engine() {
+    let name = format!("vault-{:?}", Hash(random()));
+    let target = std::env::temp_dir().join(name);
+    std::fs::create_dir(&target).unwrap();
+    let mut tests = make_vaults(&target);
+    for test in &mut tests {
+        let found = open(&target, test).unwrap();
+        assert!(found["faults"] == json!({}) && found["warnings"] == json!({}));
+        test["expected"] = found;
+    }
+    let bytes = serde_json::to_vec(&tests).unwrap();
+    std::fs::write(target.join("expected.json"), bytes).unwrap();
+    std::fs::copy(
+        folder().join("signatures.json"),
+        target.join("signatures.json"),
+    )
+    .unwrap();
+    // Only one job of the checks has the libraries that the model needs.
+    let result = std::env::var_os("VAULT_MODEL").map(|python| {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/open_examples.py");
+        Command::new(python)
+            .arg("-B")
+            .arg(script)
+            .arg(&target)
+            .status()
+    });
+    std::fs::remove_dir_all(&target).unwrap();
+    assert!(result.is_none_or(|result| result.unwrap().success()));
 }

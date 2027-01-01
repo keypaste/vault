@@ -34,6 +34,10 @@ jobs:
       - run: python3 -B model/run.py
       - name: Open the examples with the reader
         run: python3 -B model/open_examples.py
+      - name: Open vaults of the engine with the reader of the model
+        run: cargo test --locked --test examples
+        env:
+          VAULT_MODEL: python3
 
   desktop:
     name: Test on ${{ matrix.target }}
