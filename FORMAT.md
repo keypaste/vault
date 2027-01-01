@@ -449,7 +449,7 @@ Each block row has `hash = H(data)`. All head names:
 
 A backup contains the whole [keep set](#owner-check), and its head `"U"` starts with `"KPB2"`. **[2]** In a device file its hash matches an entry at position 8 of `"P"`'s record.
 
-**Remembered value.** The caller keeps `C([identityRecordHash, owners, sections])` outside the file. `owners` is an array of `[V,ownerRecordHash]`, `sections` of `[S,revision,saveHash]`, in increasing order. On opening, each remembered record is in the file's chain. Each remembered revision has the same hash.
+**Remembered value.** The caller keeps `C([identityRecordHash, owners, sections])` outside the file. `owners` is an array of `[V,ownerRecordHash]`, `sections` of `[S,revision,saveHash]`, in increasing order. On opening, each remembered record is in the file's chain. Each remembered revision has the same hash. A new value takes over only what these checks and the signed chain accept. A part that is refused, missing or damaged keeps its old entry. Only a section that home [gave up](#give-up) loses it.
 
 ## Invalid content
 

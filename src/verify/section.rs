@@ -149,7 +149,7 @@ impl Reader<'_> {
         Ok(line)
     }
 
-    /// As `line`, but stops before the first save or list of a newer app.
+    /// As `line` for a stored section, but stops before the first save or list of a newer app.
     ///
     /// The flag says that it stopped.
     pub fn known_line(
@@ -167,7 +167,7 @@ impl Reader<'_> {
                 {
                     return Ok((line, true));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.stored_at(Place::Block(*address))),
             }
         }
         Ok((line, false))

@@ -87,8 +87,14 @@ impl<'a> Contents<'a> {
         let content = content(version)?;
         let summary = self.object(ObjectKind::Summary, &content.summary)?;
         let details = self.object(ObjectKind::Details, &content.details)?;
-        Item::decode(summary.bytes(), details.bytes(), item, &version.id)
-            .map_err(|error| error.at(Place::Block(content.details.address)))
+        Item::decode(summary.bytes(), details.bytes(), item, &version.id).map_err(|error| {
+            let summary = Summary::decode(summary.bytes(), item, &version.id);
+            let pointer = match summary {
+                Err(Error::Damaged(_)) => &content.summary,
+                _ => &content.details,
+            };
+            error.at(Place::Block(pointer.address))
+        })
     }
 
     pub fn history(&self, item: &Id) -> Result<History> {

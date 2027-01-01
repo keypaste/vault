@@ -2,7 +2,7 @@
 use super::super::*;
 use crate::contract::{HeadName, Id, SectionId, VaultId, VersionId};
 use crate::crypto::{Cost, Key, random, sha256};
-use crate::item::{Details, Item, ItemKind, Summary};
+use crate::item::{Details, HistoryPage, Item, ItemKind, Summary};
 use crate::record::*;
 use crate::testing::Memory;
 use crate::tree::{Content, CurrentRow, Edge, HistoryRow, ObjectKind, Top, Version, seal_top};
@@ -422,6 +422,26 @@ impl World {
                 details: object(ObjectKind::Details, details.bytes()),
             }),
         }
+    }
+
+    /// The history of one item on a single page.
+    pub fn past(
+        &mut self,
+        section: &SectionId,
+        item: Id,
+        earlier: &[&Version],
+        erased: &[VersionId],
+    ) -> HistoryRow {
+        let page = HistoryPage {
+            item,
+            earlier: earlier.iter().map(|version| (*version).clone()).collect(),
+            erased: erased.to_vec(),
+            next: None,
+        };
+        let page = page.encode().unwrap();
+        let kind = ObjectKind::HistoryPage;
+        let first_page = self.memory.object(section, kind, page.bytes());
+        HistoryRow { item, first_page }
     }
 
     /// A save under the same list with exactly these rows.

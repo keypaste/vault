@@ -1,7 +1,7 @@
 //! Opens a vault file. Damage in one place closes only what the format names for it.
 use super::{Contents, Head, Line, Owner, Reader, follow, organization_keyring};
 use crate::contract::{
-    Error, Hash, HeadName, Id, IdentityId, Result, SectionId, VaultId, ensure, need,
+    Error, Hash, HeadName, Id, IdentityId, Place, Result, SectionId, VaultId, ensure, need,
 };
 use crate::crypto::{Key, sha256};
 use crate::item::{Bookmark, ItemKind, bookmark_id};
@@ -181,8 +181,9 @@ impl<'a> OpenFile<'a> {
         need(
             same_keys && !owner.is_organization,
             "vault keys differ from identity keys",
-        )?;
-        file.home = file.open_held_section(home.section, home.vault, None);
+        )
+        .map_err(|error| error.at(Place::Block(owner.address)))?;
+        file.home = file.section(home.section);
         if let Ok(contents) = &file.home.contents {
             let found = Bookmarks::of(contents);
             file.bookmarks = found.by_section;
@@ -200,9 +201,11 @@ impl<'a> OpenFile<'a> {
 
     /// The newest owner record of a vault. It must continue the one that was seen last.
     fn owner(&self, vault: VaultId) -> Result<Rc<Owner>> {
+        let newest = head(self.reader, HeadName::Owner(vault))?;
         let owner = self
             .reader
-            .owner(vault, head(self.reader, HeadName::Owner(vault))?)?;
+            .owner(vault, newest)
+            .map_err(|error| error.stored_at(Place::Block(newest)))?;
         let continues = self
             .owners
             .get(&vault)
@@ -215,35 +218,21 @@ impl<'a> OpenFile<'a> {
     ///
     /// A deleted bookmark says that the owner gave a section up.
     pub fn sections(&self, stored: impl IntoIterator<Item = SectionId>) -> BTreeSet<SectionId> {
-        let is_expected = |section: &&SectionId| {
-            Id::new(bookmark_id(section)).is_ok_and(|item| !self.given_up.contains(&item))
-        };
-        let seen = self.points.keys().filter(is_expected).copied();
+        let seen = self.points.keys().copied();
+        let seen = seen.filter(|section| !self.is_given_up(section));
         let mut sections: BTreeSet<_> = seen.chain(stored).collect();
         sections.extend(self.bookmarks.keys());
         sections.remove(&self.home_place().section);
         sections
     }
 
-    /// Opens one section. No other section is read, except the first one of its organization.
-    pub fn section(&self, section: SectionId) -> OpenSection<'a> {
-        if let Err(error) = head(self.reader, HeadName::Section(section)) {
-            return OpenSection::refused(error);
-        }
-        let vault = match self.reader.vault_of(section) {
-            Ok(vault) => vault,
-            Err(error) => return OpenSection::refused(error),
-        };
-        self.open_held_section(section, vault, self.bookmarks.get(&section))
+    fn is_given_up(&self, section: &SectionId) -> bool {
+        Id::new(bookmark_id(section)).is_ok_and(|item| self.given_up.contains(&item))
     }
 
-    fn open_held_section(
-        &self,
-        section: SectionId,
-        vault: VaultId,
-        bookmarks: Option<&Vec<Bookmark>>,
-    ) -> OpenSection<'a> {
-        let (line, mut warnings) = match self.signed_line(section, vault, bookmarks) {
+    /// Opens one section. No other section is read, except the first one of its organization.
+    pub fn section(&self, section: SectionId) -> OpenSection<'a> {
+        let (line, mut warnings) = match self.signed_line(section) {
             Ok(found) => found,
             Err(error) => return OpenSection::refused(error),
         };
@@ -256,16 +245,22 @@ impl<'a> OpenFile<'a> {
     }
 
     /// Checks the signed saves, and the points that are remembered or bookmarked.
-    fn signed_line(
-        &self,
-        section: SectionId,
-        vault: VaultId,
-        bookmarks: Option<&Vec<Bookmark>>,
-    ) -> Result<(Line, Vec<Warning>)> {
+    fn signed_line(&self, section: SectionId) -> Result<(Line, Vec<Warning>)> {
+        let newest = head(self.reader, HeadName::Section(section))?;
+        self.line_to(section, newest)
+            .map_err(|error| error.at(Place::Block(newest)))
+    }
+
+    fn line_to(&self, section: SectionId, newest: Hash) -> Result<(Line, Vec<Warning>)> {
+        let home = self.home_place();
+        let is_home = home.section == section;
+        let vault = if is_home {
+            home.vault
+        } else {
+            self.reader.vault_of(section)?
+        };
         let owner = self.owner(vault)?;
-        let chain = self
-            .reader
-            .save_chain(head(self.reader, HeadName::Section(section))?)?;
+        let chain = self.reader.save_chain(newest)?;
         let (line, is_newer) = self.reader.known_line(vault, section, &chain)?;
         let point = self.points.get(&section);
         if let Some(point) = point {
@@ -281,7 +276,6 @@ impl<'a> OpenFile<'a> {
             ensure(!is_late || !is_newer, Error::NeedsNewerApp, "newer record")?;
             need(!is_late, "save under an old owner record")?;
         }
-        let is_home = self.home_place() == Home { vault, section };
         let other_identity = is_home
             && known.access.identity != Some(self.address)
             && self.identity.body.previous.is_some();
@@ -294,6 +288,7 @@ impl<'a> OpenFile<'a> {
         if is_home {
             return Ok((line, warnings));
         }
+        let bookmarks = self.bookmarks.get(&section);
         let own = known.access.names(&self.keyring.id);
         need(own || bookmarks.is_none(), "bookmark of another identity")?;
         let directory = if own {
@@ -317,7 +312,8 @@ impl<'a> OpenFile<'a> {
         let head = line.head()?;
         let is_home = self.home_place().section == line.section;
         let is_alone = head.access.members.is_empty();
-        need(!is_home || is_alone, "home has members")?;
+        need(!is_home || is_alone, "home has members")
+            .map_err(|error| error.at(Place::Block(head.access.address)))?;
         let ring = self.holder(head)?;
         let contents = Contents::open(self.reader, head, &ring)?;
         let found = follow(self.reader, line, &ring, 0)?;
@@ -368,30 +364,45 @@ impl<'a> OpenFile<'a> {
     }
 
     /// What the caller must keep outside the file. `heads` are all heads of the file.
+    ///
+    /// Only what passed replaces an earlier value. What is refused, damaged or missing keeps it,
+    /// so the next opening finds the same fault. A section that home gave up is left out.
     pub fn remember(&self, heads: impl IntoIterator<Item = HeadName>) -> Result<Remembered> {
-        let mut found = Remembered {
-            identity_record: self.address,
-            owners: Vec::new(),
-            sections: Vec::new(),
-        };
+        let (mut owners, mut points) = (self.owners.clone(), self.points.clone());
+        points.retain(|section, _| !self.is_given_up(section));
         for name in heads {
-            match name {
-                HeadName::Owner(vault) => found.owners.push((vault, head(self.reader, name)?)),
-                HeadName::Section(section) => {
-                    let save = head(self.reader, name)?;
-                    let revision = self.reader.save_chain(save)?.len() as u64;
-                    found.sections.push(SectionPoint {
-                        section,
-                        revision,
-                        save,
-                    });
-                }
-                _ => {}
+            let passed = match name {
+                HeadName::Owner(vault) => self.owner(vault).map(|owner| {
+                    owners.insert(vault, owner.address);
+                }),
+                HeadName::Section(section) => self.accepted_point(section).map(|point| {
+                    let seen = points.entry(section).or_insert(point);
+                    // The earlier value can name a save that only a newer app understands.
+                    if seen.revision < point.revision {
+                        *seen = point;
+                    }
+                }),
+                _ => Ok(()),
+            };
+            if passed == Err(Error::Storage) {
+                return Err(Error::Storage);
             }
         }
-        found.owners.sort();
-        found.sections.sort_by_key(|point| point.section);
-        Ok(found)
+        Ok(Remembered {
+            identity_record: self.address,
+            owners: owners.into_iter().collect(),
+            sections: points.into_values().collect(),
+        })
+    }
+
+    fn accepted_point(&self, section: SectionId) -> Result<SectionPoint> {
+        let (line, _) = self.signed_line(section)?;
+        let head = line.head()?;
+        Ok(SectionPoint {
+            section,
+            revision: head.save.revision,
+            save: head.address,
+        })
     }
 }
 
@@ -443,11 +454,10 @@ impl Bookmarks {
 
 fn head(reader: &Reader<'_>, name: HeadName) -> Result<Hash> {
     let value = reader.source.head(name)?.ok_or(Error::Missing)?;
-    let place = crate::contract::Place::Head(name);
     value
         .try_into()
         .map(Hash)
-        .map_err(|_| Error::Damaged(place))
+        .map_err(|_| Error::Damaged(Place::Head(name)))
 }
 
 fn matches_last_seen(holds: bool, reason: &'static str) -> Result<()> {
@@ -471,27 +481,38 @@ fn unlock_keyring(
     identity: &IdentityRecord,
     unlock: Unlock<'_>,
 ) -> Result<Keyring> {
-    let keyring = match unlock {
-        Unlock::Factors(factors) => Keyring::decode(
-            UnlockBox::read(&stored_box(reader)?)?
-                .open(&factors)?
-                .bytes(),
-        )?,
+    let place = match unlock {
+        Unlock::Code(_) => Place::Block(identity.recovery_box),
+        _ => Place::Head(HeadName::UnlockBox),
+    };
+    open_keyring(reader, identity, unlock)
+        .and_then(|keyring| identity.check_keyring(&keyring).map(|()| keyring))
+        .map_err(|error| error.at(place))
+}
+
+fn open_keyring(
+    reader: &Reader<'_>,
+    identity: &IdentityRecord,
+    unlock: Unlock<'_>,
+) -> Result<Keyring> {
+    let open = |unlock_box: &[u8], factors: &Factors<'_>| {
+        Keyring::decode(UnlockBox::read(unlock_box)?.open(factors)?.bytes())
+    };
+    match unlock {
+        Unlock::Factors(factors) => open(&stored_box(reader)?, &factors),
         Unlock::Device(key, factors) => {
             let delivery = stored_box(reader)?;
             need(is_delivery(identity, &delivery), "device delivery")?;
             let unlock_box = open_delivery(key, &identity.id, &delivery)?;
-            Keyring::decode(UnlockBox::read(unlock_box.bytes())?.open(&factors)?.bytes())?
+            open(unlock_box.bytes(), &factors)
         }
         Unlock::Code(code) => {
             let id: &IdentityId = &identity.id;
             let same = id.0.starts_with(&code.finder) && code.keys() == identity.code;
             ensure(same, Error::DidNotOpen, "incorrect or replaced code")?;
-            open_recovery_box(&code, id, &reader.source.block(identity.recovery_box)?)?
+            open_recovery_box(&code, id, &reader.source.block(identity.recovery_box)?)
         }
-    };
-    identity.check_keyring(&keyring)?;
-    Ok(keyring)
+    }
 }
 
 fn stored_box(reader: &Reader<'_>) -> Result<Vec<u8>> {
@@ -515,7 +536,9 @@ fn unlock_box(reader: &Reader<'_>, identity: &IdentityRecord) -> Result<()> {
     if is_delivery(identity, &bytes) {
         return Ok(());
     }
-    UnlockBox::read(&bytes).map(|_| ())
+    UnlockBox::read(&bytes)
+        .map(|_| ())
+        .map_err(|error| error.at(Place::Head(HeadName::UnlockBox)))
 }
 
 fn recovery_box(reader: &Reader<'_>, identity: &IdentityRecord) -> Result<()> {

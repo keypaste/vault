@@ -1,6 +1,6 @@
 //! What a file must keep, and what cleanup can remove.
 use super::{Access, Contents, Head, Line, Reader};
-use crate::contract::{Error, Hash, HeadName, Id, Result, SectionId, VaultId, ensure};
+use crate::contract::{Error, Hash, HeadName, Id, Place, Result, SectionId, VaultId, ensure};
 use crate::crypto::sha256;
 use crate::item::{FileName, History};
 use crate::record::{AccessList, Keyring, Target, open};
@@ -105,7 +105,8 @@ pub fn removable(
 impl Reader<'_> {
     /// The vault of a section. The first access list has the address that is the section ID.
     pub(super) fn vault_of(&self, section: SectionId) -> Result<VaultId> {
-        let list = open::<AccessList>(&self.source.block(section)?)?;
+        let list = open::<AccessList>(&self.source.block(section)?)
+            .map_err(|error| error.at(Place::Block(section)))?;
         Ok(list.body.vault)
     }
 

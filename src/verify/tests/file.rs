@@ -1,7 +1,7 @@
 //! A whole file: what opens beside a fault, and what is read for it.
 use super::super::*;
 use super::world::*;
-use crate::contract::{HeadName, Id, SectionId};
+use crate::contract::{HeadName, Id, Place, SectionId};
 use crate::crypto::SecretBytes;
 use crate::item::{Imported, ItemKind, bookmark_id};
 use crate::record::*;
@@ -130,8 +130,17 @@ impl File {
     }
 
     fn remembered(&self) -> Remembered {
+        self.remembered_by(LastSeen::FirstUse)
+    }
+
+    fn remembered_after(&self, known: &Remembered) -> Remembered {
+        self.remembered_by(LastSeen::Known(known))
+    }
+
+    fn remembered_by(&self, last_seen: LastSeen<'_>) -> Remembered {
         let names: Vec<_> = self.world.memory.heads.keys().copied().collect();
-        self.first(|file| file.remember(names).unwrap()).unwrap()
+        self.open(last_seen, |file| file.remember(names).unwrap())
+            .unwrap()
     }
 }
 
@@ -326,6 +335,134 @@ fn an_older_or_another_file_does_not_pass_as_the_remembered_one() {
     );
 }
 
+#[test]
+fn what_is_refused_or_missing_keeps_its_remembered_point() {
+    let mut file = File::new();
+    let (me, home, side) = (file.me.clone(), file.home.clone(), file.side.clone());
+    let known = file.remembered();
+    let good = file.world.memory.clone();
+
+    let reader = Reader::new(&good);
+    let older = home.at(1).unwrap().address;
+    let older = reader.line(home.vault, home.section, older).unwrap();
+    let rival = file.world.write(&older, &me, Vec::new(), Vec::new());
+    file.set_line(&rival.unwrap());
+    assert_eq!(file.remembered_after(&known), known);
+    file.world.memory = good.clone();
+
+    file.world
+        .memory
+        .heads
+        .remove(&HeadName::Section(side.section));
+    assert_eq!(file.remembered_after(&known), known);
+    file.world.memory = good.clone();
+
+    // Damage in one section does not stop the others.
+    let later = file.world.check(&home, &me, |_| {}).unwrap();
+    file.set_line(&later);
+    file.damage(side.head().unwrap().address);
+    let mut expected = known.clone();
+    for point in &mut expected.sections {
+        if point.section == home.section {
+            (point.revision, point.save) = (3, later.head().unwrap().address);
+        }
+    }
+    assert_eq!(file.remembered_after(&known), expected);
+    file.world.memory = good;
+
+    let old = me;
+    change_keys(&mut file);
+    let known = file.remembered();
+    let late = file.world.check(&side, &old, |_| {}).unwrap();
+    file.set_line(&late);
+    assert_eq!(file.remembered_after(&known), known);
+}
+
+#[test]
+fn a_section_that_home_gave_up_is_forgotten() {
+    let mut file = File::new();
+    let (me, home) = (file.me.clone(), file.home.clone());
+    let known = file.remembered();
+    let [version] = &file.bookmark.versions[..] else {
+        panic!("one bookmark")
+    };
+    let gone = Version {
+        content: None,
+        ..file
+            .world
+            .version(&home.section, file.bookmark.item, 2, "gone")
+    };
+    let past = file
+        .world
+        .past(&home.section, file.bookmark.item, &[version], &[]);
+    let row = CurrentRow {
+        item: file.bookmark.item,
+        versions: vec![gone],
+    };
+    let home = file.world.write(&home, &me, vec![row], vec![past]).unwrap();
+    file.set_line(&home);
+    let side = HeadName::Section(file.side.section);
+    file.world.memory.heads.remove(&side);
+    let next = file.remembered_after(&known);
+    let sections: Vec<_> = next.sections.iter().map(|point| point.section).collect();
+    assert_eq!(sections, [home.section]);
+}
+
+#[test]
+fn damage_names_the_block_or_head_that_has_it() {
+    let mut file = File::new();
+    let (me, side) = (file.me.clone(), file.side.clone());
+    let item = item_id(1);
+    let good = file.world.memory.clone();
+
+    let mut bad = file.world.version(&side.section, item, 2, "note");
+    let other = file.world.version(&side.section, item, 2, "note");
+    let (Some(content), Some(wrong)) = (&mut bad.content, other.content) else {
+        panic!("a version with content")
+    };
+    content.summary = wrong.summary;
+    let now = content.summary.address;
+    let past = file
+        .world
+        .past(&side.section, item, &[&file.notes[0]], &[bad.id]);
+    let page = past.first_page.address;
+    let row = CurrentRow {
+        item,
+        versions: vec![bad.clone()],
+    };
+    let line = file.world.write(&side, &me, vec![row], vec![past]).unwrap();
+    let reader = Reader::new(&file.world.memory);
+    let contents = Contents::open(&reader, line.head().unwrap(), &me).unwrap();
+    let damaged = |address| Some(Error::Damaged(Place::Block(address)));
+    assert_eq!(contents.item(&item, &bad).err(), damaged(now));
+    assert_eq!(contents.history(&item).err(), damaged(page));
+
+    let unlock = Error::Damaged(Place::Head(HeadName::UnlockBox));
+    let heads = &mut file.world.memory.heads;
+    let whole = heads[&HeadName::UnlockBox].clone();
+    heads.insert(HeadName::UnlockBox, whole[..100].to_vec());
+    assert_eq!(file.first(|_| ()), Err(unlock));
+    let by_code = |file: &File| {
+        let reader = Reader::new(&file.world.memory);
+        let code = RecoveryCode::new(&me.id, crate::crypto::Key::from_slice(&[3; 32]).unwrap());
+        OpenFile::open(&reader, LastSeen::FirstUse, Unlock::Code(code))
+            .map(|file| (file.unlock_box, file.home.contents.err()))
+    };
+    assert_eq!(by_code(&file), Ok((Err(unlock), None)));
+    file.world.memory = good;
+
+    // A wrong order or too few votes in stored records are damage. No command caused them.
+    let head = file.home.head().unwrap();
+    let skips = Save {
+        revision: head.save.revision + 2,
+        previous: Some(head.address),
+        ..head.save.clone()
+    };
+    let skips = file.world.add(&me, &skips);
+    file.set(HeadName::Section(file.home.section), skips);
+    assert_eq!(by_code(&file), Ok((Ok(()), damaged(skips))));
+}
+
 /// Gives the identity and the owner new keys, as a stopped renewal leaves them.
 fn change_keys(file: &mut File) -> Keyring {
     let next = renewed(&file.me);
@@ -426,12 +563,18 @@ fn a_longer_save_or_list_shows_the_one_before_it() {
             .sections
             .iter()
             .find(|point| point.section == side.section);
-        assert_eq!(point.unwrap().revision, next.revision);
+        // The rights of the longer save are unknown, so it does not count as seen.
+        assert_eq!(point.unwrap().save, head.address);
         let shown = file.open(LastSeen::Known(&known), |file| {
             let section = file.section(side.section);
             (section.contents.unwrap().head.address, section.warnings)
         });
         assert_eq!(shown, Ok((head.address, vec![Warning::NeedsNewerApp])));
+        let mut newer = known.clone();
+        let point = |point: &&mut SectionPoint| point.section == side.section;
+        let point = newer.sections.iter_mut().find(point).unwrap();
+        (point.revision, point.save) = (next.revision, save);
+        assert_eq!(file.remembered_after(&newer), newer);
     }
 
     // A longer identity or owner record closes the file.
@@ -563,6 +706,13 @@ fn an_owner_opens_sections_with_the_keys_of_the_organization() {
     let unconfirmed = vec![Warning::DoesNotFollowTheSaveBefore];
     assert_eq!(result(&file, directory.section), (None, unconfirmed));
     file.set_line(&directory);
+
+    let votes = HeadName::Votes(vault);
+    let votes = file.world.memory.heads.insert(votes, vec![0x80]).unwrap();
+    let damaged = Some(Error::Damaged(Place::Block(vault)));
+    assert_eq!(result(&file, team.section).0, damaged);
+    let name = HeadName::Votes(vault);
+    file.world.memory.heads.insert(name, votes);
 
     // Only the sections of that vault close with its owner record.
     file.damage(vault);

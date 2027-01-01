@@ -45,6 +45,18 @@ impl Error {
             other => other,
         }
     }
+
+    /// The same fault in stored data. Out of date or a missing vote is then damage, because no
+    /// command of this person caused it.
+    pub(crate) fn stored_at(self, place: Place) -> Self {
+        match self {
+            Self::OutOfDate
+            | Self::MoreOwnersMustSign
+            | Self::InvitationNotProven
+            | Self::InvitationExpiredOrUsed => Self::Damaged(place),
+            other => other.at(place),
+        }
+    }
 }
 
 /// Refuses what breaks a rule. Each rule has its own reason, which the tests compare.

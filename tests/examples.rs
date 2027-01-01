@@ -9,7 +9,7 @@ use keypaste_cbor::Decoder;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use vault::contract::{Error, Hash, HeadName, Id, Result};
+use vault::contract::{Error, Hash, HeadName, Id, Place, Result};
 use vault::crypto::{sha256, verify};
 use vault::record::RecoveryCode;
 use vault::store::Store;
@@ -83,6 +83,7 @@ fn word(error: Error) -> &'static str {
         Error::OlderThanLastSeen => "older than last seen",
         Error::DoesNotMatchLastSeen => "does not match last seen",
         Error::Missing => "missing",
+        Error::Damaged(Place::Input) => panic!("damage without its place"),
         Error::Damaged(_) => "damaged",
         other => panic!("{other}"),
     }

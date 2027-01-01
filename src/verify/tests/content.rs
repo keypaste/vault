@@ -2,34 +2,15 @@
 use super::super::*;
 use super::world::*;
 use crate::contract::{HeadName, Id, VersionId};
-use crate::item::{FileName, FileRecord, HistoryPage};
+use crate::item::{FileName, FileRecord};
 use crate::record::*;
 use crate::testing::refused;
-use crate::tree::{CurrentRow, HistoryRow, ObjectKind, Version};
+use crate::tree::{CurrentRow, ObjectKind, Version};
 
 fn current(item: Id, versions: &[&Version]) -> CurrentRow {
     let mut versions: Vec<_> = versions.iter().map(|version| (*version).clone()).collect();
     versions.sort_by_key(|version| version.id);
     CurrentRow { item, versions }
-}
-
-fn past(
-    world: &mut World,
-    line: &Line,
-    item: Id,
-    earlier: &[&Version],
-    erased: &[VersionId],
-) -> HistoryRow {
-    let page = HistoryPage {
-        item,
-        earlier: earlier.iter().map(|version| (*version).clone()).collect(),
-        erased: erased.to_vec(),
-        next: None,
-    };
-    let page = page.encode().unwrap();
-    let kind = ObjectKind::HistoryPage;
-    let first_page = world.memory.object(&line.section, kind, page.bytes());
-    HistoryRow { item, first_page }
 }
 
 fn deletion(world: &mut World, line: &Line, item: Id, step: u64) -> Version {
@@ -75,7 +56,7 @@ fn edited(world: &mut World, limit: u64) -> Edited {
         .map(|step| world.version(&line.section, item, step, "note"))
         .collect();
     let earlier = [&versions[3], &versions[2], &versions[1], &versions[0]];
-    let row = past(world, &line, item, &earlier, &[]);
+    let row = world.past(&line.section, item, &earlier, &[]);
     let line = world
         .write(&line, &me, vec![current(item, &[&versions[4]])], vec![row])
         .unwrap();
@@ -99,7 +80,7 @@ fn a_save_loses_nothing_unseen() {
     let next = world.version(&line.section, item, 6, "next");
     let try_row =
         |world: &mut World, now: &[&Version], earlier: &[&Version], erased: &[VersionId]| {
-            let row = past(world, &line, item, earlier, erased);
+            let row = world.past(&line.section, item, earlier, erased);
             let line = world
                 .write(&line, &me, vec![current(item, now)], vec![row])
                 .unwrap();
@@ -156,7 +137,7 @@ fn the_history_limit_decides_what_can_be_erased() {
                    now: &Version,
                    earlier: &[&Version],
                    erased: &[VersionId]| {
-        let row = past(world, line, item, earlier, erased);
+        let row = world.past(&line.section, item, earlier, erased);
         world
             .write(line, &me, vec![current(item, &[now])], vec![row])
             .unwrap()
@@ -183,7 +164,7 @@ fn the_history_limit_decides_what_can_be_erased() {
     let mut old = [&a, &b, &c, &d];
     old.sort_by_key(|version| std::cmp::Reverse(version.id));
     let choose = |world: &mut World, earlier: &[&Version], erased: &[VersionId]| {
-        let row = past(world, &clash, one, earlier, erased);
+        let row = world.past(&clash.section, one, earlier, erased);
         let line = world
             .write(&clash, &me, vec![current(one, &[&chosen])], vec![row])
             .unwrap();
@@ -208,7 +189,7 @@ fn a_return_keeps_the_source_or_lists_what_is_gone() {
     let source = line.head().unwrap().clone();
     let bad = world.write(&line, &me, Vec::new(), Vec::new()).unwrap();
     let back = |world: &mut World, now: &Version, earlier: &[&Version]| {
-        let row = past(world, &line, item, earlier, &[]);
+        let row = world.past(&line.section, item, earlier, &[]);
         let roots = (
             world
                 .memory
@@ -318,8 +299,8 @@ fn a_version_belongs_to_one_item_and_one_place() {
     } = edited(world, 10);
     let other = item_id(2);
     let rows = vec![current(item, &[&v[4]]), current(other, &[&v[3]])];
-    let orphan = past(world, &line, item_id(3), &[&v[0]], &[]);
-    let twice = past(world, &line, item, &[&v[4]], &[]);
+    let orphan = world.past(&line.section, item_id(3), &[&v[0]], &[]);
+    let twice = world.past(&line.section, item, &[&v[4]], &[]);
     let line = world.write(&line, &me, rows, vec![orphan, twice]).unwrap();
     let reader = Reader::new(&world.memory);
     let contents = Contents::open(&reader, line.head().unwrap(), &me).unwrap();
@@ -422,7 +403,7 @@ fn cleanup_removes_only_what_no_kept_save_reaches() {
         .unwrap();
     let old_top = line.head().unwrap().save.current_top;
     let gone = deletion(world, &line, item, 2);
-    let erased = past(world, &line, item, &[], &[version.id]);
+    let erased = world.past(&line.section, item, &[], &[version.id]);
     let line = world
         .write(&line, &me, vec![current(item, &[&gone])], vec![erased])
         .unwrap();
@@ -461,7 +442,7 @@ fn a_section_that_waits_keeps_its_blocks_and_stops_no_other() {
         .write(&home, &me, vec![current(item, &[&secret])], Vec::new())
         .unwrap();
     let gone = deletion(world, &home, item, 2);
-    let erased = past(world, &home, item, &[], &[secret.id]);
+    let erased = world.past(&home.section, item, &[], &[secret.id]);
     let home = world
         .write(&home, &me, vec![current(item, &[&gone])], vec![erased])
         .unwrap();
