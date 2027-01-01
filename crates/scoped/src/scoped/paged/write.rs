@@ -41,7 +41,7 @@ fn stage_block(
 
 impl Entry {
     // Only the incomplete last block can change when a linear history grows.
-    fn archive(
+    pub(in crate::scoped) fn archive(
         &mut self,
         profile: Pages,
         store: &dyn Store,

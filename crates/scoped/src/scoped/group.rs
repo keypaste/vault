@@ -116,6 +116,20 @@ impl Group {
         self.rows.is_empty()
     }
 
+    /// Reuse the record, history and attachment rules on a verified slice of an indexed group.
+    pub(super) fn fragment(
+        key: GroupKey,
+        writers: Writers,
+        head: Option<Checkpoint>,
+        rows: Vec<Entry>,
+    ) -> Result<Self> {
+        let mut group = Self::with_format(key, writers, Format::CompactLogin);
+        group.accepted = head;
+        group.replace_rows(rows)?;
+        group.dirty = false;
+        Ok(group)
+    }
+
     pub(super) fn install_generation(
         &mut self,
         rows: Vec<Entry>,

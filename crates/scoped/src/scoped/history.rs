@@ -86,8 +86,10 @@ impl Group {
     }
 
     pub(super) fn verify_all(&self, store: &dyn Store) -> Result<()> {
-        self.inspect_versions(store, |issue| Err(issue.reason))
-            .map(drop)
+        self.inspect_versions(store, &mut Default::default(), None, |issue| {
+            Err(issue.reason)
+        })
+        .map(drop)
     }
 
     /// Best-effort full inspection of this version. A changed head invalidates the report.
@@ -97,15 +99,17 @@ impl Group {
         store: &dyn Store,
         mut report: impl FnMut(Issue),
     ) -> Result<Inspection> {
-        self.inspect_versions(store, |issue| {
+        self.inspect_versions(store, &mut Default::default(), None, |issue| {
             report(issue);
             Ok(())
         })
     }
 
-    fn inspect_versions(
+    pub(super) fn inspect_versions(
         &self,
         store: &dyn Store,
+        versions: &mut std::collections::HashSet<Id>,
+        accepted: Option<(&Group, &dyn Store)>,
         mut report: impl FnMut(Issue) -> Result<()>,
     ) -> Result<Inspection> {
         self.ensure_current(store)?;
@@ -113,14 +117,29 @@ impl Group {
             records: self.len(),
             ..Default::default()
         };
-        let mut versions = std::collections::HashSet::new();
         for entry in &self.rows {
-            let entry = entry.checked_versions(&self.key, store, &mut versions)?;
+            let entry = entry.checked_versions(&self.key, store, versions)?;
+            let base = accepted
+                .map(|(prior, source)| {
+                    let before = prior.entry(entry.current.id())?;
+                    let known: std::collections::HashSet<_> =
+                        before.versions().map(Ticket::version).collect();
+                    Ok((prior, source, before, known))
+                })
+                .transpose()?;
+            let mut inherited = false;
             // Rotation reuses each immutable file version within this record.
             let mut files = std::collections::HashMap::new();
             for ticket in entry.versions() {
                 let record = ticket.id();
                 let revision = ticket.version();
+                // The caller has proved equality of the complete signed tickets against a trusted base.
+                if base
+                    .as_ref()
+                    .is_some_and(|(_, _, _, known)| known.contains(&revision))
+                {
+                    continue;
+                }
                 counts.revisions += 1;
                 let contents = match self.read_ticket(store, &entry, ticket) {
                     Ok(contents) => contents,
@@ -136,6 +155,25 @@ impl Group {
                         continue;
                     }
                 };
+                // Read the prior signed record only when a new revision actually refers to files.
+                if !inherited
+                    && !contents.files().is_empty()
+                    && let Some((prior, source, before, _)) = &base
+                {
+                    for tip in before.tips() {
+                        let old = prior.read_ticket(*source, before, tip)?;
+                        for file in old.files() {
+                            let digest = file.ticket.file_fingerprint()?;
+                            let cached = files
+                                .entry(file.ticket.version())
+                                .or_insert((digest, Ok(())));
+                            if cached.0 != digest {
+                                return Err(INVALID);
+                            }
+                        }
+                    }
+                    inherited = true;
+                }
                 for file in contents.files() {
                     counts.files += 1;
                     let id = file.ticket.id();

@@ -18,7 +18,7 @@ fn size(write: &impl Fn(&mut Encoder<'_>) -> Encoded<()>) -> Result<usize> {
     e.finish().map_err(|_| INVALID)
 }
 
-fn encode(write: impl Fn(&mut Encoder<'_>) -> Encoded<()>) -> Result<Zeroizing<Vec<u8>>> {
+pub(in crate::scoped) fn encode(write: impl Fn(&mut Encoder<'_>) -> Encoded<()>) -> Result<Zeroizing<Vec<u8>>> {
     encode_sized(size(&write)?, write)
 }
 
@@ -42,7 +42,7 @@ fn short(d: &mut Decoder<'_>) -> Result<u16> {
     u16::try_from(d.uint().map_err(|_| INVALID)?).map_err(|_| UNSUPPORTED)
 }
 
-fn write_pin(e: &mut Encoder<'_>, pin: Option<Checkpoint>) -> Encoded<()> {
+pub(in crate::scoped) fn write_pin(e: &mut Encoder<'_>, pin: Option<Checkpoint>) -> Encoded<()> {
     if let Some(pin) = pin {
         e.array(2)?;
         e.bytes(&pin.digest())?;
@@ -52,7 +52,7 @@ fn write_pin(e: &mut Encoder<'_>, pin: Option<Checkpoint>) -> Encoded<()> {
     }
 }
 
-fn pin(d: &mut Decoder<'_>) -> Result<Option<Checkpoint>> {
+pub(in crate::scoped) fn pin(d: &mut Decoder<'_>) -> Result<Option<Checkpoint>> {
     if d.is_null() {
         d.null().map_err(|_| INVALID)?;
         return Ok(None);

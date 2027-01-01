@@ -41,6 +41,21 @@ pub enum Disclosure<'a> {
 
 // One cached replacement per immutable source version, discarded at the next record.
 type Renewals = HashMap<Id, ([u8; 32], Ticket)>;
+
+#[derive(Clone, Copy)]
+pub(super) struct RekeyStores<'a> {
+    pub(super) source: &'a dyn Store,
+    pub(super) destination: &'a dyn Store,
+}
+
+impl<'a> RekeyStores<'a> {
+    fn in_place(store: &'a dyn Store) -> Self {
+        Self {
+            source: store,
+            destination: store,
+        }
+    }
+}
 type Selections<'a> = HashMap<(Id, Id), &'a [(Id, Id)]>;
 
 impl<'a> Disclosure<'a> {
@@ -161,7 +176,7 @@ impl Group {
         };
         let mut next = self.successor(key, writers)?;
         if matches!(access, Disclosure::All) {
-            self.renew_all(store, &mut next, signer, retain)?;
+            self.renew_all(RekeyStores::in_place(store), &mut next, signer, retain)?;
             self.ensure_current(store)?;
             return Ok(next);
         }
@@ -219,9 +234,9 @@ impl Group {
     }
 
     // A full rekey preserves unresolved choices, including when the owner changes password.
-    fn renew_all(
+    pub(super) fn renew_all(
         &self,
-        store: &dyn Store,
+        stores: RekeyStores<'_>,
         next: &mut Group,
         signer: &SigningKey,
         retain: &mut dyn FnMut(Renewal<'_>) -> Result<()>,
@@ -231,15 +246,15 @@ impl Group {
         let mut versions = HashSet::new();
         for entry in &self.rows {
             let mut renewed = Renewals::new();
-            let entry = entry.checked_versions(&self.key, store, &mut versions)?;
+            let entry = entry.checked_versions(&self.key, stores.source, &mut versions)?;
             rows.push(order::renewed(&entry, |old| {
-                let mut row = self.read_ticket(store, &entry, old)?;
-                self.renew_files(store, next, signer, &mut row, &mut renewed, retain)?;
+                let mut row = self.read_ticket(stores.source, &entry, old)?;
+                self.renew_files(stores, next, signer, &mut row, &mut renewed, retain)?;
                 for file in row.files() {
                     staged.extend(file.ticket.parts());
                 }
                 let fresh = next.key.stage_version(
-                    store,
+                    stores.destination,
                     signer,
                     ObjectKind::Record,
                     row.id(),
@@ -267,13 +282,20 @@ impl Group {
         mut row: Record,
         renewed: &mut Renewals,
     ) -> Result<Id> {
-        self.renew_files(store, next, signer, &mut row, renewed, &mut |_| Ok(()))?;
+        self.renew_files(
+            RekeyStores::in_place(store),
+            next,
+            signer,
+            &mut row,
+            renewed,
+            &mut |_| Ok(()),
+        )?;
         next.put(store, signer, &row)
     }
 
     fn renew_files(
         &self,
-        store: &dyn Store,
+        stores: RekeyStores<'_>,
         next: &Group,
         signer: &SigningKey,
         row: &mut Record,
@@ -289,10 +311,14 @@ impl Group {
                 }
                 copy.clone()
             } else {
-                let data = self.read_file(store, row, old.id())?;
-                let fresh =
-                    next.key
-                        .stage_version(store, signer, ObjectKind::File, old.id(), &data)?;
+                let data = self.read_file(stores.source, row, old.id())?;
+                let fresh = next.key.stage_version(
+                    stores.destination,
+                    signer,
+                    ObjectKind::File,
+                    old.id(),
+                    &data,
+                )?;
                 retain(Renewal {
                     record: row.id(),
                     source: self.scope(),

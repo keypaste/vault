@@ -124,11 +124,20 @@ impl GroupKey {
         body: &[u8],
         format: Format,
     ) -> Result<Vec<u8>> {
+        self.seal_signed(writer, body, format.update())
+    }
+
+    pub(super) fn seal_signed(
+        &self,
+        writer: &SigningKey,
+        body: &[u8],
+        header: &[u8; 8],
+    ) -> Result<Vec<u8>> {
         if body.len() > LIMIT - HEADER - OVERHEAD - ED_SIGNATURE {
             return Err(UNSUPPORTED);
         }
         let mut packet = Vec::with_capacity(HEADER + OVERHEAD + body.len() + ED_SIGNATURE);
-        packet.extend_from_slice(format.update());
+        packet.extend_from_slice(header);
         packet.extend_from_slice(&ED25519.to_be_bytes());
         packet.extend_from_slice(&(ED_SIGNATURE as u32).to_be_bytes());
         let mut binding = self.scope.context(3);
@@ -155,7 +164,16 @@ impl GroupKey {
         packet: &[u8],
         format: Format,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if !packet.starts_with(format.update()) || packet.len() > LIMIT {
+        self.open_signed(expected_writer, packet, format.update())
+    }
+
+    pub(super) fn open_signed(
+        &self,
+        expected_writer: &[u8; 32],
+        packet: &[u8],
+        prefix: &[u8; 8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if !packet.starts_with(prefix) || packet.len() > LIMIT {
             return Err(UNSUPPORTED);
         }
         let (header, rest) = packet.split_at_checked(HEADER).ok_or(INVALID)?;

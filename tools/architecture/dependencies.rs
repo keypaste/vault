@@ -33,7 +33,7 @@ fn layers(parent: &str) -> &'static [&'static str] {
         "vault_scoped/scoped" => &[
             ".",
             "exchange",
-            "owned session",
+            "owned session indexed",
             "rotation",
             "archive",
             "merge",
@@ -51,6 +51,13 @@ fn layers(parent: &str) -> &'static [&'static str] {
         ],
         "vault_scoped/scoped/exchange" => &[".", "desktop", "import", "export", "report"],
         "vault_scoped/scoped/owned" => &["merge migration portable", "replica", "."],
+        "vault_scoped/scoped/indexed" => &[
+            "replica generation join",
+            "audit changes",
+            ".",
+            "tree",
+            "wire",
+        ],
         "vault_scoped/scoped/merge" => &[".", "review"],
         "vault_scoped/scoped/group" => &["join publish", "edit load read", "."],
         "vault_scoped/scoped/paged" => &["write", "read", "codec", "writers", "."],
@@ -140,6 +147,7 @@ fn engines_depend_only_on_their_foundation() {
                     from.strip_prefix("vault_scoped/scoped/"),
                     Some(
                         "version/cbor"
+                            | "indexed/wire"
                             | "paged/codec"
                             | "wire/catalog"
                             | "wire/values"

@@ -25,11 +25,26 @@ const MAX_ANCESTORS: usize = 1024;
 const MAX_OBJECTS: usize = 262_144;
 
 // Read only from local replicas. A failed merge can leave unreferenced ciphertext.
-struct Combined<'a> {
+pub(super) struct Combined<'a> {
     local: &'a dyn Store,
     peer: &'a dyn Store,
     checked: RefCell<HashSet<Bytes<32>>>,
     copied: Cell<bool>,
+}
+
+impl<'a> Combined<'a> {
+    pub(super) fn copied(&self) -> bool {
+        self.copied.get()
+    }
+
+    pub(super) fn new(local: &'a dyn Store, peer: &'a dyn Store) -> Self {
+        Self {
+            local,
+            peer,
+            checked: RefCell::new(HashSet::new()),
+            copied: Cell::new(false),
+        }
+    }
 }
 
 impl Store for Combined<'_> {
@@ -69,30 +84,41 @@ impl Store for Combined<'_> {
     }
 }
 
-impl Group {
-    // Walk signed links within a generation. A compacted side branch can be missing.
-    fn descends(&self, store: &dyn Store, tip: Checkpoint, base: Checkpoint) -> Result<()> {
-        let mut queue = VecDeque::from([tip]);
-        let mut seen = HashSet::new();
-        let mut remaining = ANCESTRY_BYTES;
-        while let Some(pin) = queue.pop_front() {
-            if pin == base {
-                return Ok(());
-            }
-            if !seen.insert(pin.address()) {
-                continue;
-            }
-            if seen.len() > MAX_ANCESTORS {
-                return Err(UNSUPPORTED);
-            }
-            let packet = match store.get(&pin.address()) {
-                Err(IO) if pin != tip => continue,
-                result => result?,
-            };
-            remaining = remaining.checked_sub(packet.len()).ok_or(UNSUPPORTED)?;
-            queue.extend(self.parents(store, pin, &packet)?.into_iter().flatten());
+// Walk signed links within a generation. A compacted side branch can be missing.
+pub(super) fn reaches(
+    store: &dyn Store,
+    tip: Checkpoint,
+    base: Checkpoint,
+    parents: impl Fn(Checkpoint, &[u8]) -> Result<[Option<Checkpoint>; 2]>,
+) -> Result<()> {
+    let mut queue = VecDeque::from([tip]);
+    let mut seen = HashSet::new();
+    let mut remaining = ANCESTRY_BYTES;
+    while let Some(pin) = queue.pop_front() {
+        if pin == base {
+            return Ok(());
         }
-        Err("missing_common_ancestor")
+        if !seen.insert(pin.address()) {
+            continue;
+        }
+        if seen.len() > MAX_ANCESTORS {
+            return Err(UNSUPPORTED);
+        }
+        let packet = match store.get(&pin.address()) {
+            Err(IO) if pin != tip => continue,
+            result => result?,
+        };
+        remaining = remaining.checked_sub(packet.len()).ok_or(UNSUPPORTED)?;
+        queue.extend(parents(pin, &packet)?.into_iter().flatten());
+    }
+    Err("missing_common_ancestor")
+}
+
+impl Group {
+    fn descends(&self, store: &dyn Store, tip: Checkpoint, base: Checkpoint) -> Result<()> {
+        reaches(store, tip, base, |pin, packet| {
+            self.parents(store, pin, packet)
+        })
     }
 
     /// Require the same continuity checks as a merge of two copies of the same tip.
@@ -127,12 +153,7 @@ impl Group {
         if remote.format() != self.format() {
             return Err(INVALID);
         }
-        let combined = Combined {
-            local,
-            peer,
-            checked: RefCell::new(HashSet::new()),
-            copied: Cell::new(false),
-        };
+        let combined = Combined::new(local, peer);
         // A staged repair must be published even if every logical row is unchanged.
         let mut draft = Self::open(&combined, self.key.clone(), self.writers.clone(), saved)?;
         let ancestor = self.base_entries(&combined, base)?;

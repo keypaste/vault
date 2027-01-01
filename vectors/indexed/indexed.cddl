@@ -1,0 +1,16 @@
+; Append to ../scoped5/scoped.cddl and ../compact/records.cddl.
+; Use history5 for history pages and compact-record for record bodies.
+; Check path bindings, row counts, ordering and signature rules separately.
+indexed-root = [
+  previous: pin / null,
+  merged: pin / null,
+  renewed-from: pin / null,
+  operation: id,
+  authority: digest,
+  tree: indexed-edge / null
+]
+indexed-edge = [rows: 1..67108864, address: digest]
+indexed-node = indexed-branch / indexed-leaf
+indexed-branch = [kind: 0, children: [1*64 indexed-child]]
+indexed-child = [slot: 0..63, edge: indexed-edge]
+indexed-leaf = [kind: 1, page: bstr .cbor current5]
