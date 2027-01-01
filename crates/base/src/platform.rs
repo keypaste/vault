@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{close, lock_file, regular, replace, single_file};
+pub use unix::{close, lock_file, regular, replace, single_file, writable_regular};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{close, lock_file, publish_new, regular, replace, single_file};
+pub use windows::{close, lock_file, publish_new, regular, replace, single_file, writable_regular};
 
 // Anchor relative paths without resolving the final component through a symbolic link.
 pub fn local_path(path: &Path) -> Result<PathBuf> {
@@ -33,4 +33,27 @@ pub fn local_path(path: &Path) -> Result<PathBuf> {
         parent
     };
     Ok(fs::canonicalize(parent).map_err(|_| IO)?.join(name))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_requires_a_single_existing_name() -> Result<()> {
+        let mut id = [0_u8; 16];
+        crate::crypto::init()?;
+        crate::crypto::random(&mut id);
+        let dir = std::env::temp_dir().join(format!("vault-handle-{}", crate::crypto::hex(&id)));
+        fs::create_dir(&dir).map_err(|_| IO)?;
+        let path = dir.join("data");
+        let alias = dir.join("other");
+        assert!(writable_regular(&path).is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"abc").map_err(|_| IO)?;
+        assert_eq!(writable_regular(&path)?.1, 3);
+        fs::hard_link(&path, &alias).map_err(|_| IO)?;
+        assert!(matches!(writable_regular(&path), Err("unsafe_file")));
+        assert_eq!(fs::read(&alias).map_err(|_| IO)?, b"abc");
+        fs::remove_dir_all(dir).map_err(|_| IO)
+    }
 }

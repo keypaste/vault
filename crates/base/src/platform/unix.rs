@@ -7,14 +7,27 @@ use std::path::Path;
 pub use fs::rename as replace;
 
 pub fn regular(path: &Path) -> Result<(File, u64)> {
+    open(path, false)
+}
+
+/// Append and commit through the same checked handle. Never modify an aliased file.
+pub fn writable_regular(path: &Path) -> Result<(File, u64)> {
+    open(path, true)
+}
+
+fn open(path: &Path, write: bool) -> Result<(File, u64)> {
     let file = OpenOptions::new()
         .read(true)
+        .write(write)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| IO)?;
     let metadata = file.metadata().map_err(|_| IO)?;
     if !metadata.is_file() {
         return Err(IO);
+    }
+    if write && metadata.nlink() != 1 {
+        return Err("unsafe_file");
     }
     Ok((file, metadata.len()))
 }

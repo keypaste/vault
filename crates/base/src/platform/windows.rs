@@ -78,25 +78,38 @@ fn information(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn open(path: &Path) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
+fn open(path: &Path, write: bool) -> Result<(File, BY_HANDLE_FILE_INFORMATION)> {
     validate_path(path)?;
     let file = OpenOptions::new()
         .read(true)
+        .write(write)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|_| IO)?;
     let info = information(&file)?;
+    if write && info.nNumberOfLinks != 1 {
+        return Err("unsafe_file");
+    }
     Ok((file, info))
 }
 
 pub fn regular(path: &Path) -> Result<(File, u64)> {
-    let (file, info) = open(path)?;
+    disk_file(path, false)
+}
+
+/// Modify only the checked, unaliased disk file.
+pub fn writable_regular(path: &Path) -> Result<(File, u64)> {
+    disk_file(path, true)
+}
+
+fn disk_file(path: &Path, write: bool) -> Result<(File, u64)> {
+    let (file, info) = open(path, write)?;
     let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
     Ok((file, size))
 }
 
 pub fn single_file(path: &Path) -> Result<()> {
-    let (_, info) = open(path)?;
+    let (_, info) = open(path, false)?;
     if info.nNumberOfLinks != 1 {
         return Err("unsafe_file");
     }
