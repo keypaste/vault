@@ -1,4 +1,5 @@
 /target/
 .DS_Store
 *.vault
-!/docs/vault/model/examples/*.vault
+!/model/examples/*.vault
+__pycache__/

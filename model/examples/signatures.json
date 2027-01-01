@@ -1,0 +1,58 @@
+[
+ {
+  "case": "ordinary",
+  "public": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "message": "6578616d706c65",
+  "signature": "8805145874501e0f04bc0eb2a1da51e1daa706d848cd0af4c2ba3c40ff258468bc541e4671a7c943a795409cc5aaa77e86adaa440467dc072df41f4c1b61fc0e",
+  "valid": true
+ },
+ {
+  "case": "first half with a small-order part",
+  "public": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "message": "6578616d706c65",
+  "signature": "4c261951fba9f4ba7ece40431f212269f58becc2473c54cecda0e8f1e6f9d2537cad45286421b4034216daa694e9f9dbedcda2d318909ebe3f9b72973d50dd0f",
+  "valid": false
+ },
+ {
+  "case": "public key with a small-order part",
+  "public": "b154bd62188ae283dd187fefe8c31f5e276edf083b4cff11c9d5cff856c74440",
+  "message": "6578616d706c652034",
+  "signature": "b31b20f50426242514d81b383548bd90de72fd0b8cf2382a88f9f52ce5076b23694264fe7521102e17f1b54af241fbf0b3a3c98e9eec747bda1185c1d62c7703",
+  "valid": true
+ },
+ {
+  "case": "changed message",
+  "public": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "message": "4578616d706c65",
+  "signature": "8805145874501e0f04bc0eb2a1da51e1daa706d848cd0af4c2ba3c40ff258468bc541e4671a7c943a795409cc5aaa77e86adaa440467dc072df41f4c1b61fc0e",
+  "valid": false
+ },
+ {
+  "case": "second half not below the group order",
+  "public": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "message": "6578616d706c65",
+  "signature": "8805145874501e0f04bc0eb2a1da51e1daa706d848cd0af4c2ba3c40ff258468a92814a38b0adc9b7d32383fa4a4869386adaa440467dc072df41f4c1b61fc1e",
+  "valid": false
+ },
+ {
+  "case": "small-order public key",
+  "public": "0100000000000000000000000000000000000000000000000000000000000000",
+  "message": "6578616d706c65",
+  "signature": "b31b20f50426242514d81b383548bd90de72fd0b8cf2382a88f9f52ce5076b23e878dca548664051e5e695d8c157b538a506f9a3dd9f0e9cfed7f4de62238207",
+  "valid": false
+ },
+ {
+  "case": "noncanonical public key",
+  "public": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "message": "6578616d706c65",
+  "signature": "b31b20f50426242514d81b383548bd90de72fd0b8cf2382a88f9f52ce5076b23e878dca548664051e5e695d8c157b538a506f9a3dd9f0e9cfed7f4de62238207",
+  "valid": false
+ },
+ {
+  "case": "small-order first half",
+  "public": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "message": "6578616d706c65",
+  "signature": "010000000000000000000000000000000000000000000000000000000000000032424bdd90710b8121266c12f33d163edbfd8927a1bd658f13a2f6d73504560f",
+  "valid": false
+ }
+]
