@@ -1,3 +1,4 @@
+#![allow(clippy::arithmetic_side_effects)]
 use super::*;
 use crate::testing::Folder;
 use std::fs;
@@ -205,9 +206,8 @@ fn damage_names_its_place_and_a_good_copy_repairs_it() {
         "zeroblob(4000000)",
     ] {
         alter(&path, &format!("UPDATE head SET name = {name}"));
-        let store = Store::open(&path).unwrap();
-        let found = store.read(|view| view.head_names());
-        assert!(matches!(found, Err(Error::Damaged(_))), "{name}");
+        let found = Store::open(&path).err();
+        assert!(matches!(found, Some(Error::Damaged(_))), "{name}");
     }
 }
 
@@ -293,6 +293,104 @@ fn bytes_that_are_not_a_database_are_refused() {
             assert_eq!(store.err(), Some(Error::Damaged(Place::File)));
         }
     }
+}
+
+#[test]
+fn an_unknown_head_name_refuses_the_file() {
+    let folder = Folder::new();
+    let path = folder.path("a.vault");
+    let mut store = created(&path);
+    alter(&path, "INSERT INTO head VALUES (x'51', x'01')");
+    let damaged = Error::Damaged(Place::HeadName);
+    assert_eq!(store.read(nothing), Err(damaged));
+    let next = change(b"next", value(1), value(2));
+    assert_eq!(store.save(&next, nothing), Err(damaged));
+    store.close().unwrap();
+    assert_eq!(Store::open(&path).err(), Some(damaged));
+    assert_eq!(Store::open_import(&path).err(), Some(damaged));
+}
+
+/// An inner page of a table. The last child has the greatest row IDs.
+fn branch(children: &[u32], page: usize) -> Vec<u8> {
+    let start = if page == 1 { 100 } else { 0 };
+    let mut bytes = vec![0; 4_096];
+    let (last, others) = children.split_last().unwrap();
+    let content = 4_096 - 5 * others.len();
+    bytes[start] = 5;
+    bytes[start + 3..start + 5].copy_from_slice(&(others.len() as u16).to_be_bytes());
+    bytes[start + 5..start + 7].copy_from_slice(&(content as u16).to_be_bytes());
+    bytes[start + 8..start + 12].copy_from_slice(&last.to_be_bytes());
+    for (at, child) in others.iter().enumerate() {
+        let (cell, pointer) = (content + 5 * at, start + 12 + 2 * at);
+        bytes[pointer..pointer + 2].copy_from_slice(&(cell as u16).to_be_bytes());
+        bytes[cell..cell + 4].copy_from_slice(&child.to_be_bytes());
+        bytes[cell + 4] = 9;
+    }
+    bytes
+}
+
+/// Adds six levels above the rows of a table. Each level has 500 ways to the next one, so
+/// walking them all would never end.
+fn with_many_ways(mut bytes: Vec<u8>, root: usize, leaves: [Vec<u8>; 2]) -> Vec<u8> {
+    let real = u32::try_from(bytes.len() / 4_096).unwrap() + 1;
+    let repeated = real + 1;
+    bytes.extend(leaves.concat());
+    for level in 0..6 {
+        bytes.extend(branch(&[repeated + level; 500], 2));
+    }
+    let start = (root - 1) * 4_096;
+    let header = if root == 1 { 100 } else { 0 };
+    let page = branch(&[real, repeated + 6], root);
+    bytes[start + header..start + 4_096].copy_from_slice(&page[header..]);
+    let pages = u32::try_from(bytes.len() / 4_096).unwrap();
+    bytes[28..32].copy_from_slice(&pages.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn pages_that_lead_to_the_same_rows_do_not_keep_an_opening_busy() {
+    let folder = Folder::new();
+    let path = folder.path("a.vault");
+    created(&path).close().unwrap();
+    let whole = fs::read(&path).unwrap();
+    let started = std::time::Instant::now();
+    let damaged = Some(Error::Damaged(Place::File));
+
+    // The schema: its real rows, then only the row of one index, which SQLite accepts again.
+    let mut rows = whole[..4_096].to_vec();
+    rows[..16].copy_from_slice(&whole[100..116]);
+    rows[16..116].fill(0);
+    let mut one = rows.clone();
+    one[3..5].copy_from_slice(&1_u16.to_be_bytes());
+    one[8..10].copy_from_slice(&rows[10..12]);
+    let schema = with_many_ways(whole.clone(), 1, [rows, one]);
+    fs::write(&path, schema).unwrap();
+    assert_eq!(Store::open(&path).err(), damaged);
+    assert_eq!(Store::open_import(&path).err(), damaged);
+
+    // The blocks: the integrity check of an import visits each page once.
+    let blocks = whole[4_096..8_192].to_vec();
+    let blocks = with_many_ways(whole, 2, [blocks.clone(), blocks]);
+    fs::write(&path, blocks).unwrap();
+    assert_eq!(Store::open_import(&path).err(), damaged);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_repeated_address_is_damage() {
+    let folder = Folder::new();
+    let path = folder.path("a.vault");
+    let mut store = created(&path);
+    let next = change(b"second", value(1), value(2));
+    store.save(&next, nothing).unwrap();
+    store.close().unwrap();
+    // The index of the blocks is page 3. Both of its rows become the first one.
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes[8_192..8_197], [10, 0, 0, 0, 2]);
+    bytes.copy_within(8_200..8_202, 8_202);
+    fs::write(&path, bytes).unwrap();
+    let found = Store::open(&path).unwrap().read(|view| view.addresses());
+    assert_eq!(found, Err(Error::Damaged(Place::File)));
 }
 
 // The free page list and the indexes are damaged without any effect on the other checks.

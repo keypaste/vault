@@ -12,7 +12,8 @@ publish = false
 
 [dependencies]
 keypaste-cbor = { git = "https://github.com/keypaste/cbor", rev = "970c41859d0686a539834000b640be204be01e55" }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled", "limits"] }
+# "hooks" gives the limit on the steps of a statement.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "limits"] }
 zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]

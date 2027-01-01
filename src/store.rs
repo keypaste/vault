@@ -18,6 +18,8 @@ const APPLICATION_ID: i64 = 0x4B50_5632;
 const USER_VERSION: i64 = 2;
 const PAGE_SIZE: i64 = 4_096;
 const ROW_LIMIT: i32 = 3 << 20;
+/// Far more than the schema needs. In a hostile one, many pages can lead to the same rows.
+const SCHEMA_STEPS: i32 = 1_000;
 const WAIT_FOR_OTHERS: Duration = Duration::from_secs(5);
 const BLOCK_TABLE: &str =
     "CREATE TABLE block (hash BLOB NOT NULL UNIQUE, data BLOB NOT NULL) STRICT";
@@ -70,9 +72,12 @@ fn failure(error: &rusqlite::Error, place: Place) -> Error {
     match error {
         Sql::InvalidColumnType(..) => Error::Damaged(place),
         _ => match error.sqlite_error_code() {
-            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::TooBig) => {
-                Error::Damaged(place)
-            }
+            Some(
+                ErrorCode::DatabaseCorrupt
+                | ErrorCode::NotADatabase
+                | ErrorCode::TooBig
+                | ErrorCode::OperationInterrupted,
+            ) => Error::Damaged(place),
             _ => Error::Storage,
         },
     }
@@ -157,7 +162,9 @@ impl<'a> View<'a> {
         {
             return Err(Error::Damaged(Place::File));
         }
-        Ok(Self { connection })
+        let view = Self { connection };
+        view.head_names()?;
+        Ok(view)
     }
 
     pub fn head_names(&self) -> Result<BTreeSet<HeadName>> {
@@ -217,10 +224,15 @@ impl<'a> View<'a> {
             .connection
             .prepare("SELECT hash FROM block")
             .map_err(in_file)?;
-        let rows = statement
-            .query_map([], |row| row.get(0).map(Hash))
-            .map_err(in_file)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(in_file)
+        let mut rows = statement.query([]).map_err(in_file)?;
+        let mut addresses = BTreeSet::new();
+        while let Some(row) = rows.next().map_err(in_file)? {
+            // A repeated address shows pages that lead back to the same rows, possibly endlessly.
+            if !addresses.insert(row.get(0).map(Hash).map_err(in_file)?) {
+                return Err(Error::Damaged(Place::File));
+            }
+        }
+        Ok(addresses)
     }
 }
 
@@ -237,7 +249,7 @@ impl Source for View<'_> {
 fn has_exact_schema(connection: &Connection) -> rusqlite::Result<bool> {
     type Row = (String, String, String, Option<String>);
     let mut statement =
-        connection.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")?;
+        connection.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema LIMIT 5")?;
     let rows = statement.query_map([], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?;
@@ -273,10 +285,12 @@ impl Store {
         platform::create_empty(&path)?;
         let mut store = Self::connect(&path, Beside::Journal, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let value = store.save_after(change, verify, |connection| {
-            let objects: i64 = connection
-                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            let has_objects: bool = connection
+                .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
+                    row.get(0)
+                })
                 .map_err(in_file)?;
-            if objects != 0 {
+            if has_objects {
                 return Err(Error::InvalidInput);
             }
             connection
@@ -338,8 +352,13 @@ impl Store {
             return Err(Error::Damaged(Place::File));
         }
         let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let connection = Connection::open_with_flags(path, flags).map_err(in_file)?;
-        configure(&connection).map_err(in_file)?;
+        let mut connection = Connection::open_with_flags(path, flags).map_err(in_file)?;
+        // The first settings load the schema.
+        connection
+            .progress_handler(SCHEMA_STEPS, Some(|| true))
+            .and_then(|()| configure(&connection))
+            .and_then(|()| connection.progress_handler(0, None::<fn() -> bool>))
+            .map_err(in_file)?;
         Ok(Self { connection })
     }
 
