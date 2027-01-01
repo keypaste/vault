@@ -1,10 +1,10 @@
 //! Comparison, retention and the keep set.
 use super::super::*;
 use super::world::*;
-use crate::contract::{HeadName, Id, VersionId};
+use crate::contract::{HeadName, Id, Source, VersionId};
 use crate::item::{FileName, FileRecord};
 use crate::record::*;
-use crate::testing::refused;
+use crate::testing::{Memory, refused};
 use crate::tree::{CurrentRow, HistoryRow, ObjectKind, Version};
 
 fn current(item: Id, versions: &[&Version]) -> CurrentRow {
@@ -503,4 +503,106 @@ fn a_section_that_waits_keeps_its_blocks_and_stops_no_other() {
     assert!(!removed.contains(&details));
     let first = other.at(1).unwrap().save.current_top;
     assert!(!removed.contains(&first));
+}
+
+/// A source whose storage fails for one block.
+struct Failing<'a> {
+    memory: &'a Memory,
+    block: Hash,
+}
+
+impl Source for Failing<'_> {
+    fn block(&self, address: Hash) -> Result<Vec<u8>> {
+        ensure(address != self.block, Error::Storage, "storage")?;
+        self.memory.block(address)
+    }
+
+    fn head(&self, name: HeadName) -> Result<Option<Vec<u8>>> {
+        self.memory.head(name)
+    }
+}
+
+// The damaged version still names its file, so nobody can tell that the file is needed.
+#[test]
+fn a_damaged_older_version_keeps_its_files() {
+    let world = &mut World::default();
+    let me = ring();
+    let line = world.private(&me);
+    let (version, file) = with_file(world, &line, 3, &[3]);
+    let item = item_id(1);
+    let line = world
+        .write(&line, &me, vec![current(item, &[&version])], Vec::new())
+        .unwrap();
+    let next = world.version(&line.section, item, 2, "next");
+    let past = world.past(&line.section, item, &[&version], &[]);
+    let line = world
+        .write(&line, &me, vec![current(item, &[&next])], vec![past])
+        .unwrap();
+    let line = world.check(&line, &me, |_| {}).unwrap();
+    let heads = heads(world, &me, &line);
+    let rings = [me];
+    let details = version.content.unwrap().details.address;
+
+    let failing = Failing {
+        memory: &world.memory,
+        block: details,
+    };
+    let result = keep_set(&Reader::new(&failing), &heads, &rings);
+    assert_eq!(result.err(), Some(Error::Storage));
+
+    world.memory.blocks.insert(details, vec![0]);
+    let (removed, waiting) = cleaned(world, &heads, &rings);
+    assert_eq!(waiting, [HeadName::Section(line.section)]);
+    assert!(!removed.contains(&file.file.address));
+}
+
+#[test]
+fn the_order_of_the_keyrings_has_no_meaning() {
+    let world = &mut World::default();
+    let (entity, boss) = (ring(), world.person());
+    let record = world.organization(&entity, None, &[&boss], 1);
+    let vault = world.add_voted(&entity, &record, &[&boss]);
+    let team = world
+        .change(vault, None, &Next::new(vault, &entity), NO_EDIT)
+        .unwrap();
+    let item = item_id(1);
+    let first = world.version(&team.section, item, 1, "first");
+    let rows = vec![current(item, &[&first])];
+    let team = world
+        .write_as(&team, (&entity, &boss.ring), rows, Vec::new())
+        .unwrap();
+    let old_top = team.head().unwrap().save.current_top;
+
+    // Now the owner also has a row, without history.
+    let own = Row {
+        person: &boss,
+        role: Role::Reader,
+        history: false,
+    };
+    let team = world.enroll_by(&boss, &team, &entity, vec![own]);
+    let next = world.version(&team.section, item, 2, "next");
+    let past = world.past(&team.section, item, &[&first], &[]);
+    let page = past.first_page.address;
+    let team = world
+        .write_as(
+            &team,
+            (&entity, &boss.ring),
+            vec![current(item, &[&next])],
+            vec![past],
+        )
+        .unwrap();
+    let home = world.private(&boss.ring);
+    let mut heads = heads(world, &boss.ring, &home);
+    heads.insert(HeadName::Owner(vault), vault.0.to_vec());
+    let head = team.head().unwrap();
+    heads.insert(HeadName::Section(team.section), head.address.0.to_vec());
+    let orders = [
+        [boss.ring.clone(), entity.clone()],
+        [entity.clone(), boss.ring.clone()],
+    ];
+    for rings in orders {
+        let (removed, waiting) = cleaned(world, &heads, &rings);
+        assert!(waiting.is_empty());
+        assert!(!removed.contains(&old_top) && !removed.contains(&page));
+    }
 }

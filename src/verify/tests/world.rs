@@ -452,12 +452,23 @@ impl World {
         current: Vec<CurrentRow>,
         past: Vec<HistoryRow>,
     ) -> Result<Line> {
+        self.write_as(line, (signer, signer), current, past)
+    }
+
+    /// An owner opens with the keyring of the organization and signs with the own one.
+    pub fn write_as(
+        &mut self,
+        line: &Line,
+        (holder, signer): (&Keyring, &Keyring),
+        current: Vec<CurrentRow>,
+        past: Vec<HistoryRow>,
+    ) -> Result<Line> {
         let roots = (
             self.memory.tree(&line.section, current),
             self.memory.tree(&line.section, past),
         );
         let head = line.head()?.clone();
-        let keys = open_keys(&Reader::new(&self.memory), &head, signer)?;
+        let keys = open_keys(&Reader::new(&self.memory), &head, holder)?;
         let save = self.save(Some(line), (head.access.address, &keys), signer, &roots);
         self.line_to(line.vault, Some(line), head.access.address, save)
     }

@@ -44,20 +44,20 @@ pub fn keep_set(reader: &Reader<'_>, heads: &Heads, rings: &[Keyring]) -> Result
                 Ok(blocks)
             }),
             HeadName::Section(section) => address(value).and_then(|save| {
-                let (line, ring) = reader.held_line(*section, save, rings)?;
+                let (line, rings) = reader.held_line(*section, save, rings)?;
                 let first = line.head()?.retention_point();
-                reader.line_blocks(&line, ring, first)
+                reader.line_blocks(&line, &rings, first)
             }),
             HeadName::Draft(section) => address(value).and_then(|save| {
                 let accepted = heads
                     .get(&HeadName::Section(*section))
                     .ok_or(Error::Missing)?;
                 let accepted = reader.save_chain(address(accepted)?)?;
-                let (line, ring) = reader.held_line(*section, save, rings)?;
+                let (line, rings) = reader.held_line(*section, save, rings)?;
                 // Joining needs the save on which the draft started.
                 let started = |head: &&Rc<Head>| accepted.contains(&head.address);
                 let first = line.saves().iter().rev().find(started);
-                reader.line_blocks(&line, ring, first.map_or(1, |head| head.save.revision))
+                reader.line_blocks(&line, &rings, first.map_or(1, |head| head.save.revision))
             }),
             HeadName::Identity | HeadName::UnlockBox | HeadName::Votes(_) => continue,
         };
@@ -92,8 +92,8 @@ pub fn removable(
             };
             let waits = [*name, HeadName::Draft(*section)];
             if waits.iter().all(|name| !kept.waiting.contains(name)) {
-                let (line, ring) = reader.held_line(*section, address(value)?, rings)?;
-                earlier.extend(reader.earlier_blocks(&line, ring)?);
+                let (line, rings) = reader.held_line(*section, address(value)?, rings)?;
+                earlier.extend(reader.earlier_blocks(&line, &rings)?);
             }
         }
         gone.retain(|block| earlier.contains(block));
@@ -110,17 +110,19 @@ impl Reader<'_> {
         Ok(list.body.vault)
     }
 
+    /// The saves of a section and every keyring that its head names.
     fn held_line<'r>(
         &self,
         section: SectionId,
         save: Hash,
         rings: &'r [Keyring],
-    ) -> Result<(Line, &'r Keyring)> {
+    ) -> Result<(Line, Vec<&'r Keyring>)> {
         let line = self.line(self.vault_of(section)?, section, save)?;
         let access = &line.head()?.access;
-        let ring = rings.iter().find(|ring| access.names(&ring.id));
-        ensure(ring.is_some(), Error::NotAllowed, "no copy")?;
-        Ok((line, ring.ok_or(Error::NotAllowed)?))
+        let named = rings.iter().filter(|ring| access.names(&ring.id));
+        let named: Vec<_> = named.collect();
+        ensure(!named.is_empty(), Error::NotAllowed, "no copy")?;
+        Ok((line, named))
     }
 
     /// Every record of an identity with its receipts.
@@ -175,8 +177,8 @@ impl Reader<'_> {
     }
 
     /// The signed records of a whole section, and everything that the saves from a revision on
-    /// reach.
-    fn line_blocks(&self, line: &Line, ring: &Keyring, first: u64) -> Result<BTreeSet<Hash>> {
+    /// reach with any of these keyrings.
+    fn line_blocks(&self, line: &Line, rings: &[&Keyring], first: u64) -> Result<BTreeSet<Hash>> {
         let head = line.head()?;
         let mut blocks = self.owner_blocks(line.vault, head.access.owner.address)?;
         let mut last_list = None;
@@ -187,14 +189,16 @@ impl Reader<'_> {
                 blocks.extend(self.access_blocks(&save.access)?);
                 last_list = Some(save.access.address);
             }
-            if save.save.revision >= first && save.access.names(&ring.id) {
+            for ring in rings {
+                if save.save.revision < first || !save.access.names(&ring.id) {
+                    continue;
+                }
                 blocks.extend([save.save.current_top, save.save.history_top]);
                 blocks.extend(save.access.members.iter().map(|member| member.copy));
                 if save.access.list.is_first_section {
                     blocks.extend(save.access.owner.rows.iter().map(|row| row.key_copy));
                 }
-                let contents = Contents::open(self, save, ring)?;
-                visit.everything(&contents, save.address == head.address)?;
+                visit.everything(&Contents::open(self, save, ring)?)?;
             }
         }
         blocks.append(visit.named.get_mut());
@@ -202,14 +206,15 @@ impl Reader<'_> {
     }
 
     /// What really opens in the saves before the retention point.
-    fn earlier_blocks(&self, line: &Line, ring: &Keyring) -> Result<BTreeSet<Hash>> {
+    fn earlier_blocks(&self, line: &Line, rings: &[&Keyring]) -> Result<BTreeSet<Hash>> {
         let first = line.head()?.retention_point();
         let mut visit = Visit::default();
-        let earlier = line
-            .saves()
-            .iter()
-            .filter(|save| save.save.revision < first);
-        for save in earlier.filter(|save| save.access.names(&ring.id)) {
+        let saves = line.saves().iter();
+        let held = saves.flat_map(|save| rings.iter().map(move |ring| (save, ring)));
+        for (save, ring) in held.filter(|(save, _)| save.save.revision < first) {
+            if !save.access.names(&ring.id) {
+                continue;
+            }
             if let Ok(contents) = Contents::open(self, save, ring) {
                 let opened = visit.opened.get_mut();
                 opened.insert(save.save.current_top);
@@ -244,9 +249,8 @@ impl Visit {
         Ok(content)
     }
 
-    /// Requires every part of the lists, and every current value of the newest save. An older
-    /// value can be damaged, but not newer than this app.
-    fn everything(&mut self, contents: &Contents<'_>, is_newest: bool) -> Result<()> {
+    /// Requires every part, also each older value, because its damage can hide a file.
+    fn everything(&mut self, contents: &Contents<'_>) -> Result<()> {
         let open = |kind, pointer: &Pointer| self.open(contents, kind, pointer);
         let rows = walk::<CurrentRow>(&contents.current, &open).whole()?;
         let rows: BTreeMap<Id, CurrentRow> = rows.into_iter().map(|row| (row.item, row)).collect();
@@ -262,11 +266,11 @@ impl Visit {
             );
         }
         for (item, version) in &earlier {
-            accept(self.version(contents, item, version), false)?;
+            self.version(contents, item, version)?;
         }
         for (item, row) in &rows {
             for version in &row.versions {
-                accept(self.version(contents, item, version), is_newest)?;
+                self.version(contents, item, version)?;
             }
         }
         Ok(())
@@ -356,12 +360,5 @@ impl Visit {
             self.opened.get_mut().insert(pointer.address);
         }
         Ok(())
-    }
-}
-
-fn accept(result: Result<()>, must_open: bool) -> Result<()> {
-    match result {
-        Err(error) if must_open || error == Error::NeedsNewerApp => Err(error),
-        _ => Ok(()),
     }
 }

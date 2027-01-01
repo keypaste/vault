@@ -773,6 +773,21 @@ fn an_owner_opens_sections_with_the_keys_of_the_organization() {
     assert_eq!(result(&file, directory.section), (None, unconfirmed));
     file.set_line(&directory);
 
+    // An own row without history hides nothing from an owner.
+    let own = Row {
+        person: &me,
+        role: Role::Reader,
+        history: false,
+    };
+    let listed = file.world.enroll_by(&me, &team, &entity, vec![own]);
+    file.set_line(&listed);
+    let history = file.first(|file| {
+        let contents = file.section(team.section).contents.unwrap();
+        contents.history(&item_id(1)).is_ok()
+    });
+    assert_eq!(history, Ok(true));
+    file.set_line(&team);
+
     let votes = HeadName::Votes(vault);
     let votes = file.world.memory.heads.insert(votes, vec![0x80]).unwrap();
     let damaged = Some(Error::Damaged(Place::Block(vault)));

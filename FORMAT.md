@@ -273,10 +273,10 @@ The signer opens its own copies, for an organization also the key copy. It opens
 - every signed record and receipt in the chain of each `head` row, and those that they name;
 - the recovery box and device deliveries of the newest identity record;
 - **[4]** the key copies of the newest owner record, and of those that kept saves of the first section name;
-- for each section, all blocks that a save from the retention point through the head reaches, with its locked copies. **[3]** A holder starts at the first of these saves whose list names it;
+- for each section, all blocks that a save from the retention point through the head reaches, with its locked copies. **[3]** A holder starts at the first of these saves whose list names it. Several keyrings keep what any of them needs;
 - **[2]** for each draft, all blocks from the save on which it started.
 
-**Each section apart.** If damage or newer content hides what a section needs, its blocks stay, and nobody can tell which these are. So cleanup then deletes only blocks that open as content of an earlier save of another section. An address that is only named does not count. Locked copies do not count.
+**Each section apart.** If damage or newer content hides what a section needs, its blocks stay, and nobody can tell which these are. Damage in an older kept value does this too, because it can hide a file. So cleanup then deletes only blocks that open as content of an earlier save of another section. An address that is only named does not count. Locked copies do not count.
 
 ### Give up
 

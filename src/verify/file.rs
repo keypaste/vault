@@ -339,13 +339,20 @@ impl<'a> OpenFile<'a> {
         Ok(contents)
     }
 
-    /// The keyring that opens a section. An individual owner also holds the organization's.
+    /// The keyring that opens a section. An individual owner also holds the organization's, which
+    /// opens more than an own row: each save, always with history. The first section is open only
+    /// to the own row of each owner.
     pub fn holder(&self, head: &Head) -> Result<Keyring> {
-        if head.access.names(&self.keyring.id) {
+        let access = &head.access;
+        let has_row = access.names(&self.keyring.id);
+        if has_row && (!access.owner.is_organization || access.list.is_first_section) {
             return Ok(self.keyring.clone());
         }
-        let owner = self.owner(head.access.owner.vault)?;
-        organization_keyring(self.reader, &owner, &self.keyring)
+        let owner = self.owner(access.owner.vault)?;
+        match organization_keyring(self.reader, &owner, &self.keyring) {
+            Err(error) if has_row && error != Error::Storage => Ok(self.keyring.clone()),
+            found => found,
+        }
     }
 
     /// What the first section of an organization says about another of its sections.
