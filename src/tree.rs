@@ -10,6 +10,7 @@ use crate::wire::{
 };
 use keypaste_cbor::{Decoder, Encoder};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod tests;
@@ -498,6 +499,85 @@ pub fn lookup<R: Row>(root: &Option<Edge>, item: &Id, open: &OpenNode<'_>) -> Re
         }
     }
     Ok(None)
+}
+
+/// Stores the object of a node and returns its pointer.
+pub type SealNode<'a> = dyn Fn(ObjectKind, &[u8]) -> Result<Pointer> + 'a;
+
+/// Adds or replaces rows. It writes only the nodes on the way to them.
+pub fn update<R: Row>(
+    root: &Option<Edge>,
+    rows: Vec<R>,
+    open: &OpenNode<'_>,
+    seal: &SealNode<'_>,
+) -> Result<Option<Edge>> {
+    let rows = rows.into_iter().map(|row| (row.item(), row)).collect();
+    rewrite(root.clone(), rows, Path::default(), open, seal)
+}
+
+fn rewrite<R: Row>(
+    edge: Option<Edge>,
+    mut new: BTreeMap<Id, R>,
+    path: Path,
+    open: &OpenNode<'_>,
+    seal: &SealNode<'_>,
+) -> Result<Option<Edge>> {
+    if new.is_empty() {
+        return Ok(edge);
+    }
+    let node = edge.map(|edge| read_node::<R>(&edge, &path, open));
+    let edges = match node.transpose()? {
+        Some(Node::Branch(edges)) => edges,
+        leaf => {
+            if let Some(Node::Leaf(rows)) = leaf {
+                for row in rows {
+                    new.entry(row.item()).or_insert(row);
+                }
+            }
+            if new.len() <= MAX_ROWS {
+                let leaf = Node::Leaf(new.values().cloned().collect());
+                match leaf.encode(&path) {
+                    Err(Error::TooLarge) if new.len() > 1 && path.depth < MAX_DEPTH => {}
+                    bytes => {
+                        let pointer = seal(R::KIND, bytes?.bytes())?;
+                        return Ok(Some(edge_to(new.len() as u64, pointer)?));
+                    }
+                }
+            }
+            if path.depth >= MAX_DEPTH {
+                return Err(Error::TooLarge);
+            }
+            vec![None; SIDES]
+        }
+    };
+    let mut parts: BTreeMap<u8, BTreeMap<Id, R>> = BTreeMap::new();
+    for (item, row) in new {
+        let hash = sha256(&[item.bytes()]);
+        let side = half_byte(&hash.0, path.depth).ok_or(Error::TooLarge)?;
+        parts.entry(side).or_default().insert(item, row);
+    }
+    let edges = (0_u8..)
+        .zip(edges)
+        .map(|(side, edge)| {
+            let path = path.child(side).ok_or(Error::TooLarge)?;
+            rewrite(
+                edge,
+                parts.remove(&side).unwrap_or_default(),
+                path,
+                open,
+                seal,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let count = edges.iter().flatten().map(|edge| u64::from(edge.count));
+    let count = count.sum();
+    let bytes = Node::<R>::Branch(edges).encode(&path)?;
+    Ok(Some(edge_to(count, seal(R::KIND, bytes.bytes())?)?))
+}
+
+fn edge_to(count: u64, pointer: Pointer) -> Result<Edge> {
+    let count = u32::try_from(count).map_err(|_| Error::TooLarge)?;
+    Ok(Edge { count, pointer })
 }
 
 /// A row before and after.

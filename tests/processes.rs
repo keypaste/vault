@@ -179,7 +179,7 @@ fn child() {
         }
         "create" => {
             stop_at(number);
-            Store::create(&file, change(None, 1)).unwrap();
+            Store::create(file, change(None, 1)).unwrap();
         }
         _ => {
             for _ in 0..number {

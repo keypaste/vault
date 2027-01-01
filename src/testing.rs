@@ -1,8 +1,8 @@
 //! Helpers of the tests.
 #![allow(clippy::arithmetic_side_effects)]
-use crate::contract::{Error, Hash, HeadName, MAX_ROWS, Result, SectionId, Source};
+use crate::contract::{Error, Hash, HeadName, Result, SectionId, Source};
 use crate::crypto::sha256;
-use crate::tree::{Edge, Node, ObjectKind, Path as ListPath, Pointer, Row, seal_object};
+use crate::tree::{Edge, ObjectKind, Pointer, Row, seal_object, update};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
@@ -128,36 +128,29 @@ impl Memory {
         pointer
     }
 
-    /// Writes a whole list. A node that is too large becomes a branch.
-    pub fn tree<R: Row>(&mut self, section: &SectionId, mut rows: Vec<R>) -> Option<Edge> {
-        rows.sort_by_key(Row::item);
-        self.subtree(section, rows, ListPath::default())
+    /// Writes a whole list.
+    pub fn tree<R: Row>(&mut self, section: &SectionId, rows: Vec<R>) -> Option<Edge> {
+        let blocks = RefCell::default();
+        let root = update(
+            &None,
+            rows,
+            &|_, _| Err(Error::Missing),
+            &sealer(section, &blocks),
+        );
+        self.blocks.append(&mut blocks.take());
+        root.unwrap()
     }
+}
 
-    fn subtree<R: Row>(
-        &mut self,
-        section: &SectionId,
-        rows: Vec<R>,
-        path: ListPath,
-    ) -> Option<Edge> {
-        if rows.is_empty() {
-            return None;
-        }
-        let count = rows.len() as u32;
-        let leaf = Node::Leaf(rows.clone());
-        let bytes = match leaf.encode(&path) {
-            Ok(bytes) if rows.len() <= MAX_ROWS => bytes,
-            _ => {
-                let edges = (0..16).map(|side| {
-                    let child = path.child(side).unwrap();
-                    let here = |row: &&R| ListPath::of(&row.item(), child.depth()) == Some(child);
-                    self.subtree(section, rows.iter().filter(here).cloned().collect(), child)
-                });
-                Node::<R>::Branch(edges.collect()).encode(&path).unwrap()
-            }
-        };
-        let pointer = self.object(section, R::KIND, bytes.bytes());
-        Some(Edge { count, pointer })
+/// Seals objects into a map of blocks.
+pub fn sealer(
+    section: &SectionId,
+    blocks: &RefCell<BTreeMap<Hash, Vec<u8>>>,
+) -> impl Fn(ObjectKind, &[u8]) -> Result<Pointer> {
+    move |kind, content| {
+        let (block, pointer) = seal_object(section, kind, content)?;
+        blocks.borrow_mut().insert(pointer.address, block);
+        Ok(pointer)
     }
 }
 

@@ -1,8 +1,8 @@
 #![allow(clippy::arithmetic_side_effects)]
 use super::*;
 use crate::crypto::Key;
-use crate::testing::{Numbers, refused};
-use crate::tree::Content;
+use crate::testing::{Numbers, refused, sealer};
+use crate::tree::{Content, open_object};
 use crate::wire::encode;
 
 fn id(numbers: &mut Numbers) -> Id {
@@ -473,4 +473,48 @@ fn a_history_page_has_one_encoded_form() {
     refused("history", HistoryPage::decode(&extra, &item));
     let null = with_value(bytes.bytes(), 4, &[0xf6]);
     assert!(HistoryPage::decode(&null, &item).is_err());
+}
+
+#[test]
+fn a_change_erases_beyond_the_limit_and_keeps_what_was_current() {
+    let history = |kept: &[u64], erased: &[u64]| History {
+        earlier: kept.iter().map(|step| earlier(*step)).collect(),
+        erased: erased.iter().map(|step| version_id(*step)).collect(),
+    };
+    let steps = |history: &History| {
+        let kept: Vec<_> = history.earlier.iter().map(|one| one.id.step()).collect();
+        let erased: Vec<_> = history.erased.iter().map(VersionId::step).collect();
+        (kept, erased)
+    };
+    let next = history(&[4, 3], &[2, 1]).after(&[earlier(5)], 2);
+    assert_eq!(steps(&next), (vec![5, 4], vec![3, 2, 1]));
+    let clash = history(&[2, 1], &[]).after(&[earlier(3), earlier(4)], 1);
+    assert_eq!(steps(&clash), (vec![4, 3], vec![2, 1]));
+    // An erased ID still takes its place.
+    let next = history(&[2, 1], &[3]).after(&[earlier(4)], 2);
+    assert_eq!(steps(&next), (vec![4], vec![3, 2, 1]));
+}
+
+#[test]
+fn a_long_history_is_written_in_pages_that_read_as_one() {
+    let (section, item) = (Hash([7; 32]), id(&mut Numbers::new(3)));
+    for erased in [0, 1, 1_024, 1_025, 3_000] {
+        let history = History {
+            earlier: vec![earlier(5_001), earlier(5_000)],
+            erased: (1..=erased).rev().map(version_id).collect(),
+        };
+        let blocks = std::cell::RefCell::default();
+        let row = history.write(item, &sealer(&section, &blocks)).unwrap();
+        let blocks = blocks.take();
+        assert_eq!(blocks.len() as u64, erased.div_ceil(1_024).max(1));
+        let current = CurrentRow {
+            item,
+            versions: vec![earlier(5_002)],
+        };
+        let open = |kind, pointer: &Pointer| {
+            open_object(&section, kind, &pointer.key, &blocks[&pointer.address])
+        };
+        let found = History::read(&item, &row.first_page, Some(&current), &open).unwrap();
+        assert!(found.earlier == history.earlier && found.erased == history.erased);
+    }
 }

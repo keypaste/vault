@@ -1,7 +1,8 @@
 #![allow(clippy::arithmetic_side_effects)]
 use super::*;
 use crate::contract::Source;
-use crate::testing::{Memory, Numbers, refused};
+use crate::testing::{Memory, Numbers, refused, sealer};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 const SECTION: Hash = Hash([7; 32]);
@@ -169,6 +170,37 @@ fn changes_gives_exactly_the_rows_that_differ() {
         found.sort();
         assert_eq!(found, ids);
     }
+}
+
+#[test]
+fn an_update_writes_only_the_way_to_its_row() {
+    let mut memory = Memory::default();
+    let all = rows(2_000);
+    let (first, rest) = all.split_at(70);
+    let mut root = None;
+    // Each part splits leaves that the one before wrote.
+    for part in std::iter::once(first).chain(rest.chunks(700)) {
+        let blocks = RefCell::default();
+        let seal = sealer(&SECTION, &blocks);
+        root = update(&root, part.to_vec(), &opener(&memory), &seal).unwrap();
+        memory.blocks.append(&mut blocks.take());
+    }
+    let mut found = walk::<CurrentRow>(&root, &opener(&memory)).whole().unwrap();
+    found.sort_by_key(Row::item);
+    same(&found, &all);
+
+    let changed = CurrentRow {
+        item: all[5].item,
+        versions: all[6].versions.clone(),
+    };
+    let blocks = RefCell::default();
+    let seal = sealer(&SECTION, &blocks);
+    let next = update(&root, vec![changed.clone()], &opener(&memory), &seal).unwrap();
+    assert!(blocks.borrow().len() <= 4);
+    memory.blocks.append(&mut blocks.take());
+    let open = opener(&memory);
+    let found = changes::<CurrentRow>(&root, &next, &open, &open).unwrap();
+    assert!(found == [(Some(all[5].clone()), Some(changed))]);
 }
 
 #[test]

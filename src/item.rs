@@ -4,11 +4,15 @@ use crate::contract::{
     Place, Result, SectionId, VaultId, VersionId, ensure, need,
 };
 use crate::crypto::{SecretBytes, SecretText, sha256};
-use crate::tree::{CurrentRow, ObjectKind, OpenNode, Pointer, Version, read_id, read_version_id};
+use crate::tree::{
+    CurrentRow, HistoryRow, ObjectKind, OpenNode, Pointer, SealNode, Version, read_id,
+    read_version_id,
+};
 use crate::wire::{
     array, decode, encode_secret, flag, hash, list, optional, write_list, write_optional,
 };
 use keypaste_cbor::{Decoder, Encoder};
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 #[cfg(test)]
@@ -835,6 +839,53 @@ pub struct History {
 }
 
 impl History {
+    /// The history after a change. `replaced` are the versions that were current until now. They
+    /// stay for one more change, also above the limit.
+    pub fn after(self, replaced: &[Version], limit: u64) -> Self {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let stays = |id: &VersionId| replaced.iter().any(|version| version.id == *id);
+        let mut versions: Vec<_> = self.earlier;
+        versions.extend_from_slice(replaced);
+        versions.sort_by_key(|version| Reverse(version.id));
+        let ids = versions.iter().map(|version| version.id);
+        let all: BTreeSet<_> = ids.chain(self.erased).map(Reverse).collect();
+        let beyond: BTreeSet<_> = all.iter().skip(limit).map(|id| id.0).collect();
+        versions.retain(|version| !beyond.contains(&version.id) || stays(&version.id));
+        let kept: BTreeSet<_> = versions.iter().map(|version| version.id).collect();
+        Self {
+            earlier: versions,
+            erased: all
+                .into_iter()
+                .map(|id| id.0)
+                .filter(|id| !kept.contains(id))
+                .collect(),
+        }
+    }
+
+    /// Stores the pages, the last one first, and returns the row that names them.
+    pub fn write(&self, item: Id, seal: &SealNode<'_>) -> Result<HistoryRow> {
+        let mut parts = self.erased.chunks(MAX_ERASED).rev().peekable();
+        let mut next = None;
+        loop {
+            let erased = parts.next().unwrap_or_default();
+            let is_first = parts.peek().is_none();
+            let page = HistoryPage {
+                item,
+                earlier: self.earlier.iter().filter(|_| is_first).cloned().collect(),
+                erased: erased.to_vec(),
+                next,
+            };
+            let pointer = seal(ObjectKind::HistoryPage, page.encode()?.bytes())?;
+            if is_first {
+                return Ok(HistoryRow {
+                    item,
+                    first_page: pointer,
+                });
+            }
+            next = Some(pointer);
+        }
+    }
+
     /// Reads all pages. The item must be in the current list and share no version ID.
     pub fn read(
         item: &Id,
