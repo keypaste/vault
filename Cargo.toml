@@ -74,6 +74,16 @@ path = "tools/metrics/vault.rs"
 required-features = ["scoped"]
 
 [[example]]
+name = "indexed_metrics"
+path = "tools/metrics/indexed/main.rs"
+required-features = ["scoped"]
+
+[[example]]
+name = "indexed_allocations"
+path = "tools/metrics/indexed/allocations.rs"
+required-features = ["scoped"]
+
+[[example]]
 name = "scoped_allocations"
 path = "tools/metrics/allocations.rs"
 required-features = ["scoped"]
