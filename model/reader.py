@@ -1389,7 +1389,8 @@ def droppable(get, heads, rings, stored, waiting=None):
             if name[:1] in (b"S", b"D"):
                 keep |= section_blocks(get, heads, name, rings)
         except ValueError:
-            waiting.append(name[1:])
+            if name[1:] not in waiting:
+                waiting.append(name[1:])
     gone = set(stored) if not waiting else set().union(
         *(earlier_blocks(get, name, digest, rings) for name, digest in heads.items()
           if name[:1] == b"S" and name[1:] not in waiting))

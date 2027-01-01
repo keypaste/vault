@@ -191,7 +191,8 @@ impl Vault {
         })
     }
 
-    /// Deletes every block that no section, record or kept save needs.
+    /// Deletes every block that no section, record or kept save needs. A section waits if it is
+    /// damaged, missing or older than the last seen save.
     pub fn clean_up(&mut self) -> Result<Cleaned> {
         let keyring = self.session.keyring.clone();
         let cleaned = self.change(|change| {
@@ -200,7 +201,8 @@ impl Vault {
                 heads.extend(change.writer.head(name)?.map(|value| (name, value)));
             }
             let stored = change.writer.addresses()?;
-            let (gone, kept) = removable(change.reader, &heads, &[keyring], &stored)?;
+            let lost = change.lost_sections()?;
+            let (gone, kept) = removable(change.reader, &heads, &[keyring], &stored, lost)?;
             for block in &gone {
                 change.writer.remove_block(*block)?;
             }
@@ -272,6 +274,27 @@ struct Rewritten {
 type Bodies = Vec<Option<Item>>;
 
 impl Change<'_> {
+    /// Expected sections without an acceptable newest save. What they need can still be here.
+    fn lost_sections(&mut self) -> Result<BTreeSet<HeadName>> {
+        let home = self.session.home().section;
+        // Another process can have made or given up a section since this vault read home.
+        if let Ok(contents) = self.file().section(home).contents {
+            self.session.bookmarks = Bookmarks::of(&contents);
+        }
+        let file = self.file();
+        let mut lost = BTreeSet::new();
+        for section in std::iter::once(home).chain(file.sections(self.section_names()?)) {
+            match file.signed_line(section) {
+                Ok(_) => {}
+                Err(Error::Storage) => return Err(Error::Storage),
+                Err(_) => {
+                    lost.insert(HeadName::Section(section));
+                }
+            }
+        }
+        Ok(lost)
+    }
+
     fn go_back(&mut self, open: &Arc<Open>, source: &Arc<Head>) -> Result<Vec<Undone>> {
         let is_known = !open.has(Warning::NeedsNewerApp);
         ensure(is_known, Error::NeedsNewerApp, "newer save")?;

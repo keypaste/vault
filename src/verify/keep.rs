@@ -77,14 +77,17 @@ pub fn keep_set(reader: &Reader<'_>, heads: &Heads, rings: &[Keyring]) -> Result
 /// The stored blocks that cleanup can remove.
 ///
 /// If a head waits, nobody can tell which blocks it needs. Then only blocks go that really open
-/// as content of an earlier save of another section.
+/// as content of an earlier save of another section. `lost` names heads that are missing or
+/// refused. They wait too.
 pub fn removable(
     reader: &Reader<'_>,
     heads: &Heads,
     rings: &[Keyring],
     stored: &BTreeSet<Hash>,
+    lost: BTreeSet<HeadName>,
 ) -> Result<(BTreeSet<Hash>, KeepSet)> {
-    let kept = keep_set(reader, heads, rings)?;
+    let mut kept = keep_set(reader, heads, rings)?;
+    kept.waiting.extend(lost);
     let mut gone = stored.clone();
     if !kept.waiting.is_empty() {
         let mut earlier = BTreeSet::new();

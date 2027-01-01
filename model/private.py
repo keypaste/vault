@@ -246,7 +246,9 @@ class Vault:
 
     def clean(self):
         stored = [h for h, in self.db.execute("SELECT hash FROM block")]
-        self.waiting = []  # Sections that keep their unused blocks: an owner must act there first.
+        # Sections that keep their unused blocks: an owner must act there first. One whose newest
+        # save is missing or refused can still have its blocks here.
+        self.waiting = sorted(set(self.opened.faults) - set(self.opened.sections))
         gone = R.droppable(self.get, self.opened.heads, [self.opened.ring], stored, self.waiting)
         self.commit(self.batch(), {}, gone)
         return len(gone)

@@ -321,6 +321,31 @@ def undone_stays_undone(folder):
         v.give_up(home, loss)
         assert side not in v.opened.warnings
     print("PASS giving up brought back nothing that a return had undone")
+
+
+def lost_head_waits(folder):
+    """A missing or older newest save can come back, so cleanup keeps what it needs."""
+    v, _ = P.create(folder / "head.vault", **PASSWORD)
+    with v:
+        iid, home, side = rnd(16), v.home, v.create_section()
+        v.save(side, {iid: item(b"one")})
+        older = v.opened.sections[side].digest
+        v.save(side, {iid: item(b"two")})
+        heads, known = v.opened.heads, v.remember()
+        for name, digest in ((b"S" + side, None), (b"S" + side, older), (b"S" + home, None)):
+            rows = {n: x for n, x in {**heads, name: digest}.items() if x}
+            v.opened = R.open_file(v.get, rows, known, **PASSWORD)
+            v.db.execute("DELETE FROM head WHERE name=?", (name,))
+            if digest:
+                v.db.execute("INSERT INTO head VALUES (?,?)", (name, digest))
+            assert v.clean() == 0 and v.waiting == [name[1:]]
+            v.db.execute("INSERT OR REPLACE INTO head VALUES (?,?)", (name, heads[name]))
+            v.opened = R.open_file(v.get, heads, known, **PASSWORD)
+        v.clean()
+        assert v.waiting == [] and value(v, side, iid) == b"two"
+    print("PASS cleanup waited for a section whose newest save was missing or older")
+
+
 def later_signature(folder):
     """A pretend second signature beside the first. It stands for a method of a later app."""
     v, _ = P.create(folder / "method.vault", **PASSWORD)
@@ -1038,6 +1063,7 @@ def run(folder):
     give_up_section(folder)
     give_up_parts(folder)
     undone_stays_undone(folder)
+    lost_head_waits(folder)
     later_signature(folder)
     whole_file(folder)
     going_back(folder)

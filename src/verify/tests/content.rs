@@ -418,7 +418,7 @@ fn heads(world: &mut World, me: &Keyring, line: &Line) -> Heads {
 fn cleaned(world: &World, heads: &Heads, rings: &[Keyring]) -> (Vec<Hash>, Vec<HeadName>) {
     let reader = Reader::new(&world.memory);
     let stored = world.memory.blocks.keys().copied().collect();
-    let (gone, kept) = removable(&reader, heads, rings, &stored).unwrap();
+    let (gone, kept) = removable(&reader, heads, rings, &stored, Default::default()).unwrap();
     (
         gone.into_iter().collect(),
         kept.waiting.into_iter().collect(),

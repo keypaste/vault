@@ -314,7 +314,7 @@ impl Change<'_> {
         Ok(())
     }
 
-    fn section_names(&self) -> Result<Vec<SectionId>> {
+    pub(super) fn section_names(&self) -> Result<Vec<SectionId>> {
         let names = self.writer.head_names()?.into_iter();
         let section = |name| match name {
             HeadName::Section(section) => Some(section),

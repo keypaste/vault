@@ -225,10 +225,10 @@ fn a_section_that_never_opens_is_given_up_with_a_signed_deletion() {
     };
     assert_eq!(mine.vault.give_up(&other).err(), Some(Error::OutOfDate));
     mine.vault.give_up(&loss).unwrap();
-    assert!(mine.vault.clean_up().unwrap().waiting.is_empty());
-    assert_eq!(mine.vault.secret(&good, item), Ok("good".into()));
     let joined = mine.vault.joined(&known).unwrap();
     assert!(joined.sections.iter().all(|point| point.section != side));
+    assert!(mine.vault.clean_up().unwrap().waiting.is_empty());
+    assert_eq!(mine.vault.secret(&good, item), Ok("good".into()));
 
     let sections = |known: &Remembered| -> Vec<_> {
         let seen = LastSeen::Known(known);
@@ -533,4 +533,42 @@ fn giving_up_keeps_a_bookmark_that_only_an_undone_save_still_shows() {
         mine.vault.give_up(&loss).unwrap();
         assert_eq!(mine.vault.warnings(side), Vec::new());
     }
+}
+
+#[test]
+fn cleanup_waits_for_a_section_whose_newest_save_is_gone_or_older() {
+    let mut mine = made();
+    let side = mine.vault.side();
+    let item = mine.vault.add(&side, "one");
+    let older = mine.vault.head_of(side.id()).address;
+    mine.vault.set(&side, item, "two").unwrap();
+    for (section, value) in [
+        (side.id(), None),
+        (side.id(), Some(older)),
+        (mine.home.id(), None),
+    ] {
+        let name = HeadName::Section(section);
+        let put = |vault: &mut Vault, value: Option<Vec<u8>>| {
+            let set = |writer: &crate::store::Writer<'_>| {
+                let good = writer.head(name)?;
+                writer.set_head(name, good.clone(), value)?;
+                Ok(good)
+            };
+            vault.store.save(set).unwrap()
+        };
+        let good = put(&mut mine.vault, value.map(|older| older.0.to_vec()));
+        let waiting = vec![section];
+        let cleaned = mine.vault.clean_up().unwrap();
+        assert_eq!(
+            cleaned,
+            Cleaned {
+                deleted: 0,
+                waiting
+            }
+        );
+        put(&mut mine.vault, good);
+    }
+    assert!(mine.vault.clean_up().unwrap().waiting.is_empty());
+    let side = mine.vault.open(side.id());
+    assert_eq!(mine.vault.secret(&side, item), Ok("two".into()));
 }

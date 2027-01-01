@@ -276,7 +276,7 @@ The signer opens its own copies, for an organization also the key copy. It opens
 - for each section, all blocks that a save from the retention point through the head reaches, with its locked copies. **[3]** A holder starts at the first of these saves whose list names it. Several keyrings keep what any of them needs;
 - **[2]** for each draft, all blocks from the save on which it started.
 
-**Each section apart.** If damage or newer content hides what a section needs, nobody can tell which blocks these are. Damage in an older kept value does this too, because it can hide a file. A check that confirms this loss does not release cleanup. While a section waits, cleanup deletes only blocks that open as content of an earlier save of another section. Addresses that are only named and locked copies do not count.
+**Each section apart.** If damage, newer content or a missing or refused head hides what a section needs, nobody can tell which blocks these are. Damage in an older kept value does this too, because it can hide a file. A check that confirms this loss does not release cleanup. While a section waits, cleanup deletes only blocks that open as content of an earlier save of another section. Addresses that are only named and locked copies do not count.
 
 ### Give up
 
