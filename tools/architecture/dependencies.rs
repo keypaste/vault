@@ -27,7 +27,8 @@ fn layers(parent: &str) -> &'static [&'static str] {
             "model",
         ],
         "vault_scoped" => &[".", "scoped", "store", "contract"],
-        "vault_scoped/store" => &[".", "backup", "directory package", "common"],
+        "vault_scoped/store" => &[".", "backup", "directory package log", "common"],
+        "vault_scoped/store/log" => &[".", "journal", "tree", "bulk", "blocks"],
         "vault_scoped/store/package" => &["sequence", ".", "format"],
         "vault_scoped/scoped" => &[
             ".",

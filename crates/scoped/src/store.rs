@@ -4,8 +4,10 @@
 mod backup;
 mod common;
 mod directory;
+mod log;
 mod package;
 
 pub use backup::Backup;
 pub use directory::DirectoryStore;
+pub use log::{LogBackup, LogStore};
 pub use package::{FileStore, PackageUsage};

@@ -37,7 +37,7 @@ mod version;
 mod wire;
 
 pub use crate::contract::Store;
-pub use crate::store::{Backup, DirectoryStore, FileStore, PackageUsage};
+pub use crate::store::{Backup, DirectoryStore, FileStore, LogBackup, LogStore, PackageUsage};
 pub use archive::Archive;
 pub use authority::{Checkpoint, Writers};
 pub use device::DeviceKey;
