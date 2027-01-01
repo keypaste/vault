@@ -624,9 +624,8 @@ fn open_keyring(
         }
         Unlock::Code(code) => {
             let id: &IdentityId = &identity.id;
-            let same = id.0.starts_with(&code.finder) && code.keys() == identity.code;
-            ensure(same, Error::DidNotOpen, "incorrect or replaced code")?;
-            open_recovery_box(&code, id, &reader.source.block(identity.recovery_box)?)
+            let sealed = reader.source.block(identity.recovery_box)?;
+            open_recovery_box(&code, id, &identity.code, &sealed)
         }
     }
 }

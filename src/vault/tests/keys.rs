@@ -330,3 +330,17 @@ fn a_higher_cost_keeps_the_keys_and_needs_the_present_factors() {
     assert_eq!(lower, Some(Error::InvalidInput));
     assert!(unlocked(&mine.path, by(PASSWORD)).is_ok());
 }
+
+#[test]
+fn a_code_of_another_vault_is_refused_before_anything_changes() {
+    let (mut mine, other) = (made(), made());
+    let before = mine.vault.remembered();
+    for code in [&other.vault.new_code(), NewVault::prepare().code()] {
+        let printed = code.print();
+        let typed = Some((code, printed.text()));
+        let refused = mine.vault.change_keys(&lock("next"), typed).err();
+        assert_eq!(refused, Some(Error::DidNotOpen));
+    }
+    assert_eq!(mine.vault.remembered(), before);
+    assert!(unlocked(&mine.path, with_code(&mine.code)).is_ok());
+}

@@ -66,14 +66,13 @@ impl NewCode {
         })
     }
 
-    /// Seals the recovery box and opens it with what the person typed.
+    /// Seals the recovery box and opens it as an unlock does, with what the person typed.
     fn seal(&self, typed: &str, ring: &Keyring) -> Result<(CodeKeys, Vec<u8>)> {
-        let typed = RecoveryCode::parse(typed).map_err(|_| Error::DidNotOpen)?;
+        ensure(self.accepts(typed), Error::DidNotOpen, "typed code")?;
+        let typed = RecoveryCode::parse(typed)?;
         let keys = self.0.keys();
         let sealed = seal_recovery_box(&keys, ring)?;
-        let is_same = typed.finder == self.0.finder && typed.keys() == keys;
-        ensure(is_same, Error::DidNotOpen, "typed code")?;
-        open_recovery_box(&typed, &ring.id, &sealed)?;
+        open_recovery_box(&typed, &ring.id, &keys, &sealed)?;
         Ok((keys, sealed))
     }
 }
@@ -235,7 +234,7 @@ impl Vault {
         ensure(is_named, Error::InvalidInput, "a proof names its service")?;
         let code = RecoveryCode::parse(typed).map_err(|_| Error::DidNotOpen)?;
         let record = &self.session.identity.body;
-        let is_current = record.id.0.starts_with(&code.finder) && code.keys() == record.code;
+        let is_current = code.is_present(&record.id, &record.code);
         ensure(is_current, Error::DidNotOpen, "incorrect or replaced code")?;
         let proof = KitProof {
             id: record.id,

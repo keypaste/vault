@@ -354,11 +354,11 @@ fn a_recovery_box_a_delivery_and_a_key_copy_open_only_for_their_holder() {
     let code = RecoveryCode::new(&ring.id, Key::random());
     let sealed = seal_recovery_box(&code.keys(), &ring).unwrap();
     assert!(same_ring(
-        &open_recovery_box(&code, &ring.id, &sealed).unwrap(),
+        &open_recovery_box(&code, &ring.id, &code.keys(), &sealed).unwrap(),
         &ring
     ));
     let other = RecoveryCode::new(&ring.id, Key::random());
-    let wrong = open_recovery_box(&other, &ring.id, &sealed);
+    let wrong = open_recovery_box(&other, &ring.id, &other.keys(), &sealed);
     assert_eq!(wrong.err(), Some(Error::DidNotOpen));
 
     let device = Key::random();

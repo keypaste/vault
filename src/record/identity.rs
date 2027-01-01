@@ -253,6 +253,11 @@ impl RecoveryCode {
         Self { finder, secret }
     }
 
+    /// True if this code belongs to the identity and these are its keys.
+    pub fn is_present(&self, id: &IdentityId, keys: &CodeKeys) -> bool {
+        id.0.starts_with(&self.finder) && self.keys() == *keys
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let invalid = Error::InvalidInput;
         let (finder, secret) = text.split_once(' ').ok_or(invalid)?;
@@ -336,7 +341,15 @@ pub fn seal_recovery_box(code: &CodeKeys, ring: &Keyring) -> Result<Vec<u8>> {
     )
 }
 
-pub fn open_recovery_box(code: &RecoveryCode, id: &IdentityId, sealed: &[u8]) -> Result<Keyring> {
+/// Requires the present code of this identity. Another one names another person or other keys.
+pub fn open_recovery_box(
+    code: &RecoveryCode,
+    id: &IdentityId,
+    present: &CodeKeys,
+    sealed: &[u8],
+) -> Result<Keyring> {
+    let is_present = code.is_present(id, present);
+    ensure(is_present, Error::DidNotOpen, "incorrect or replaced code")?;
     let plain = unwrap(&code.opening_seed(), LockLabel::Recovery, &id.0, sealed)?;
     Keyring::decode(unpad(plain.bytes())?)
 }
