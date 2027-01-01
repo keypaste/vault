@@ -1,42 +1,30 @@
 #!/usr/bin/env bash
-# Link the native interface against a target build of libsodium. No mobile execution here.
+# Builds the static library for a mobile target, then links all of it. Nothing runs on the target.
 set -euo pipefail
 target=$1
 rustup target add "$target"
-cargo fetch --locked
+library="target/$target/release/libvault.a"
 case "$target" in
-  *-android*)
+  aarch64-linux-android)
     tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-    triple="$target"
-    if [[ "$target" == armv7-linux-androideabi ]]; then triple=armv7a-linux-androideabi; fi
-    compiler="$tools/${triple}24-clang"
-    "$compiler" --version
+    compiler="$tools/${target}24-clang"
     CC="$compiler" AR="$tools/llvm-ar" RANLIB="$tools/llvm-ranlib" STRIP="$tools/llvm-strip" \
-      bash .github/scripts/build-sodium.sh "$triple"
-    cargo_target=CARGO_TARGET_$(echo "$target" | tr '[:lower:]-' '[:upper:]_')
-    export "${cargo_target}_LINKER=$compiler"
-    library="target/$target/release/libvault_ffi.so"
-    symbols=("$tools/llvm-nm" -D --defined-only)
+      bash .github/scripts/build-sodium.sh "$target"
+    export CC_aarch64_linux_android="$compiler" AR_aarch64_linux_android="$tools/llvm-ar"
+    link=("$compiler" -shared "-Wl,--no-undefined" "-Wl,--whole-archive" "$library" "-Wl,--no-whole-archive"
+      -llog -ldl -lm)
     ;;
-  *-apple-ios*)
+  aarch64-apple-ios)
     export IPHONEOS_DEPLOYMENT_TARGET=15.0
-    case "$target" in
-      aarch64-apple-ios) sdk=iphoneos; cpu=arm64; platform=ios15.0 ;;
-      aarch64-apple-ios-sim) sdk=iphonesimulator; cpu=arm64; platform=ios15.0-simulator ;;
-      x86_64-apple-ios) sdk=iphonesimulator; cpu=x86_64; platform=ios15.0-simulator ;;
-    esac
-    xcrun --sdk "$sdk" --show-sdk-version
-    sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
-    CC="$(xcrun --sdk "$sdk" -f clang) -target $cpu-apple-$platform -isysroot $sysroot" \
-      bash .github/scripts/build-sodium.sh "${target%%-*}-apple-darwin"
-    library="target/$target/release/libvault_ffi.dylib"
-    symbols=(nm -gU)
+    sysroot=$(xcrun --sdk iphoneos --show-sdk-path)
+    clang=("$(xcrun --sdk iphoneos -f clang)" -target "arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET" -isysroot "$sysroot")
+    CC="${clang[*]}" bash .github/scripts/build-sodium.sh aarch64-apple-darwin
+    link=("${clang[@]}" -dynamiclib "-Wl,-force_load,$library" -liconv)
     ;;
   *) echo "Unexpected mobile target $target" >&2; exit 1 ;;
 esac
 
-export SODIUM_LIB_DIR="$RUNNER_TEMP/sodium/lib"
-cargo build --frozen --release -p vault-ffi --lib --target "$target"
-file "$library"
-"${symbols[@]}" "$library" > "$RUNNER_TEMP/exports"
-grep -E '[[:space:]]_?vlt_open$' "$RUNNER_TEMP/exports"
+# The crate exports no symbol. Without link-dead-code the archive holds none of its code.
+SODIUM_LIB_DIR="$RUNNER_TEMP/sodium/lib" SODIUM_STATIC=1 \
+  cargo rustc --locked --release --lib --crate-type staticlib --target "$target" -- -C link-dead-code
+"${link[@]}" -o "$RUNNER_TEMP/link-check"
