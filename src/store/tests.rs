@@ -492,13 +492,35 @@ fn a_save_that_a_reader_stops_is_not_saved() {
     store.connection.busy_timeout(Duration::ZERO).unwrap();
     let reader = Store::open(&path).unwrap();
     let next = change(b"next", value(1), value(2));
+    // More than SQLite keeps in memory, so it also tries to write before the end.
+    let large = |writer: &Writer<'_>| {
+        for byte in 0..4 {
+            writer.add_block(&vec![byte; MAX_BLOCK])?;
+        }
+        next(writer)
+    };
     let found = reader.read(|view| {
         view.head(SECTION)?;
-        Ok(store.save(&next))
+        Ok([store.save(&next), store.save(large)])
     });
-    assert_eq!(found, Ok(Err(Error::Storage)));
+    assert_eq!(found, Ok([Err(Error::Busy); 2]));
     assert_eq!(head(&store), value(1));
     assert_eq!(store.save(&next), Ok(()));
+}
+
+#[test]
+fn a_file_that_another_save_holds_is_busy() {
+    let folder = Folder::new();
+    let path = folder.path("a.vault");
+    let (mut store, mut other) = (created(&path), Store::open(&path).unwrap());
+    other.connection.busy_timeout(Duration::ZERO).unwrap();
+    let next = change(b"next", value(1), value(2));
+    let found = store.save(|writer| {
+        next(writer)?;
+        Ok(other.save(&next))
+    });
+    assert_eq!(found, Ok(Err(Error::Busy)));
+    assert_eq!(other.save(&next), Err(Error::OutOfDate));
 }
 
 // A journal that cannot be deleted leaves the save open until the next start.

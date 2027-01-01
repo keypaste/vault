@@ -22,6 +22,8 @@ pub enum Error {
     InvitationExpiredOrUsed,
     MoreOwnersMustSign,
     InvalidInput,
+    /// Another process uses the file for longer than the engine waits. Try again later.
+    Busy,
     Storage,
 }
 
@@ -100,6 +102,7 @@ impl fmt::Display for Error {
             Self::InvitationExpiredOrUsed => "invitation expired or used",
             Self::MoreOwnersMustSign => "more owners must sign",
             Self::InvalidInput => "invalid input",
+            Self::Busy => "busy",
             Self::Storage => "storage failure",
         })
     }

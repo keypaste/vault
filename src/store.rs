@@ -80,6 +80,7 @@ fn failure(error: &rusqlite::Error, place: Place) -> Error {
                 | ErrorCode::TooBig
                 | ErrorCode::OperationInterrupted,
             ) => Error::Damaged(place),
+            Some(ErrorCode::DatabaseBusy) => Error::Busy,
             _ => Error::Storage,
         },
     }
@@ -418,11 +419,11 @@ impl Store {
         let writer = Writer::new(&transaction)?;
         let value = write(&writer)?;
         let heads = writer.heads.take();
-        if transaction.commit().is_ok() {
+        let Err(error) = transaction.commit() else {
             return Ok(value);
-        }
+        };
         Err(if self.still_has_old_heads(&heads) {
-            Error::Storage
+            in_file(error)
         } else {
             Error::MaybeSaved
         })

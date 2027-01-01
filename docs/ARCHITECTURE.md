@@ -18,7 +18,7 @@ Each section has its own random keys. The owner always has a copy of both. Each 
 
 A handle is temporary access to an open vault or section. Times, key file bytes and hardware answers come from the caller. A save point is a section ID, revision and save hash. Unlock and take changes need the last known points, or an explicit first use on this device.
 
-Every command can give locked, not allowed, missing, damaged, too large, storage failure or needs newer app. **Damage in one place is reported and never blocks another.** Only the check and cleanup of that section wait, until an owner repairs or gives up the part. `P` means last known save needed, older than last seen or does not match last seen. `W` means out of date or maybe saved. `I` means invitation not proven or invitation expired or used.
+Every command can give locked, not allowed, missing, damaged, too large, busy, storage failure or needs newer app. **Damage in one place is reported and never blocks another.** Only the check and cleanup of that section wait, until an owner repairs or gives up the part. `P` means last known save needed, older than last seen or does not match last seen. `W` means out of date or maybe saved. `I` means invitation not proven or invitation expired or used.
 
 The state is **not checked by owner** until a check covers the save. In an organization's first section, every owner's check must cover it.
 
