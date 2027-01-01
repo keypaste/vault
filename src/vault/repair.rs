@@ -154,7 +154,8 @@ impl Vault {
 
     /// What giving up a damaged section or part would drop, or `None` if everything opens.
     ///
-    /// Nothing is written. First look for a good copy of the damaged blocks.
+    /// Nothing is written. First look for a good copy in a backup, see [`Vault::mend`]. A value
+    /// that only an undone save still has counts as lost. To use it, go back to that save.
     pub fn loss(&mut self, section: SectionId) -> Result<Option<Loss>> {
         let home = self.home();
         let is_known = self.sections()?.iter().any(|one| one.section == section);

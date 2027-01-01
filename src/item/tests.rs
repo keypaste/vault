@@ -395,6 +395,14 @@ fn a_file_record_names_each_piece_once_and_gives_exact_lengths() {
     refused("file size", decode(262_145, 1));
     refused("file size", decode(1, 2));
     refused("file size", decode(MAX_FILE + 1, 4_097));
+    let mut growing = FileRecord {
+        id: Id::new([1; 16]).unwrap(),
+        size: MAX_FILE - 3,
+        pieces: Vec::new(),
+    };
+    assert_eq!(growing.grow(4), Err(Error::TooLarge));
+    assert_eq!(growing.grow(3), Ok(()));
+    assert_eq!(growing.grow(1), Err(Error::TooLarge));
 }
 
 fn earlier(step: u64) -> Version {

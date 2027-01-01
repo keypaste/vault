@@ -190,3 +190,27 @@ fn two_copies_to_one_path_at_the_same_time_leave_the_good_one() {
         Store::open_import(&path).unwrap();
     }
 }
+
+#[test]
+fn a_backup_gives_damaged_blocks_back() {
+    let mut mine = made();
+    let id = mine.home.id();
+    let item = mine.vault.add(&mine.home, "good");
+    let copy = mine.folder.path("backup.vault");
+    mine.vault.back_up(&copy, by(PASSWORD)).unwrap();
+    let later = mine.vault.add(&mine.home, "later");
+    let damaged = [
+        mine.vault.blocks_of(id, item, None)[1],
+        mine.vault.blocks_of(id, later, None)[1],
+    ];
+    let lost = mine.vault.blocks_of(id, item, None)[0];
+    for block in damaged {
+        mine.vault.spoil(block);
+    }
+    mine.vault.store.spoil(lost, None);
+    let backup = Backup::open(&copy, by(PASSWORD)).unwrap();
+    assert_eq!(mine.vault.mend(&backup), Ok(1));
+    // Cleanup can have removed a block on purpose, so one that is not there stays away.
+    assert!(mine.vault.has(damaged[0]) && !mine.vault.has(damaged[1]) && !mine.vault.has(lost));
+    assert_eq!(mine.vault.mend(&backup), Ok(0));
+}

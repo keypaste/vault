@@ -56,6 +56,7 @@ The state is **not checked by owner** until a check covers the save. In an organ
 | Take changes | Records, blocks, points | Accepted points, revised drafts, clashes | W, P, clash, I, more owners must sign |
 | Compare with last seen save | Point | Match or extension | P |
 | Back up | New destination, unlock material | Verified portable file | did not open, maybe saved |
+| Mend | Opened backup | Count of damaged blocks replaced by good copies | |
 | Restore | Backup, new destination, its factors or code, points | Separate file, older sections | did not open |
 | Check vault | Sections | Failing places, also of the database | |
 

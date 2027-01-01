@@ -1,8 +1,6 @@
 //! One change of a file: what it writes, and the check of each new save before it counts.
 use super::{Done, Open, Vault, section_head};
-use crate::contract::{
-    Error, Hash, HeadName, Id, MAX_FILE, PIECE, Result, SectionId, VersionId, ensure,
-};
+use crate::contract::{Error, Hash, HeadName, Id, PIECE, Result, SectionId, VersionId, ensure};
 use crate::crypto::{self, Key, SecretBytes};
 use crate::item::{FileRecord, History, Item};
 use crate::record::{AccessList, MemberRow, Record, Save, SectionKeys, seal, seal_copy};
@@ -170,10 +168,7 @@ impl<'a> Change<'a> {
             pieces: Vec::new(),
         };
         while let Some(piece) = next()? {
-            let size = record.size.checked_add(piece.bytes().len() as u64);
-            record.size = size
-                .filter(|size| *size <= MAX_FILE)
-                .ok_or(Error::TooLarge)?;
+            record.grow(piece.bytes().len())?;
             record
                 .pieces
                 .push(self.sealed(section, ObjectKind::Piece, piece.bytes())?);

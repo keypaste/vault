@@ -849,6 +849,14 @@ impl FileRecord {
         })
     }
 
+    /// Counts the next piece before it is stored.
+    pub fn grow(&mut self, length: usize) -> Result<()> {
+        let size = self.size.checked_add(length as u64);
+        let size = size.filter(|size| *size <= MAX_FILE);
+        self.size = size.ok_or(Error::TooLarge)?;
+        Ok(())
+    }
+
     /// Each piece with its exact length.
     pub fn lengths(&self) -> impl Iterator<Item = (&Pointer, u64)> {
         let mut left = self.size;

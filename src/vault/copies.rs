@@ -29,6 +29,27 @@ impl Vault {
     }
 }
 
+impl Vault {
+    /// Replaces each damaged block with its good copy from a backup, and returns how many. Then
+    /// open the sections again. The address proves that the copy is the same block.
+    pub fn mend(&mut self, backup: &Backup) -> Result<usize> {
+        let mended = self.change(|change| {
+            backup.store.read(|good| {
+                let mut count = 0_usize;
+                for address in change.writer.addresses()? {
+                    let is_damaged = matches!(change.writer.block(address), Err(Error::Damaged(_)));
+                    if let Some(block) = is_damaged.then(|| good.block(address).ok()).flatten() {
+                        change.writer.add_block(&block)?;
+                        count = count.saturating_add(1);
+                    }
+                }
+                Ok(count)
+            })
+        })?;
+        Ok(mended.value)
+    }
+}
+
 /// A backup that opened. Nothing is restored yet.
 pub struct Backup {
     store: Store,
