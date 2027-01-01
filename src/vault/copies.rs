@@ -1,0 +1,148 @@
+//! Copies of a whole file: back up and restore. Neither replaces a file.
+use super::{Done, Vault};
+use crate::contract::{Error, Hash, HeadName, Result, SectionId};
+use crate::platform;
+use crate::record::Keyring;
+use crate::store::{Store, View, Writer};
+use crate::verify::{LastSeen, OpenFile, Reader, Remembered, Unlock};
+use std::path::Path;
+
+/// What a copy left out or cannot open. The same is wrong in the file that it came from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotCopied {
+    pub blocks: Vec<Hash>,
+    pub sections: Vec<(SectionId, Error)>,
+}
+
+impl Vault {
+    /// Writes a closed copy to a new path and opens it again with these factors or this code.
+    pub fn back_up(&self, destination: &Path, unlock: Unlock<'_>) -> Result<NotCopied> {
+        // The heads and the keys are those that this vault has seen.
+        self.look(|_, _| Ok(()))?;
+        let known = self.remembered();
+        copy(&self.store, destination, |view| {
+            let reader = Reader::new(view);
+            let found = OpenFile::open(&reader, LastSeen::Known(&known), unlock)?;
+            sections_that_fail(view, &found.file)
+        })
+        .map(|(blocks, sections)| NotCopied { blocks, sections })
+    }
+}
+
+/// A backup that opened. Nothing is restored yet.
+pub struct Backup {
+    store: Store,
+    keyring: Keyring,
+    points: Remembered,
+}
+
+impl Backup {
+    /// Opens a backup with the password or code of its time. It must be whole and closed.
+    pub fn open(path: &Path, unlock: Unlock<'_>) -> Result<Self> {
+        let store = Store::open_import(path)?;
+        let (keyring, points) = store.read(|view| {
+            let reader = Reader::new(view);
+            let found = OpenFile::open(&reader, LastSeen::FirstUse, unlock)?;
+            let points = found.remember(view.head_names()?)?;
+            Ok((found.keyring.clone(), points))
+        })?;
+        Ok(Self {
+            store,
+            keyring,
+            points,
+        })
+    }
+
+    /// The sections that are older here than the caller remembers, or are not here.
+    pub fn older(&self, known: &Remembered) -> Vec<SectionId> {
+        let is_older = |section: &SectionId, revision: u64| {
+            let mut here = self.points.sections.iter();
+            here.find(|point| point.section == *section)
+                .is_none_or(|point| point.revision < revision)
+        };
+        let known = known.sections.iter();
+        known
+            .filter(|point| is_older(&point.section, point.revision))
+            .map(|point| point.section)
+            .collect()
+    }
+
+    /// True if the identity has other keys now, so an exposed key can open this backup.
+    pub fn has_older_keys(&self, known: &Remembered) -> bool {
+        self.points.identity_record != known.identity_record
+    }
+
+    /// Writes a separate file, which opens with the password or code of the backup. Changes in it
+    /// and in the present file cannot be joined.
+    pub fn restore(self, destination: &Path) -> Result<Done<NotCopied>> {
+        let (blocks, sections) = copy(&self.store, destination, |view| {
+            let reader = Reader::new(view);
+            let found = OpenFile::with_keyring(&reader, &self.points, self.keyring)?;
+            sections_that_fail(view, &found)
+        })?;
+        Ok(Done {
+            value: NotCopied { blocks, sections },
+            remember: self.points,
+        })
+    }
+}
+
+/// Copies each good block and each head, checks the new database and opens it with `verify`.
+///
+/// A copy that fails leaves no file.
+fn copy<T>(
+    source: &Store,
+    destination: &Path,
+    verify: impl FnOnce(&View<'_>) -> Result<T>,
+) -> Result<(Vec<Hash>, T)> {
+    platform::require_new(destination)?;
+    let write = || {
+        let (store, missing) = Store::create(destination, |writer| {
+            source.read(|view| write_all(view, writer))
+        })?;
+        store.close()?;
+        let value = Store::open_import(destination)?.read(verify)?;
+        Ok((missing, value))
+    };
+    write().inspect_err(|_| {
+        // The file is new, so this removes only what the copy wrote.
+        let _ = platform::remove_file(destination);
+    })
+}
+
+/// Returns the blocks that are damaged in the source.
+fn write_all(view: &View<'_>, writer: &Writer<'_>) -> Result<Vec<Hash>> {
+    let mut damaged = Vec::new();
+    for address in view.addresses()? {
+        match view.block(address) {
+            Ok(block) => {
+                writer.add_block(&block)?;
+            }
+            Err(Error::Storage) => return Err(Error::Storage),
+            Err(_) => damaged.push(address),
+        }
+    }
+    for name in view.head_names()? {
+        let value = view.head(name)?;
+        writer.set_head(name, None, value)?;
+    }
+    Ok(damaged)
+}
+
+fn sections_that_fail(view: &View<'_>, file: &OpenFile<'_>) -> Result<Vec<(SectionId, Error)>> {
+    let stored = view
+        .head_names()?
+        .into_iter()
+        .filter_map(|name| match name {
+            HeadName::Section(section) => Some(section),
+            _ => None,
+        });
+    let home = file.home().section;
+    let all = std::iter::once(home).chain(file.sections(stored));
+    let fault = |section| Some((section, file.section(section).contents.err()?));
+    let found: Vec<_> = all.filter_map(fault).collect();
+    match found.iter().find(|(_, error)| *error == Error::Storage) {
+        Some(_) => Err(Error::Storage),
+        None => Ok(found),
+    }
+}

@@ -81,6 +81,21 @@ pub fn has_side_file(path: &Path, allowed: Beside) -> bool {
         .any(|ending| fs::symlink_metadata(beside(path, ending)).is_ok())
 }
 
+/// Refuses any file that is there, also an empty one.
+pub fn require_new(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(failure(&error)),
+        Ok(_) => Err(Error::InvalidInput),
+    }
+}
+
+/// Removes a file that this process made, with the journal of a save that stopped.
+pub fn remove_file(path: &Path) -> Result<()> {
+    remove_journal(path)?;
+    fs::remove_file(path).map_err(|error| failure(&error))
+}
+
 pub fn remove_journal(path: &Path) -> Result<()> {
     match fs::remove_file(beside(path, JOURNAL)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failure(&error)),
