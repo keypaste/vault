@@ -3,7 +3,7 @@ use super::{Contents, Head, Line, Reader};
 use crate::contract::{Error, Id, Result, VersionId, refusal};
 use crate::item::History;
 use crate::record::Keyring;
-use crate::tree::{CurrentRow, HistoryRow, Pointer, Version, changes};
+use crate::tree::{CurrentRow, HistoryRow, Path, Pointer, Version, changes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -19,6 +19,12 @@ pub struct Losses {
     pub deleted: u64,
     pub erased: u64,
     pub given_up: Vec<GivenUp>,
+}
+
+impl Losses {
+    fn is_empty(&self) -> bool {
+        self.deleted == 0 && self.erased == 0 && self.given_up.is_empty()
+    }
 }
 
 /// What a return left out.
@@ -108,7 +114,9 @@ fn compare_change(old: &Contents<'_>, new: &Contents<'_>, losses: &mut Losses) -
         rule(after.is_some(), "item disappeared")?;
         let before = (old.row(item)?, old.history(item)?);
         let after = (after, new.history(item)?);
-        compare_versions(&before, &after, new.head.access.list.history_limit, losses)?;
+        let limit = new.head.access.list.history_limit;
+        let gone = compare_versions(&before, &after, limit, losses)?;
+        rule(gone.is_empty(), "version disappeared")?;
     }
     Ok(())
 }
@@ -120,21 +128,37 @@ fn count_deletion(before: Option<&CurrentRow>, after: Option<&CurrentRow>, losse
     }
 }
 
-/// Every part of the source is kept, or listed as given up.
+/// Every part of the source is kept, or listed as given up. What stays follows all other rules.
 fn compare_return(old: &Contents<'_>, new: &Contents<'_>, losses: &mut Losses) -> Checked<()> {
     let by_item = |rows: Vec<CurrentRow>| -> BTreeMap<Id, CurrentRow> {
         rows.into_iter().map(|row| (row.item, row)).collect()
     };
-    let before = by_item(old.rows().rows);
+    let source = old.rows();
+    let before = by_item(source.rows);
     let after = by_item(new.rows().whole()?);
-    let count = old.current.as_ref().map_or(0, |root| u64::from(root.count));
-    let hidden = count.saturating_sub(before.len() as u64);
-    if hidden > 0 {
-        // The content of these items is from an earlier save.
-        let found = after.keys().filter(|item| !before.contains_key(item));
-        let found: Vec<_> = found.map(|item| GivenUp::Item(*item)).collect();
-        let unnamed = hidden.saturating_sub(found.len() as u64);
-        losses.given_up.extend(found);
+    let limit = new.head.access.list.history_limit;
+    let is_damaged = |item: &Id| {
+        let mut places = source.faults.iter();
+        places.any(|(place, _)| Path::of(item, place.depth()) == Some(*place))
+    };
+    let mut from_earlier = 0_u64;
+    for (item, row) in &after {
+        if before.contains_key(item) {
+            continue;
+        }
+        if is_damaged(item) {
+            // The content of this item is from an earlier save.
+            losses.given_up.push(GivenUp::Item(*item));
+            from_earlier = from_earlier.saturating_add(1);
+        } else {
+            let after = (Some(row.clone()), new.history(item)?);
+            compare_versions(&Versions::default(), &after, limit, losses)?;
+        }
+    }
+    if !source.faults.is_empty() {
+        let count = old.current.as_ref().map_or(0, |root| u64::from(root.count));
+        let hidden = count.saturating_sub(before.len() as u64);
+        let unnamed = hidden.saturating_sub(from_earlier);
         losses.given_up.push(GivenUp::Unnamed(unnamed));
     }
     for (item, row) in before {
@@ -152,15 +176,11 @@ fn compare_return(old: &Contents<'_>, new: &Contents<'_>, losses: &mut Losses) -
             Err(Error::NeedsNewerApp) => return Err(Error::NeedsNewerApp.into()),
             Err(_) => {
                 losses.given_up.push(GivenUp::Item(item));
-                continue;
+                History::default()
             }
         };
         let (before, after) = ((Some(row), history), (Some(new_row.clone()), new_history));
-        let kept = all_ids(&after);
-        let gone: Vec<_> = all_ids(&before).difference(&kept).copied().collect();
-        if gone.is_empty() {
-            compare_versions(&before, &after, new.head.access.list.history_limit, losses)?;
-        }
+        let gone = compare_versions(&before, &after, limit, losses)?;
         let gone = gone
             .into_iter()
             .map(|version| GivenUp::Version(item, version));
@@ -185,13 +205,13 @@ fn all_ids(versions: &Versions) -> BTreeSet<VersionId> {
     with_content(versions).into_keys().chain(erased).collect()
 }
 
-/// The rules for the versions of one item.
+/// The rules for the versions of one item. Returns the IDs that are gone.
 fn compare_versions(
     before: &Versions,
     after: &Versions,
     limit: u64,
     losses: &mut Losses,
-) -> Checked<()> {
+) -> Checked<BTreeSet<VersionId>> {
     let ids = |versions: &[Version]| -> BTreeSet<VersionId> {
         versions.iter().map(|version| version.id).collect()
     };
@@ -206,8 +226,8 @@ fn compare_versions(
         !is_current.iter().any(was_past),
         "replaced version returned",
     )?;
-    rule(known.is_subset(&seen), "version disappeared")?;
-    rule(was_erased.is_subset(&is_erased), "erased version returned")?;
+    let returned = was_erased.iter().any(|id| new.contains_key(id));
+    rule(!returned, "erased version returned")?;
     let same =
         |(id, version): (&VersionId, &&Version)| new.get(id).is_none_or(|new| new == version);
     rule(old.iter().all(same), "version content changed")?;
@@ -233,7 +253,7 @@ fn compare_versions(
         rule(id.step() <= top.saturating_add(1), "version step")?;
         top = top.max(id.step());
     }
-    Ok(())
+    Ok(known.difference(&seen).copied().collect())
 }
 
 /// The save to show, after the comparison of every save since the retention point.
@@ -241,6 +261,8 @@ pub struct Followed {
     pub shown: Rc<Head>,
     /// Damage or newer content prevented at least one comparison.
     pub not_compared: Option<Error>,
+    /// What the shown save and each compared one below it took away, by revision, newest first.
+    pub losses: Vec<(u64, Losses)>,
 }
 
 /// Follows the bases from the head. A save that breaks a rule, and each one based on it, is
@@ -252,6 +274,7 @@ pub fn follow(reader: &Reader<'_>, line: &Line, ring: &Keyring, seen: u64) -> Re
     let mut found = Followed {
         shown: head.clone(),
         not_compared: None,
+        losses: Vec::new(),
     };
     let (mut save, last) = (head, head.retention_point().max(seen));
     while save.save.revision > last {
@@ -265,8 +288,12 @@ pub fn follow(reader: &Reader<'_>, line: &Line, ring: &Keyring, seen: u64) -> Re
                 break;
             }
             match compare(reader, base, save, is_return, ring) {
-                Ok(Comparison::Follows(_)) => {}
-                Ok(Comparison::Breaks) => found.shown = base.clone(),
+                Ok(Comparison::Follows(losses)) if losses.is_empty() => {}
+                Ok(Comparison::Follows(losses)) => found.losses.push((save.save.revision, losses)),
+                Ok(Comparison::Breaks) => {
+                    found.shown = base.clone();
+                    found.losses.clear();
+                }
                 Err(error) => found.not_compared = Some(error),
             }
         }

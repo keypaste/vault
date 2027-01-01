@@ -294,7 +294,7 @@ For the first save under a list with position 10, the **base** is the source. Fo
 2. Each version ID of the base is still current, earlier or erased. Its two pointers do not change. An earlier or erased ID never becomes current. An erased ID stays erased.
 3. Put all IDs of an item that are not current in decreasing order, including erased ones. An ID that is earlier in the base can become erased only after the history limit of this save's list. An ID that is current in the base cannot become erased in this save. An ID that is new in this save can already be erased.
 4. Sort the new IDs of an item. Each step is at most one more than the largest step before it, starting from the base. A new item starts at 1.
-5. After going back, each current version ID of the base goes to history. An item or version can be missing then. The reader lists it as given up.
+5. After going back, each current version ID of the base goes to history. An item or version can be missing then. The reader lists it as given up. What stays follows all other rules. An item that the source does not have is new, unless damage in the source can hide it.
 6. If anything of an item changed, every earlier version after the history limit was current in the base.
 
 **On opening,** a reader follows the bases from the head to the retention point and compares each save with its base. If one fails, neither it nor a save based on it is used. The reader shows its base, and the section cannot change until an owner goes back. If damage prevents a comparison, the reader says so and shows the head.

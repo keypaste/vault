@@ -409,6 +409,72 @@ fn a_section_that_home_gave_up_is_forgotten() {
 }
 
 #[test]
+fn an_opened_section_lists_what_a_return_gave_up() {
+    let mut file = File::new();
+    let (me, side) = (file.me.clone(), file.side.clone());
+    let next = Next {
+        source: Some(side.head().unwrap().address),
+        ..Next::new(side.vault, &me)
+    };
+    let world = &mut file.world;
+    let (list, keys) = world.list(side.vault, Some(&side), &next, NO_EDIT);
+    let save = world.save(Some(&side), (list, &keys), &me, &(None, None));
+    file.set(HeadName::Section(side.section), save);
+    let losses = file.first(|file| {
+        let open = file.section(side.section);
+        assert_eq!(open.contents.unwrap().rows().rows.len(), 0);
+        open.losses
+    });
+    let losses = losses.unwrap();
+    assert_eq!(losses.len(), 1);
+    assert_eq!((losses[0].0, losses[0].1.given_up.len()), (3, 80));
+}
+
+#[test]
+fn an_item_in_a_damaged_part_of_the_source_is_not_new() {
+    let mut file = File::new();
+    let (me, side, item) = (file.me.clone(), file.side.clone(), item_id(40));
+    let reader = Reader::new(&file.world.memory);
+    let contents = Contents::open(&reader, side.head().unwrap(), &me).unwrap();
+    reads(&file.world.memory);
+    contents.row(&item).unwrap();
+    let leaf = *reads(&file.world.memory).last().unwrap();
+
+    let again = file.world.version(&side.section, item, 2, "note");
+    let row = CurrentRow {
+        item,
+        versions: vec![again],
+    };
+    let past = file
+        .world
+        .past(&side.section, item, &[&file.notes[39]], &[]);
+    let roots = (
+        file.world.memory.tree(&side.section, vec![row]),
+        file.world.memory.tree(&side.section, vec![past]),
+    );
+    let next = Next {
+        source: Some(side.head().unwrap().address),
+        ..Next::new(side.vault, &me)
+    };
+    let (list, keys) = file.world.list(side.vault, Some(&side), &next, NO_EDIT);
+    let save = file.world.save(Some(&side), (list, &keys), &me, &roots);
+    file.set(HeadName::Section(side.section), save);
+    let warnings = |file: &File| {
+        file.first(|file| file.section(side.section).warnings)
+            .unwrap()
+    };
+    assert_eq!(warnings(&file), []);
+    file.damage(leaf);
+    // The save before the source is the one that cannot be compared.
+    assert_eq!(warnings(&file), [Warning::CannotBeCompared]);
+    file.first(|file| {
+        let losses = file.section(side.section).losses;
+        assert!(losses[0].1.given_up.contains(&GivenUp::Item(item)));
+    })
+    .unwrap();
+}
+
+#[test]
 fn damage_names_the_block_or_head_that_has_it() {
     let mut file = File::new();
     let (me, side) = (file.me.clone(), file.side.clone());

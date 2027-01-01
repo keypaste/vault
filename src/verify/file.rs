@@ -1,5 +1,5 @@
 //! Opens a vault file. Damage in one place closes only what the format names for it.
-use super::{Contents, Head, Line, Owner, Reader, follow, organization_keyring};
+use super::{Contents, Head, Line, Losses, Owner, Reader, follow, organization_keyring};
 use crate::contract::{
     Error, Hash, HeadName, Id, IdentityId, Place, Result, SectionId, VaultId, ensure, need,
 };
@@ -113,6 +113,9 @@ pub struct OpenSection<'a> {
     pub line: Option<Line>,
     pub contents: Result<Contents<'a>>,
     pub warnings: Vec<Warning>,
+    /// What each save since the retention point took away, by its revision, newest first. Only
+    /// this list shows what a return gave up.
+    pub losses: Vec<(u64, Losses)>,
 }
 
 impl OpenSection<'_> {
@@ -121,6 +124,7 @@ impl OpenSection<'_> {
             line: None,
             contents: Err(error),
             warnings: Vec::new(),
+            losses: Vec::new(),
         }
     }
 }
@@ -236,11 +240,13 @@ impl<'a> OpenFile<'a> {
             Ok(found) => found,
             Err(error) => return OpenSection::refused(error),
         };
-        let contents = self.contents(&line, &mut warnings);
+        let mut losses = Vec::new();
+        let contents = self.contents(&line, &mut warnings, &mut losses);
         OpenSection {
             line: Some(line),
             contents,
             warnings,
+            losses,
         }
     }
 
@@ -308,7 +314,12 @@ impl<'a> OpenFile<'a> {
     }
 
     /// Compares the saves and opens the one to show.
-    fn contents(&self, line: &Line, warnings: &mut Vec<Warning>) -> Result<Contents<'a>> {
+    fn contents(
+        &self,
+        line: &Line,
+        warnings: &mut Vec<Warning>,
+        losses: &mut Vec<(u64, Losses)>,
+    ) -> Result<Contents<'a>> {
         let head = line.head()?;
         let is_home = self.home_place().section == line.section;
         let is_alone = head.access.members.is_empty();
@@ -317,6 +328,7 @@ impl<'a> OpenFile<'a> {
         let ring = self.holder(head)?;
         let contents = Contents::open(self.reader, head, &ring)?;
         let found = follow(self.reader, line, &ring, 0)?;
+        *losses = found.losses;
         if found.shown.address != head.address {
             warnings.push(Warning::DoesNotFollowTheSaveBefore);
             return Contents::open(self.reader, &found.shown, &ring);

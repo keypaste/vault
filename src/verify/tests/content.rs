@@ -5,7 +5,7 @@ use crate::contract::{HeadName, Id, VersionId};
 use crate::item::{FileName, FileRecord};
 use crate::record::*;
 use crate::testing::refused;
-use crate::tree::{CurrentRow, ObjectKind, Version};
+use crate::tree::{CurrentRow, HistoryRow, ObjectKind, Version};
 
 fn current(item: Id, versions: &[&Version]) -> CurrentRow {
     let mut versions: Vec<_> = versions.iter().map(|version| (*version).clone()).collect();
@@ -188,13 +188,10 @@ fn a_return_keeps_the_source_or_lists_what_is_gone() {
     } = edited(world, 10);
     let source = line.head().unwrap().clone();
     let bad = world.write(&line, &me, Vec::new(), Vec::new()).unwrap();
-    let back = |world: &mut World, now: &Version, earlier: &[&Version]| {
-        let row = world.past(&line.section, item, earlier, &[]);
+    let back_with = |world: &mut World, rows: Vec<CurrentRow>, past: Vec<HistoryRow>| {
         let roots = (
-            world
-                .memory
-                .tree(&line.section, vec![current(item, &[now])]),
-            world.memory.tree(&line.section, vec![row]),
+            world.memory.tree(&line.section, rows),
+            world.memory.tree(&line.section, past),
         );
         let next = Next {
             source: Some(source.address),
@@ -203,6 +200,10 @@ fn a_return_keeps_the_source_or_lists_what_is_gone() {
         let (list, keys) = world.list(line.vault, Some(&bad), &next, NO_EDIT);
         let save = world.save(Some(&bad), (list, &keys), &me, &roots);
         world.line_to(line.vault, Some(&bad), list, save).unwrap()
+    };
+    let back = |world: &mut World, now: &Version, earlier: &[&Version]| {
+        let row = world.past(&line.section, item, earlier, &[]);
+        back_with(world, vec![current(item, &[now])], vec![row])
     };
     let again = world.version(&line.section, item, 6, "note");
     let all = [&v[4], &v[3], &v[2], &v[1], &v[0]];
@@ -216,6 +217,39 @@ fn a_return_keeps_the_source_or_lists_what_is_gone() {
     let shorter = back(world, &again, &all[..4]);
     let losses = compared(world, &shorter, &me).unwrap();
     assert_eq!(losses.given_up, [GivenUp::Version(item, v[0].id)]);
+
+    // What is missing excuses no other fault.
+    let other = world.version(&line.section, item, 4, "false");
+    let changed = Version {
+        id: v[3].id,
+        ..other
+    };
+    let changed = back(world, &again, &[&v[4], &changed, &v[2], &v[1]]);
+    refused("version content changed", compared(world, &changed, &me));
+    let far = world.version(&line.section, item, u64::MAX, "far");
+    let jump = back(world, &far, &all[..4]);
+    refused("version step", compared(world, &jump, &me));
+    let erased = world.past(&line.section, item, &all[..3], &[v[1].id]);
+    let erased = back_with(world, vec![current(item, &[&again])], vec![erased]);
+    refused(
+        "erased within the history limit",
+        compared(world, &erased, &me),
+    );
+    let new = item_id(2);
+    let far = world.version(&line.section, new, u64::MAX, "far");
+    let whole = world.past(&line.section, item, &all, &[]);
+    let rows = vec![current(item, &[&again]), current(new, &[&far])];
+    let jump = back_with(world, rows, vec![whole]);
+    refused("version step", compared(world, &jump, &me));
+
+    let nothing = back_with(world, Vec::new(), Vec::new());
+    let reader = Reader::new(&world.memory);
+    let losses = follow(&reader, &nothing, &me, 0).unwrap().losses;
+    let [(revision, lost)] = &losses[..] else {
+        panic!("one save with a loss")
+    };
+    assert_eq!(*revision, nothing.head().unwrap().save.revision);
+    assert_eq!(lost.given_up, [GivenUp::Item(item)]);
 
     // The undone save between them is not used for anything.
     let reader = Reader::new(&world.memory);
