@@ -121,7 +121,7 @@ fn a_check_is_signed_only_for_the_save_that_was_reviewed() {
     assert_eq!(late, Some(Error::OutOfDate));
     assert_eq!(mine.vault.check(id).unwrap(), Audit::default());
     let state = mine.vault.sections().unwrap().remove(0).state.unwrap();
-    assert!(state.is_checked());
+    assert!(state.is_checked() && state.saves_since_check() == 0);
 
     // A check of a section raises its bookmark.
     let side = mine.vault.side();
@@ -225,6 +225,8 @@ fn a_section_that_never_opens_is_given_up_with_a_signed_deletion() {
     mine.vault.give_up(&loss).unwrap();
     assert!(mine.vault.clean_up().unwrap().waiting.is_empty());
     assert_eq!(mine.vault.secret(&good, item), Ok("good".into()));
+    let joined = mine.vault.joined(&known).unwrap();
+    assert!(joined.sections.iter().all(|point| point.section != side));
 
     let sections = |known: &Remembered| -> Vec<_> {
         let seen = LastSeen::Known(known);

@@ -312,6 +312,7 @@ impl Change<'_> {
             }
         }
         self.session.bookmarks.by_section.remove(&section);
+        self.session.bookmarks.deleted.insert(item);
         self.session.points.remove(&section);
         self.note(section, None);
         Ok(())

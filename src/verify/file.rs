@@ -515,6 +515,51 @@ impl<'a> OpenFile<'a> {
         Ok(session.remembered())
     }
 
+    /// The later of the stored and the own point of each section, if the saves of the file prove
+    /// that it follows the other one. Otherwise the stored one stays.
+    ///
+    /// `is_known` says that both points are in saves that passed before.
+    pub(crate) fn joined(
+        &self,
+        stored: &Remembered,
+        is_known: &dyn Fn(SectionId, [&SectionPoint; 2]) -> bool,
+    ) -> Result<Remembered> {
+        let continues = self
+            .reader
+            .identity_continues(self.address, stored.identity_record)?;
+        matches_last_seen(continues, "identity does not match last seen")?;
+        let mut session = Session::clone(&self.session);
+        for (vault, record) in &stored.owners {
+            let follows = match self.owners.get(vault) {
+                Some(own) => self.reader.owner(*vault, *own)?.follows(*record),
+                None => false,
+            };
+            if !follows {
+                session.owners.insert(*vault, *record);
+            }
+        }
+        for point in &stored.sections {
+            let section = point.section;
+            let Some(own) = self.points.get(&section) else {
+                if !self.is_given_up(&section) {
+                    session.points.insert(section, *point);
+                }
+                continue;
+            };
+            let passes = own == point
+                || is_known(section, [own, point])
+                || match self.signed_line(section) {
+                    Ok((line, _)) => line.has(own) && line.has(point),
+                    Err(Error::Storage) => return Err(Error::Storage),
+                    Err(_) => false,
+                };
+            if !passes || point.revision > own.revision {
+                session.points.insert(section, *point);
+            }
+        }
+        Ok(session.remembered())
+    }
+
     fn accepted_point(&self, section: SectionId) -> Result<SectionPoint> {
         let (line, _) = self.signed_line(section)?;
         Ok(line.head()?.point())

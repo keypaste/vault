@@ -174,6 +174,12 @@ impl Line {
         self.saves.get(index)
     }
 
+    /// True if the section was at this point.
+    pub fn has(&self, point: &SectionPoint) -> bool {
+        self.at(point.revision)
+            .is_some_and(|save| save.point() == *point)
+    }
+
     /// What a save is compared with: the save before it, or the one that it goes back to.
     pub fn base(&self, save: &Head) -> Option<(&Arc<Head>, bool)> {
         let before = self.at(save.save.revision.checked_sub(1)?)?;

@@ -2,7 +2,12 @@
 //!
 //! A [`Vault`] is an unlocked file, and a [`Section`] is the right to use one section of it. Each
 //! command that can move the points of the file returns them in [`Done`]. The caller keeps them
-//! outside the file, so that the next opening notices an older copy.
+//! outside the file, so that the next opening notices an older copy. If the file can be open twice,
+//! store what [`Vault::joined`] makes of the stored value.
+//!
+//! Each save since the last owner check makes an opening slower and the file larger. So look at
+//! [`SectionState::saves_since_check`], and from time to time check and clean up: [`Vault::review`],
+//! [`Vault::sign_check`], [`Vault::clean_up`].
 use crate::contract::{Error, Hash, HeadName, Id, Result, SectionId, Source, VersionId, ensure};
 use crate::item::{Field, Item, Summary};
 use crate::store::{Store, View};
@@ -134,6 +139,11 @@ pub struct SectionState {
 }
 
 impl SectionState {
+    /// The saves that an opening compares. A check and cleanup bring it back to zero.
+    pub fn saves_since_check(&self) -> u64 {
+        self.point.revision.saturating_sub(self.last_check)
+    }
+
     pub fn is_checked(&self) -> bool {
         self.last_check == self.point.revision
     }
@@ -265,6 +275,19 @@ impl Vault {
     /// The points of the file as this vault knows them.
     pub fn remembered(&self) -> Remembered {
         self.session.remembered()
+    }
+
+    /// The value to keep in place of the stored one. Another handle or process can have stored a
+    /// later point than this vault knows, so a plain overwrite can accept an older file again.
+    ///
+    /// Read the stored value, join and write the result as one step that no other process enters.
+    /// After an error, keep the stored value.
+    pub fn joined(&self, stored: &Remembered) -> Result<Remembered> {
+        let in_memory = |section, points: [&SectionPoint; 2]| {
+            let line = self.sections.get(&section).map(|open| &open.line);
+            line.is_some_and(|line| points.iter().all(|point| line.has(point)))
+        };
+        self.look(|_, file| file.joined(stored, &in_memory))
     }
 
     /// Every section that the file should have. Nothing of their content opens.
@@ -439,9 +462,8 @@ impl Vault {
         let head = open.line.head()?;
         let is_reached = seen.revision <= head.save.revision;
         ensure(is_reached, Error::OlderThanLastSeen, "older than last seen")?;
-        let same = open.line.at(seen.revision).map(|save| save.point()) == Some(*seen);
         ensure(
-            same,
+            open.line.has(seen),
             Error::DoesNotMatchLastSeen,
             "does not match last seen",
         )?;

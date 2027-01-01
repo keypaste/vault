@@ -328,3 +328,45 @@ fn a_fault_of_the_engine_cannot_save_a_list_that_lost_its_items() {
     assert_eq!(refused.err(), Some(Error::InvalidInput));
     assert_eq!(mine.vault.secret(&mine.home, item), Ok("one".into()));
 }
+
+#[test]
+fn two_handles_keep_the_later_point_of_each_section() {
+    let mut mine = made();
+    let side = mine.vault.side();
+    let item = mine.vault.add(&mine.home, "one");
+    let older = fs::read(&mine.path).unwrap();
+    let known = mine.vault.remembered();
+    let seen = LastSeen::Known(&known);
+    let mut other = Vault::unlock(&mine.path, seen, by(PASSWORD)).unwrap().value;
+    mine.vault.set(&mine.home, item, "two").unwrap();
+    let stored = mine.vault.remembered();
+    let late = other.open_section(side.id()).unwrap().remember;
+    assert_ne!(late, stored);
+    // Each order gives the same value, and so does the handle that has seen everything.
+    assert_eq!(other.joined(&stored), Ok(stored.clone()));
+    assert_eq!(mine.vault.joined(&late), Ok(stored.clone()));
+    assert_eq!(mine.vault.joined(&known), Ok(stored.clone()));
+    other.lock().unwrap();
+
+    // What this file does not prove stays as it was stored.
+    let mut false_point = stored.clone();
+    for point in &mut false_point.sections {
+        point.revision += 1;
+    }
+    assert_eq!(mine.vault.joined(&false_point), Ok(false_point.clone()));
+    let mut false_save = stored.clone();
+    for point in &mut false_save.sections {
+        point.save = Hash([2; 32]);
+    }
+    assert_eq!(mine.vault.joined(&false_save), Ok(false_save.clone()));
+    let mut other_record = stored.clone();
+    other_record.identity_record = Hash([1; 32]);
+    let refused = Err(Error::DoesNotMatchLastSeen);
+    assert_eq!(mine.vault.joined(&other_record), refused);
+
+    mine.vault.lock().unwrap();
+    fs::write(&mine.path, older).unwrap();
+    let vault = Vault::unlock(&mine.path, LastSeen::Known(&stored), by(PASSWORD));
+    let state = vault.unwrap().value.sections().unwrap().remove(0).state;
+    assert_eq!(state.err(), Some(Error::OlderThanLastSeen));
+}

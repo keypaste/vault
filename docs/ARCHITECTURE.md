@@ -63,7 +63,9 @@ The state is **not checked by owner** until a check covers the save. In an organ
 
 Verify the identity record and keyring. The factors need only the unlock box, the code only the recovery box. Report damage to the other. A device copy requires the device key and all selected factors. On request, return the challenge first. Give the same failure for any wrong combination.
 
-Refuse a file older than the [remembered value](../FORMAT.md#sqlite-file).
+Refuse a file older than the [remembered value](../FORMAT.md#sqlite-file). Several processes join their values, because overwriting could lower a point.
+
+An opening compares every save since the last check. Thus the app checks and cleans up regularly.
 
 Home bookmarks identify the expected sections and minimum points. Without one, a section opens as not confirmed by home. Show that before a save, because the save writes the bookmark. [Invalid content](../FORMAT.md#invalid-content) says what opens beside a fault.
 
