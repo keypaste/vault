@@ -4,6 +4,7 @@
 
 pub mod contract;
 pub mod crypto;
+pub mod wire;
 
 #[cfg(test)]
 mod testing;
