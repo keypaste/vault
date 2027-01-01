@@ -1,2 +1,0 @@
-#!/bin/sh
-exec python3 -I -B "$(dirname "$0")/check.py" "$@"
