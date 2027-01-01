@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs, ptr, thread};
 use vault::contract::{Error, Hash, HeadName, Result};
 use vault::crypto;
-use vault::store::{Change, Store};
+use vault::store::{Store, Writer};
 
 const HEAD: HeadName = HeadName::Section(Hash([7; 32]));
 const TASK: &str = "VAULT_TEST_TASK";
@@ -45,18 +45,16 @@ fn blocks(number: u8) -> Vec<Vec<u8>> {
     [100, 5_000, 40_000].map(|size| vec![number; size]).to_vec()
 }
 
-fn change(from: Option<u8>, to: u8) -> Change {
-    let mut change = Change::default();
-    for data in blocks(to) {
-        change.add_block(data).unwrap();
+fn change(from: Option<u8>, to: u8) -> impl Fn(&Writer<'_>) -> Result<()> {
+    move |writer| {
+        for data in from.map(blocks).unwrap_or_default() {
+            writer.remove_block(crypto::sha256(&[&data]))?;
+        }
+        for data in blocks(to) {
+            writer.add_block(&data)?;
+        }
+        writer.set_head(HEAD, from.map(|n| vec![n; 32]), Some(vec![to; 32]))
     }
-    for data in from.map(blocks).unwrap_or_default() {
-        change.remove_block(crypto::sha256(&[&data]));
-    }
-    change
-        .set_head(HEAD, from.map(|n| vec![n; 32]), Some(vec![to; 32]))
-        .unwrap();
-    change
 }
 
 /// Requires one whole state and returns its number.
@@ -108,7 +106,7 @@ fn kill_at(step: u32, task: &str, file: &Path) -> bool {
 fn a_save_that_is_killed_at_any_step_leaves_the_old_or_the_new_state() {
     let folder = Folder::new();
     let file = folder.0.join("a.vault");
-    Store::create(&file, &change(None, 1), |_| Ok(())).unwrap();
+    Store::create(&file, change(None, 1)).unwrap();
     let first = fs::read(&file).unwrap();
     let mut found = Vec::new();
     while kill_at(found.len() as u32, "save", &file) {
@@ -130,7 +128,7 @@ fn a_first_save_that_is_killed_at_any_step_leaves_a_whole_vault_or_none() {
     let file = folder.0.join("a.vault");
     let (mut step, mut finished) = (0, 0);
     while kill_at(step, "create", &file) {
-        match Store::create(&file, &change(None, 1), |_| Ok(())) {
+        match Store::create(&file, change(None, 1)) {
             Ok((store, ())) => assert_eq!(state(&store), 1),
             Err(error) => {
                 assert_eq!(error, Error::InvalidInput);
@@ -149,7 +147,7 @@ fn a_first_save_that_is_killed_at_any_step_leaves_a_whole_vault_or_none() {
 fn processes_that_save_at_once_lose_nothing() {
     let folder = Folder::new();
     let file = folder.0.join("a.vault");
-    Store::create(&file, &change(None, 0), |_| Ok(())).unwrap();
+    Store::create(&file, change(None, 0)).unwrap();
     let children = [(); 3].map(|()| start("count 12", &file));
     for mut child in children {
         let mut output = String::new();
@@ -177,11 +175,11 @@ fn child() {
         "save" => {
             stop_at(number);
             let mut store = Store::open(file).unwrap();
-            store.save(&change(Some(1), 2), |_| Ok(())).unwrap();
+            store.save(change(Some(1), 2)).unwrap();
         }
         "create" => {
             stop_at(number);
-            Store::create(file, &change(None, 1), |_| Ok(())).unwrap();
+            Store::create(&file, change(None, 1)).unwrap();
         }
         _ => {
             for _ in 0..number {
@@ -195,7 +193,7 @@ fn count(file: &Path) -> Result<()> {
     let mut store = Store::open(file)?;
     loop {
         let number = state(&store);
-        match store.save(&change(Some(number), number + 1), |_| Ok(())) {
+        match store.save(change(Some(number), number + 1)) {
             Err(Error::OutOfDate) => {}
             result => return result,
         }

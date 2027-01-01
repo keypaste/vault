@@ -1,13 +1,15 @@
 //! The SQLite file. It stores blocks and heads and understands neither.
-use crate::contract::{Error, Hash, HeadName, MAX_BLOCK, MAX_UNLOCK_BOX, Place, Result, Source};
+use crate::contract::{
+    Error, Hash, HeadName, MAX_BLOCK, MAX_UNLOCK_BOX, Place, Result, Source, ensure,
+};
 use crate::crypto::sha256;
 use crate::platform::{self, Beside};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
-};
-use std::collections::{BTreeMap, BTreeSet};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::ops::Deref;
 use std::path::Path;
 use std::time::Duration;
 
@@ -87,51 +89,6 @@ fn in_file(error: rusqlite::Error) -> Error {
     failure(&error, Place::File)
 }
 
-struct HeadChange {
-    expected: Option<Vec<u8>>,
-    value: Option<Vec<u8>>,
-}
-
-/// What one save writes.
-#[derive(Default)]
-pub struct Change {
-    blocks: BTreeMap<Hash, Vec<u8>>,
-    removed: Vec<Hash>,
-    heads: BTreeMap<HeadName, HeadChange>,
-}
-
-impl Change {
-    pub fn add_block(&mut self, data: Vec<u8>) -> Result<Hash> {
-        if data.is_empty() {
-            return Err(Error::InvalidInput);
-        }
-        if data.len() > MAX_BLOCK {
-            return Err(Error::TooLarge);
-        }
-        let address = sha256(&[&data]);
-        self.blocks.insert(address, data);
-        Ok(address)
-    }
-
-    pub fn remove_block(&mut self, address: Hash) {
-        self.removed.push(address);
-    }
-
-    /// The save happens only if the head still has the expected value. `None` is no head.
-    pub fn set_head(
-        &mut self,
-        name: HeadName,
-        expected: Option<Vec<u8>>,
-        value: Option<Vec<u8>>,
-    ) -> Result<()> {
-        if value.as_ref().is_some_and(|value| !name.accepts(value)) {
-            return Err(Error::InvalidInput);
-        }
-        self.heads.insert(name, HeadChange { expected, value });
-        Ok(())
-    }
-}
-
 /// One unchanging state of the file.
 pub struct View<'a> {
     connection: &'a Connection,
@@ -192,11 +149,8 @@ impl<'a> View<'a> {
     /// The value as it is stored. A wrong length damages only what the head names.
     pub fn head(&self, name: HeadName) -> Result<Option<Vec<u8>>> {
         self.connection
-            .query_row(
-                "SELECT value FROM head WHERE name = ?1",
-                [name.bytes()],
-                |row| row.get(0),
-            )
+            .prepare("SELECT value FROM head WHERE name = ?1")
+            .and_then(|mut statement| statement.query_row([name.bytes()], |row| row.get(0)))
             .optional()
             .map_err(|error| failure(&error, Place::Head(name)))
     }
@@ -204,11 +158,8 @@ impl<'a> View<'a> {
     pub fn block(&self, address: Hash) -> Result<Vec<u8>> {
         let data: Vec<u8> = self
             .connection
-            .query_row(
-                "SELECT data FROM block WHERE hash = ?1",
-                [address.0],
-                |row| row.get(0),
-            )
+            .prepare("SELECT data FROM block WHERE hash = ?1")
+            .and_then(|mut statement| statement.query_row([address.0], |row| row.get(0)))
             .optional()
             .map_err(|error| failure(&error, Place::Block(address)))?
             .ok_or(Error::Missing)?;
@@ -246,6 +197,96 @@ impl Source for View<'_> {
     }
 }
 
+struct HeadChange {
+    name: HeadName,
+    expected: Option<Vec<u8>>,
+    value: Option<Vec<u8>>,
+}
+
+/// One save. It reads what it has written so far, and nobody else sees that before the end.
+pub struct Writer<'a> {
+    view: View<'a>,
+    heads: RefCell<Vec<HeadChange>>,
+}
+
+impl<'a> Writer<'a> {
+    fn new(connection: &'a Connection) -> Result<Self> {
+        Ok(Self {
+            view: View::new(connection)?,
+            heads: RefCell::default(),
+        })
+    }
+
+    fn execute(&self, sql: &str, values: &[&[u8]]) -> Result<()> {
+        let mut statement = self.connection.prepare(sql).map_err(in_file)?;
+        let changed = statement.execute(rusqlite::params_from_iter(values));
+        changed.map(|_| ()).map_err(in_file)
+    }
+
+    pub fn add_block(&self, data: &[u8]) -> Result<Hash> {
+        if data.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        if data.len() > MAX_BLOCK {
+            return Err(Error::TooLarge);
+        }
+        let address = sha256(&[data]);
+        // A good copy replaces a damaged one under the same address.
+        if self.block(address).is_err() {
+            self.execute(
+                "INSERT OR REPLACE INTO block VALUES (?1, ?2)",
+                &[&address.0, data],
+            )?;
+            self.block(address)?;
+        }
+        Ok(address)
+    }
+
+    pub fn remove_block(&self, address: Hash) -> Result<()> {
+        self.execute("DELETE FROM block WHERE hash = ?1", &[&address.0])
+    }
+
+    /// Requires the value that the caller has seen. `None` is no head.
+    pub fn expect_head(&self, name: HeadName, expected: Option<&[u8]>) -> Result<()> {
+        let is_same = self.head(name)?.as_deref() == expected;
+        ensure(is_same, Error::OutOfDate, "head changed")
+    }
+
+    /// Changes a head only if it still has the expected value.
+    pub fn set_head(
+        &self,
+        name: HeadName,
+        expected: Option<Vec<u8>>,
+        value: Option<Vec<u8>>,
+    ) -> Result<()> {
+        if value.as_ref().is_some_and(|value| !name.accepts(value)) {
+            return Err(Error::InvalidInput);
+        }
+        self.expect_head(name, expected.as_deref())?;
+        match &value {
+            Some(value) => self.execute(
+                "INSERT OR REPLACE INTO head VALUES (?1, ?2)",
+                &[&name.bytes(), value],
+            )?,
+            None => self.execute("DELETE FROM head WHERE name = ?1", &[&name.bytes()])?,
+        }
+        self.heads.borrow_mut().push(HeadChange {
+            name,
+            expected,
+            value,
+        });
+        Ok(())
+    }
+}
+
+impl<'a> Deref for Writer<'a> {
+    type Target = View<'a>;
+
+    fn deref(&self) -> &View<'a> {
+        &self.view
+    }
+}
+
 fn has_exact_schema(connection: &Connection) -> rusqlite::Result<bool> {
     type Row = (String, String, String, Option<String>);
     let mut statement =
@@ -278,13 +319,12 @@ impl Store {
     /// A failure can leave an empty file, which a later call accepts.
     pub fn create<T>(
         path: &Path,
-        change: &Change,
-        verify: impl FnOnce(&View<'_>) -> Result<T>,
+        write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<(Self, T)> {
         let path = platform::local_path(path)?;
         platform::create_empty(&path)?;
         let mut store = Self::connect(&path, Beside::Journal, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let value = store.save_after(change, verify, |connection| {
+        let value = store.save_after(write, |connection| {
             let has_objects: bool = connection
                 .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
                     row.get(0)
@@ -332,17 +372,7 @@ impl Store {
     pub fn open_import(path: &Path) -> Result<Self> {
         let path = platform::local_path(path)?;
         let store = Self::connect(&path, Beside::Nothing, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        store.read(|view| {
-            let report: String = view
-                .connection
-                .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-                .map_err(in_file)?;
-            if report == "ok" {
-                Ok(())
-            } else {
-                Err(Error::Damaged(Place::File))
-            }
-        })?;
+        store.check_integrity()?;
         Ok(store)
     }
 
@@ -368,21 +398,16 @@ impl Store {
         read(&View::new(&transaction)?)
     }
 
-    /// Writes the whole change or nothing. `verify` sees the new state before it counts.
+    /// Keeps everything that `write` does, or nothing if it fails.
     ///
     /// After `MaybeSaved`, open the file again and compare its heads.
-    pub fn save<T>(
-        &mut self,
-        change: &Change,
-        verify: impl FnOnce(&View<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.save_after(change, verify, |_| Ok(()))
+    pub fn save<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        self.save_after(write, |_| Ok(()))
     }
 
     fn save_after<T>(
         &mut self,
-        change: &Change,
-        verify: impl FnOnce(&View<'_>) -> Result<T>,
+        write: impl FnOnce(&Writer<'_>) -> Result<T>,
         prepare: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<T> {
         let transaction = self
@@ -390,11 +415,13 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(in_file)?;
         prepare(&transaction)?;
-        let value = write(&transaction, change, verify)?;
+        let writer = Writer::new(&transaction)?;
+        let value = write(&writer)?;
+        let heads = writer.heads.take();
         if transaction.commit().is_ok() {
             return Ok(value);
         }
-        Err(if self.still_has_old_heads(change) {
+        Err(if self.still_has_old_heads(&heads) {
             Error::Storage
         } else {
             Error::MaybeSaved
@@ -402,16 +429,26 @@ impl Store {
     }
 
     // A save changes all its heads or none, so one old value proves that nothing was saved.
-    fn still_has_old_heads(&self, change: &Change) -> bool {
-        let found = self.read(|view| {
-            for (name, head) in &change.heads {
-                if head.expected != head.value {
-                    return Ok(view.head(*name)? == head.expected);
-                }
+    fn still_has_old_heads(&self, heads: &[HeadChange]) -> bool {
+        let Some(head) = heads.iter().find(|head| head.expected != head.value) else {
+            return false;
+        };
+        self.read(|view| view.head(head.name)) == Ok(head.expected.clone())
+    }
+
+    /// Checks the whole database, which takes long for a large file.
+    pub fn check_integrity(&self) -> Result<()> {
+        self.read(|view| {
+            let report: String = view
+                .connection
+                .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+                .map_err(in_file)?;
+            if report == "ok" {
+                Ok(())
+            } else {
+                Err(Error::Damaged(Place::File))
             }
-            Ok(false)
-        });
-        found == Ok(true)
+        })
     }
 
     pub fn close(self) -> Result<()> {
@@ -440,45 +477,4 @@ fn configure(connection: &Connection) -> rusqlite::Result<()> {
          PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = 0;"
     ))
-}
-
-fn write<T>(
-    transaction: &Transaction<'_>,
-    change: &Change,
-    verify: impl FnOnce(&View<'_>) -> Result<T>,
-) -> Result<T> {
-    let view = View::new(transaction)?;
-    for (name, head) in &change.heads {
-        if view.head(*name)? != head.expected {
-            return Err(Error::OutOfDate);
-        }
-    }
-    let execute = |sql: &str, values: &[&[u8]]| {
-        transaction
-            .execute(sql, rusqlite::params_from_iter(values))
-            .map_err(in_file)
-    };
-    for address in &change.removed {
-        execute("DELETE FROM block WHERE hash = ?1", &[&address.0])?;
-    }
-    for (address, data) in &change.blocks {
-        // A good copy replaces a damaged one under the same address.
-        if view.block(*address).is_err() {
-            execute(
-                "INSERT OR REPLACE INTO block VALUES (?1, ?2)",
-                &[&address.0, data],
-            )?;
-            view.block(*address)?;
-        }
-    }
-    for (name, head) in &change.heads {
-        match &head.value {
-            Some(value) => execute(
-                "INSERT OR REPLACE INTO head VALUES (?1, ?2)",
-                &[&name.bytes(), value],
-            )?,
-            None => execute("DELETE FROM head WHERE name = ?1", &[&name.bytes()])?,
-        };
-    }
-    verify(&view)
 }
