@@ -71,7 +71,7 @@ impl Access {
             .is_some_and(|member| member.role == Role::Manager)
     }
 
-    pub(crate) fn is_writer(&self, key: &SigningPublic) -> bool {
+    fn is_writer(&self, key: &SigningPublic) -> bool {
         let writes = |member: &Member| member.party.signing == *key && member.role >= Role::Editor;
         self.owner.has_signer(key) || self.members.iter().any(writes)
     }

@@ -193,12 +193,6 @@ impl<'a> Change<'a> {
         let open = self.seen(section)?;
         open.may_change()?;
         let head = open.line.head()?;
-        let signer = crypto::signing_public(&self.session.keyring.current.signing);
-        ensure(
-            head.access.is_writer(&signer),
-            Error::NotAllowed,
-            "reads only",
-        )?;
         let contents = self.contents(head)?;
         let (mut rows, mut written) = (NewRows::default(), Vec::new());
         for change in changes {

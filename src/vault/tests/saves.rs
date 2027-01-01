@@ -1,5 +1,6 @@
 //! Ordinary use: save, read, move and the rules that keep each change whole.
 use super::*;
+use crate::vault::change::NextList;
 use std::io::{self, Read};
 
 #[test]
@@ -314,4 +315,16 @@ fn the_history_limit_decides_what_cleanup_erases() {
     assert!(mine.vault.clean_up().unwrap().deleted > 0);
     assert!(!mine.vault.has(block));
     assert_eq!(mine.vault.secret(&mine.home, item), Ok("13".into()));
+}
+
+#[test]
+fn a_fault_of_the_engine_cannot_save_a_list_that_lost_its_items() {
+    let mut mine = made();
+    let item = mine.vault.add(&mine.home, "one");
+    let refused = mine.vault.change(|change| {
+        let open = change.seen(mine.home.id())?;
+        change.new_list(&open, &(None, None), NextList::default(), &[])
+    });
+    assert_eq!(refused.err(), Some(Error::InvalidInput));
+    assert_eq!(mine.vault.secret(&mine.home, item), Ok("one".into()));
 }

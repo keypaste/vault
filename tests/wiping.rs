@@ -4,13 +4,16 @@
 #![allow(unsafe_code)]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vault::contract::{Error, Id, VersionId};
-use vault::crypto::Key;
+use vault::contract::{Error, Hash, Id, VersionId};
+use vault::crypto::{Cost, Key, SecretBytes, SecretText, random};
+use vault::item::{Field, FieldType, FieldValue, Item, ItemKind};
 use vault::record::RecoveryCode;
 use vault::tree::{Content, CurrentRow, Node, Path, Pointer, Version};
+use vault::vault::{Edit, NewLock, NewVault};
+use vault::wire::Factors;
 
 /// Secrets in this test repeat this byte. No other memory does.
-const SECRET: [u8; 30] = [0xA7; 30];
+const SECRET: [u8; 30] = [b'~'; 30];
 static FOUND: AtomicUsize = AtomicUsize::new(0);
 
 struct Watching;
@@ -46,7 +49,7 @@ fn freed_memory_holds_no_secret() {
     drop(SECRET.to_vec());
     assert_eq!(found(), 1, "the allocator sees a secret");
 
-    let secret = Key::from_slice(&[0xA7; 32]).unwrap();
+    let secret = Key::from_slice(&[b'~'; 32]).unwrap();
     let code = RecoveryCode::new(&vault::contract::Hash([1; 32]), secret);
     let printed = code.print();
     let mut wrong = printed.text().to_owned();
@@ -60,7 +63,7 @@ fn freed_memory_holds_no_secret() {
 
     let pointer = Pointer {
         address: vault::contract::Hash([2; 32]),
-        key: Key::from_slice(&[0xA7; 32]).unwrap(),
+        key: Key::from_slice(&[b'~'; 32]).unwrap(),
     };
     let version = Version {
         id: VersionId::new([3; 24]).unwrap(),
@@ -79,4 +82,69 @@ fn freed_memory_holds_no_secret() {
         assert!(fits || node.err() == Some(Error::TooLarge));
     }
     assert_eq!(found(), 0, "the keys of a list stay in memory");
+    use_a_vault();
+    assert_eq!(found(), 0, "a password or value stays in memory");
+}
+
+/// Makes a vault in which the password, the key file and each value are secrets that the test
+/// can find.
+fn use_a_vault() {
+    let folder = std::env::temp_dir().join(format!("vault-{:?}", Hash(random())));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("a.vault");
+    let (password, file) = ("~".repeat(40), [b'~'; 50]);
+    let factors = Factors {
+        password: Some(&password),
+        file: Some(&file),
+        hardware: None,
+    };
+    let lock = NewLock {
+        factors,
+        cost: Cost::new(3, 65_536).unwrap(),
+        challenge: None,
+    };
+    let new = NewVault::prepare();
+    let typed = new.code().print();
+    let mut vault = new.create(&path, typed.text(), &lock).unwrap().value;
+    let home = vault.home();
+    let home = vault.open_section(home).unwrap().value.0;
+    let mut item = Item::new(ItemKind::Login).unwrap();
+    let id = Id::new([5; 16]).unwrap();
+    for (number, value) in [
+        FieldValue::Text(SecretText::new("~".repeat(60))),
+        FieldValue::Bytes(SecretBytes::new(vec![b'~'; 60])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        item.details.fields.push(Field {
+            id: if number == 0 { id } else { item.summary.item },
+            name: "Secret".into(),
+            kind: FieldType::Secret,
+            value,
+            hidden: true,
+            issuer: None,
+            other_id: None,
+            other: Vec::new(),
+        });
+    }
+    item.details.notes = Some(SecretText::new("~".repeat(60)));
+    let mut source = file.as_slice();
+    let edit = Edit::add(item).with_file("a.bin", &mut source);
+    let item = vault.save(&home, vec![edit]).unwrap().value[0].0;
+    vault.value(&home, item, None, id).unwrap();
+    let files = vault.item(&home, item, None).unwrap().details.files;
+    let read = |_: &[u8]| Err(Error::Storage);
+    let stopped = vault.read_file(&home, item, None, files[0].id, read);
+    assert_eq!(stopped, Err(Error::Storage));
+    let wrong = NewLock {
+        challenge: Some([0; 32]),
+        ..lock
+    };
+    assert!(vault.change_keys(&wrong, None).is_err());
+    let _ = vault.change_keys(&lock, None).unwrap();
+    vault.lock().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    // The caller owns the password and wipes it.
+    std::mem::forget(password);
 }

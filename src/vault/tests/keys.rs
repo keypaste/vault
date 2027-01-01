@@ -263,3 +263,52 @@ fn a_section_that_is_not_done_is_read_only_until_the_owner_goes_back() {
     vault.set(&side, item, "again").unwrap();
     assert_eq!(vault.secret(&side, item), Ok("again".into()));
 }
+
+#[test]
+fn replaced_keys_cannot_use_a_section_that_was_not_done() {
+    let mut mine = made();
+    let side = mine.vault.side();
+    let item = mine.vault.add(&side, "one");
+    let known = mine.vault.remembered();
+    let seen = LastSeen::Known(&known);
+    let mut other = Vault::unlock(&mine.path, seen, by(PASSWORD)).unwrap().value;
+
+    // This save is newer than what the other process has noted.
+    mine.vault.set(&side, item, "two").unwrap();
+    let newest = mine.vault.head_of(side.id()).point();
+    let good = mine
+        .vault
+        .spoil(mine.vault.head_of(side.id()).save.current_top);
+    let done = other.change_keys(&lock("next"), None).unwrap();
+    assert_eq!(done.value, [side.id()]);
+    assert!(done.remember.sections.contains(&newest));
+    let top = mine.vault.head_of(side.id()).save.current_top;
+    other.store.spoil(top, Some(&good));
+
+    // The section still has the save that this vault has seen, but the keys are replaced.
+    assert_eq!(mine.vault.secret(&side, item), Err(Error::OutOfDate));
+    assert_eq!(mine.vault.set_any(&side), Err(Error::OutOfDate));
+    let seen = LastSeen::Known(&done.remember);
+    let mut vault = Vault::unlock(&mine.path, seen, by("next")).unwrap().value;
+    let side = vault.open(side.id());
+    assert_eq!(vault.secret(&side, item), Ok("two".into()));
+}
+
+#[test]
+fn a_first_look_after_a_key_change_notes_each_section_at_its_newest_save() {
+    let mut mine = made();
+    let side = mine.vault.side();
+    let item = mine.vault.add(&side, "one");
+    let known = mine.vault.remembered();
+    mine.vault.set(&side, item, "two").unwrap();
+    let top = mine.vault.head_of(side.id()).save.current_top;
+    let good = mine.vault.spoil(top);
+    mine.vault.change_keys(&lock("next"), None).unwrap();
+    mine.vault.store.spoil(top, Some(&good));
+    // Another device of the same file still has the value from before the last save.
+    let unlock =
+        |known: &Remembered| Vault::unlock(&mine.path, LastSeen::Known(known), by("next")).unwrap();
+    let second = unlock(&known).remember;
+    assert_eq!(second, mine.vault.remembered());
+    assert!(unlock(&second).value.open_section(side.id()).is_ok());
+}
