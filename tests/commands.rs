@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use steps::{Folder, kill_at, stop_at};
-use vault::contract::{Hash, Id, VersionId};
+use vault::contract::{Hash, HeadName, Id, VersionId};
 use vault::crypto::Cost;
 use vault::item::{Item, ItemKind};
 use vault::record::RecoveryCode;
@@ -17,7 +17,7 @@ use vault::store::Store;
 use vault::vault::{
     Backup, Edit, LastSeen, ListedSection, NewLock, NewVault, Section, Unlock, Vault,
 };
-use vault::wire::Factors;
+use vault::wire::{Factors, UnlockBox};
 
 mod steps;
 
@@ -105,6 +105,11 @@ fn command(name: &str, file: &Path, code: &str) {
         let _ = vault.give_up(&loss).unwrap();
         return;
     }
+    if name == "leave" {
+        let first = vault.sections().unwrap()[1].section;
+        let _ = vault.leave(first).unwrap();
+        return;
+    }
     let home = open_home(&mut vault);
     let large = &others(&mut vault)[1];
     let (item, version) = first_item(&vault, large);
@@ -136,6 +141,10 @@ fn command(name: &str, file: &Path, code: &str) {
         "keys" => {
             let _ = vault.change_keys(&lock("next"), None).unwrap();
         }
+        "cost" => {
+            let cost = Cost::new(4, 65_536).unwrap();
+            let _ = vault.raise_cost(lock(PASSWORD).factors, cost).unwrap();
+        }
         other => panic!("{other}"),
     }
 }
@@ -153,7 +162,11 @@ fn seen(file: &Path, code: &str) -> Vec<String> {
         let section = open_section(&mut vault, one.section);
         let mut items = Vec::new();
         for item in vault.items(&section).unwrap().items {
-            let history = vault.history(&section, item.id).unwrap();
+            // A member can be without the key of the history.
+            let Ok(history) = vault.history(&section, item.id) else {
+                items.push("no history".to_owned());
+                continue;
+            };
             let mut titles = Vec::new();
             for (version, is_deleted) in history.current.iter().chain(&history.earlier) {
                 let item = || vault.item(&section, item.id, Some(*version)).unwrap();
@@ -167,10 +180,12 @@ fn seen(file: &Path, code: &str) -> Vec<String> {
         all.push(format!("{} {revision} {checked} {items:?}", one.is_home));
     }
     all.sort();
-    let blocks = Store::open(file)
-        .unwrap()
-        .read(|view| Ok(view.addresses()?.len()));
-    all.push(format!("{} blocks", blocks.unwrap()));
+    let stored = Store::open(file).unwrap().read(|view| {
+        let unlock_box = view.head(HeadName::UnlockBox)?.unwrap();
+        let cost = UnlockBox::read(&unlock_box)?.cost();
+        Ok(format!("{} blocks, {cost:?}", view.addresses()?.len()))
+    });
+    all.push(stored.unwrap());
     all
 }
 
@@ -184,26 +199,30 @@ fn killed(name: &str, prepare: impl FnOnce(&Path, &str)) {
     let folder = Folder::new();
     let (file, code) = furnished(&folder.0);
     prepare(&file, &code);
-    let first = fs::read(&file).unwrap();
+    killed_in(name, &folder, &file, &code);
+}
+
+fn killed_in(name: &str, folder: &Folder, file: &Path, code: &str) {
+    let first = fs::read(file).unwrap();
     let task = format!("{name} {code}");
     let state = || {
         if name != "give-up" {
-            return seen(&file, &code);
+            return seen(file, code);
         }
         // Its damage is there until the whole command is done.
-        let mut vault = unlock(&file, &code);
+        let mut vault = unlock(file, code);
         let sections = vault.sections().unwrap();
         let opens = |one: &ListedSection| vault.open_section(one.section).is_ok().to_string();
         sections.iter().map(opens).collect()
     };
     let old = state();
-    assert!(!kill_at(u32::MAX, &task, &file));
+    assert!(!kill_at(u32::MAX, &task, file));
     let new = state();
     assert_ne!(old, new);
     let (mut found, mut step) = (Vec::new(), 0);
     loop {
-        fs::write(&file, &first).unwrap();
-        if !kill_at(step, &task, &file) {
+        fs::write(file, &first).unwrap();
+        if !kill_at(step, &task, file) {
             break;
         }
         let state = state();
@@ -249,6 +268,21 @@ fn a_killed_key_change_leaves_the_old_or_the_new_ways_in() {
 }
 
 #[test]
+fn a_killed_change_of_the_cost_keeps_the_password() {
+    killed_at_every_step("cost");
+}
+
+#[test]
+fn a_killed_leave_keeps_the_shared_section_or_drops_it() {
+    let folder = Folder::new();
+    let file = folder.0.join("a.vault");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/examples/member.vault");
+    fs::copy(example, &file).unwrap();
+    let code = "ELA7RRTSLPIFKEQF24FUUWMG4I E33RXA4XFW4BETTVRIXAI2B4SODLFYR63LFQTLCPIXNI3Q55DZ4A";
+    killed_in("leave", &folder, &file, code);
+}
+
+#[test]
 fn a_killed_give_up_drops_the_section_or_keeps_its_damage() {
     killed("give-up", |file, code| {
         let mut vault = unlock(file, code);
@@ -263,19 +297,20 @@ fn a_killed_give_up_drops_the_section_or_keeps_its_damage() {
     });
 }
 
-#[test]
-fn a_killed_copy_leaves_its_source_whole_and_never_passes_as_complete() {
+/// Kills a copy at each step. A file that opens then has everything that the source has.
+fn killed_copy(name: &str) {
     let folder = Folder::new();
     let (file, code) = furnished(&folder.0);
     let first = fs::read(&file).unwrap();
+    let expected = seen(&file, &code);
     let copy = file.with_extension("copy");
     let (mut step, mut whole) = (0, Vec::new());
-    while kill_at(step, &format!("back-up {code}"), &file) {
+    while kill_at(step, &format!("{name} {code}"), &file) {
         assert_eq!(fs::read(&file).unwrap(), first);
         let unlock = Unlock::Code(RecoveryCode::parse(&code).unwrap());
         whole.push(copy.exists() && Backup::open(&copy, unlock).is_ok());
         if *whole.last().unwrap() {
-            assert_eq!(seen(&copy, &code), seen(&file, &code));
+            assert_eq!(seen(&copy, &code), expected);
         }
         for left in fs::read_dir(&folder.0).unwrap() {
             let left = left.unwrap().path();
@@ -286,7 +321,39 @@ fn a_killed_copy_leaves_its_source_whole_and_never_passes_as_complete() {
         step += 1;
     }
     assert!(whole.is_sorted() && whole.contains(&false), "{whole:?}");
-    println!("back-up: {step} steps");
+    println!("{name}: {step} steps");
+}
+
+#[test]
+fn a_killed_backup_or_restore_keeps_its_source_and_never_passes_as_complete() {
+    killed_copy("back-up");
+    killed_copy("restore");
+}
+
+#[test]
+fn a_killed_first_vault_opens_with_its_code_or_is_no_vault() {
+    let folder = Folder::new();
+    let file = folder.0.join("a.vault");
+    let (mut step, mut finished) = (0, 0);
+    while kill_at(step, "create with a", &file) {
+        let unlock = Unlock::Factors(lock(PASSWORD).factors);
+        let found = Vault::unlock(&file, LastSeen::FirstUse, unlock);
+        if let Ok(mut done) = found {
+            assert!(done.value.sections().unwrap()[0].state.is_ok());
+            let _ = open_home(&mut done.value);
+            finished += 1;
+        } else {
+            // The next attempt takes the place of one that stopped.
+            let new = NewVault::prepare();
+            let typed = new.code().print();
+            let again = new.create(&file, typed.text(), &lock(PASSWORD));
+            assert!(again.is_ok(), "{step}");
+        }
+        fs::remove_file(&file).unwrap();
+        step += 1;
+    }
+    assert!(finished > 0 && finished < step);
+    println!("create: {step} steps");
 }
 
 #[test]
@@ -300,12 +367,22 @@ fn child() {
         panic!("{task}")
     };
     stop_at(step.parse().unwrap());
-    let code = format!("{finder} {secret}");
-    if name == "back-up" {
-        let vault = unlock(&file, &code);
-        let unlock = Unlock::Code(RecoveryCode::parse(&code).unwrap());
-        vault.back_up(&file.with_extension("copy"), unlock).unwrap();
-    } else {
-        command(name, &file, &code);
+    let (code, copy) = (format!("{finder} {secret}"), file.with_extension("copy"));
+    let by_code = || Unlock::Code(RecoveryCode::parse(&code).unwrap());
+    match name {
+        "back-up" => {
+            let vault = unlock(&file, &code);
+            vault.back_up(&copy, by_code()).unwrap();
+        }
+        "restore" => {
+            let backup = Backup::open(&file, by_code()).unwrap();
+            let _ = backup.restore(&copy).unwrap();
+        }
+        "create" => {
+            let new = NewVault::prepare();
+            let typed = new.code().print();
+            let _ = new.create(&file, typed.text(), &lock(PASSWORD)).unwrap();
+        }
+        _ => command(name, &file, &code),
     }
 }
