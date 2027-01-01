@@ -31,7 +31,9 @@ pub enum Place {
     /// The bytes that the caller gave. The caller knows where they came from.
     Input,
     File,
-    Heads,
+    /// A head that the format does not have.
+    HeadName,
+    Head(HeadName),
     Block(Hash),
 }
 
@@ -108,4 +110,15 @@ impl Id {
     pub fn bytes(&self) -> &[u8; 16] {
         &self.0
     }
+}
+
+/// A named value in a vault file.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum HeadName {
+    Identity,
+    UnlockBox,
+    Owner(VaultId),
+    Section(SectionId),
+    Draft(SectionId),
+    Votes(Hash),
 }
