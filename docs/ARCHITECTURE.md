@@ -117,7 +117,7 @@ The accepted first-section save decides which owner record counts. A dishonest s
 
 ## Owner checks
 
-**One check covers everything before it, and itself.** An owner opens its copy and each save since the last check. It sees and confirms each loss, so cleanup continues. In an ordinary section any one owner is enough. In the first section each owner confirms its own copies. A check says nothing about a member's copy. An absent owner delays cleanup only there.
+**One check covers everything before it, and itself.** An owner opens its copy and each save since the last check. It sees and confirms each loss, so cleanup continues. Only an older value that does not open still holds it back, until someone repairs it, the owner gives it up or it leaves the history. In an ordinary section any one owner is enough. In the first section each owner confirms its own copies. A check says nothing about a member's copy. An absent owner delays cleanup only there.
 
 **Going back.** The source is any kept save that the owner can open. Copy it into a new save with new section keys and version IDs. Keep today's members, except those removed, and today's bookmarks. An edit made on an undone save then appears as a clash. The next check lists each undone save with its signer and changed items. Newer content there does not stop a return.
 

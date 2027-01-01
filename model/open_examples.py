@@ -25,6 +25,8 @@ WORDS = ("needs newer app", "older than last seen", "does not match last seen", 
 
 def word(reason):
     """The result for a person. The reasons of this reader are more exact."""
+    if reason == "history locked":
+        return "not allowed"
     return next((w for w in WORDS if reason.endswith(w)),
                 "missing" if reason.startswith("missing") else "damaged")
 

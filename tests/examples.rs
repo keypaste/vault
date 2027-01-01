@@ -83,6 +83,7 @@ fn word(error: Error) -> &'static str {
         Error::OlderThanLastSeen => "older than last seen",
         Error::DoesNotMatchLastSeen => "does not match last seen",
         Error::Missing => "missing",
+        Error::NotAllowed => "not allowed",
         Error::Damaged(Place::Input) => panic!("damage without its place"),
         Error::Damaged(_) => "damaged",
         other => panic!("{other}"),
@@ -249,7 +250,11 @@ fn open(test: &Value) -> Result<Value> {
             assert_eq!(ring(&other), ring(&opened));
         }
         let names = view.head_names()?;
-        if ["all-factors.vault", "many-items.vault"].contains(&test["file"].as_str().unwrap()) {
+        // The value of the given up section is older than its file.
+        let is_newest = known.is_some()
+            && !["given-up.vault", "damaged-older-save.vault"]
+                .contains(&test["file"].as_str().unwrap());
+        if is_newest {
             assert_eq!(Some(opened.remember(names.iter().copied())?), known);
         }
         let mut report = Report(
@@ -287,7 +292,7 @@ fn open(test: &Value) -> Result<Value> {
 #[test]
 fn every_example_opens_with_the_expected_result() {
     let tests = read("expected.json");
-    assert_eq!(tests.len(), 16);
+    assert_eq!(tests.len(), 19);
     for test in tests {
         let found = open(&test).unwrap_or_else(|error| json!({"error": word(error)}));
         let expected = &test["expected"];

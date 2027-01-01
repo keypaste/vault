@@ -194,6 +194,7 @@ def build(folder, stream):
     lost = folder / "damaged-missing-section.vault"
     damage(full, lost, lambda db: db.execute("DELETE FROM head WHERE name=?", (b"S" + side,)))
     tests.append((lost, factors, None, text))
+    tests += [member(folder), *organization(folder)]
     return [{"file": p.name, "open": plain(s), "remembered": plain(k), "code": c}
             for p, s, k, c in tests] + [{"code_for": "password.vault", "code": code}]
 
@@ -282,6 +283,70 @@ def many_items(folder):
     with closing(sqlite3.connect(path)) as db:
         db.execute("VACUUM")
     return [(path, secrets, known, text)] + found
+
+
+def note(text):
+    return {3: 5, 4: "Note"}, {5: text}
+
+
+def bookmark(head):
+    return {3: 13}, {8: {1: head.roster[0], 2: head.sid, 3: head.revision, 4: head.digest}}
+
+
+def add(b, head, holder, signer, edits):
+    """New items. holder opens the section and signer signs the save."""
+    rows = {i: {1: i, 2: [W.version(b, head.sid, i, 1, *x)]} for i, x in edits.items()}
+    return fixtures.publish(b, R.View(b.blocks.get, head, holder), holder, rows, {}, signer=signer)
+
+
+def member(folder):
+    """Two sections of another person's vault: one to edit, one to read without history."""
+    path, secrets = folder / "member.vault", {"password": "example password é"}
+    v, text = P.create(path, **secrets)
+    first, second = H(b"example first")[:16], H(b"example second")[:16]
+    with v:
+        b, me, other = v.batch(), v.opened.ring, W.new_ring()
+        vault = W.owner(b, other)
+        edited, read = (add(b, fixtures.change(b, vault, vault, other), other, other, {
+            first: note("by the owner")}) for _ in range(2))
+        edited = add(b, fixtures.enroll(b, edited, other, other, me, 2), me, me,
+                     {second: note("by the member")})
+        read = fixtures.enroll(b, read, other, other, me, 1, False)
+        home = v.edit(b, v.home, {R.bookmark_id(h.sid): bookmark(h) for h in (edited, read)})
+        v.commit(b, {b"O" + vault: vault, **{b"S" + h.sid: h.digest for h in (edited, read, home)}})
+        known = v.remember()
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("VACUUM")
+    return path, secrets, known, text
+
+
+def organization(folder):
+    """An owner opens the first section with the own keys and the others with the organization's.
+
+    The owner also has a row without history in one of them. That must not hide the history.
+    """
+    path, secrets = folder / "organization.vault", {"password": "example password é"}
+    v, text = P.create(path, **secrets)
+    item = H(b"example team note")[:16]
+    with v:
+        b, me, entity = v.batch(), v.opened.ring, W.new_ring()
+        vault = W.owner(b, entity, True, owners=[me], voters=[me])
+        directory = fixtures.change(b, vault, vault, entity, [W.member(me)], control=True)
+        plain, listed = (add(b, fixtures.change(b, vault, vault, entity), entity, me, {
+            item: note("first")}) for _ in range(2))
+        listed = fixtures.enroll(b, listed, entity, me, me, 1, False)
+        listed = fixtures.one(b, listed, entity, item, b"second", me)
+        directory = add(b, directory, me, me,
+                        {R.bookmark_id(h.sid): bookmark(h) for h in (plain, listed)})
+        home = v.edit(b, v.home, {R.bookmark_id(h.sid): bookmark(h) for h in (directory, listed)})
+        v.commit(b, {b"O" + vault: vault, **{
+            b"S" + h.sid: h.digest for h in (directory, plain, listed, home)}})
+        known = v.remember()
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("VACUUM")
+    bad = folder / "damaged-missing-votes.vault"
+    damage(path, bad, lambda db: db.execute("DELETE FROM head WHERE name=?", (b"N" + vault,)))
+    return (path, secrets, known, text), (bad, secrets, None, None)
 
 
 def given_up(folder):

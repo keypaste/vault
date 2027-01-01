@@ -474,4 +474,4 @@ A wrong count in an edge damages the node that it points to. After damage to a n
 
 ## Examples
 
-[`model/examples`](model/examples) has four vaults and twelve damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. Bytes start with `hex:`. A long value is given by its length and SHA-256. Results are `damaged`, `missing`, `needs newer app`, `older than last seen` and `does not match last seen`. Other texts are warnings. [A script](model/make_examples.py) makes the files. [Another](model/open_examples.py) opens them with the reader only.
+[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. Bytes start with `hex:`. A long value is given by its length and SHA-256. Results are `damaged`, `missing`, `not allowed`, `needs newer app`, `older than last seen` and `does not match last seen`. Other texts are warnings. [A script](model/make_examples.py) makes the files. [Another](model/open_examples.py) opens them with the reader only.
