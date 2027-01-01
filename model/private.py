@@ -181,7 +181,7 @@ class Vault:
         fault = self.opened.faults.get(sid)
         R.need(fault != R.NEWER and R.NEWER not in self.opened.warnings.get(sid, ()), R.NEWER)
         head = self.opened.sections.get(sid)
-        found = head and salvage(self.get, head, self.opened.ring)
+        found = head and salvage(self.get, head, self.opened.ring, sid == self.home)
         if sid != self.home and not (found and found[0]):
             return {"section": sid, "reason": fault}
         # Without a readable order of saves, only a backup helps home.
@@ -198,7 +198,7 @@ class Vault:
             self.commit(b, {b"S" + self.home: home.digest, b"S" + sid: None, b"D" + sid: None})
             return
         head = self.opened.sections[sid]
-        contents = rebuilt(b, head, salvage(b.blocks.get, head, self.opened.ring)[0])
+        contents = rebuilt(b, head, salvage(b.blocks.get, head, self.opened.ring, sid == self.home)[0])
         self.commit(b, {b"S" + sid: self.reissue(b, head, contents, head.digest).digest})
 
     def move(self, iid, source, target):
@@ -312,8 +312,36 @@ def copied(b, source, ring, head):
 NO_LOSS = {"unnamed": 0, "older": [], "lost": [], "histories": [], "versions": [], "saves": []}
 
 
-def salvage(get, head, ring):
-    """Take each item from the newest kept save that opens it.
+def on_the_way(get, head):
+    """The newest save, its base and so on, by revision. A return undid every other save."""
+    line, found = R.heads_of(get, head), {head.revision: head}
+    while head.revision > 1:
+        head = R.base_of(head, line)[0]
+        found[head.revision] = head
+    return found
+
+
+def can_hide(view, iid):
+    """True if a damaged part of this list can name the item."""
+    try:
+        view.entry(iid)
+    except ValueError:
+        return True
+    return False
+
+
+def is_bookmark(view, source, row):
+    """True if an undone save changed a bookmark. Its deletion shows that only in the source."""
+    try:
+        if not any(v[1] for v in row[2]):
+            row = source().entry(row[1]) or {2: [(None, None)]}
+        return all(v[1] and view.read(row[1], v)[0][3] == 13 for v in row[2])
+    except ValueError:
+        return False
+
+
+def salvage(get, head, ring, is_home):
+    """Take each item from the newest kept save that opens it. An undone save gives only bookmarks.
 
     Return None or {item ID: (IDs to retire, content, history)}, and the loss:
     unnamed: items that no save names. None if the newest list top does not open.
@@ -322,6 +350,7 @@ def salvage(get, head, ring):
     saves: earlier kept saves with a damaged list.
     """
     items, loss, opened = {}, {**{k: [] for k in NO_LOSS}, "unnamed": None}, False
+    way, lists = on_the_way(get, head), []
     for revision in range(head.revision, R.keep_from(head) - 1, -1):
         try:
             view = R.View(get, R.older(get, head, revision), ring)
@@ -334,6 +363,15 @@ def salvage(get, head, ring):
         except ValueError:
             loss["saves"] += [revision] if revision != head.revision else []
         rows = dict(radix.walk(view.current, 1, lambda p: view.obj(1, p), lambda *_: None))
+        # What a whole part of a later list does not name is not there any more.
+        rows = {i: row for i, row in rows.items() if i in items or all(can_hide(x, i) for x in lists)}
+        undone = revision not in way
+        if undone:
+            source = way[max(r for r in way if r < revision)]
+            rows = {i: row for i, row in rows.items() if is_home and is_bookmark(
+                view, lambda: R.View(get, source, ring), row)}
+        else:
+            lists.append(view)
         if revision == head.revision:
             loss["unnamed"] = view.current[0] if view.current else 0
         opened = True
@@ -344,7 +382,7 @@ def salvage(get, head, ring):
                 known["bodies"] = contents_of(view, iid, row[2])
                 known["whole"] = (revision == head.revision
                                   and len(known["bodies"]) == len(row[2]))
-            if known["past"] is None:
+            if known["past"] is None and not undone:
                 try:
                     past = view.history(iid)
                     known["past"] = {**past, 2: past[2] + row[2]}

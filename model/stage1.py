@@ -284,6 +284,43 @@ def give_up_parts(folder):
     print("PASS giving up kept everything that opens in any kept save and listed the rest")
 
 
+def undone_stays_undone(folder):
+    """Damage after a return brings no value back that the owner undid."""
+    v, _ = P.create(folder / "undone.vault", **PASSWORD)
+    with v:
+        home, iid, planted = v.home, rnd(16), rnd(16)
+        v.save(home, {iid: item(b"good")})
+        good = v.opened.sections[home].revision
+        v.save(home, {iid: item(b"attacker"), planted: item(b"planted")})
+        v.go_back(home, good)
+        refuses("nothing to give up", v.loss, home)
+        for damage in (lambda view: view.entry(iid)[2][0][2][0], lambda view: view.current[1][0]):
+            spoil(v, damage(v.view(home)))
+            v.opened = R.open_file(v.get, v.opened.heads, v.remember(), **PASSWORD)
+            way = P.on_the_way
+
+            def returns(enabled):
+                every = {r: R.older(v.get, v.opened.sections[home], r)
+                         for r in range(1, v.opened.sections[home].revision + 1)}
+                with patch.object(P, "on_the_way", way if enabled else lambda *_: every):
+                    items, _ = P.salvage(v.get, v.opened.sections[home], v.opened.ring, True)
+                bodies = [x[1][3][0][4] for one in items.values() for x in one["bodies"]]
+                return b"attacker" in bodies or planted in items
+            harm("undone-stays-undone", returns)
+            v.give_up(home, v.loss(home))
+            assert value(v, home, iid) == b"good" and v.view(home).entry(planted) is None
+
+        # A section that was made on the undone save stays known.
+        good = v.opened.sections[home].revision
+        side = v.create_section()
+        v.go_back(home, good)
+        spoil(v, v.view(home).entry(R.bookmark_id(side))[2][0][2][0])
+        v.opened = R.open_file(v.get, v.opened.heads, v.remember(), **PASSWORD)
+        loss = v.loss(home)
+        assert not loss["lost"] and R.bookmark_id(side) in loss["older"]
+        v.give_up(home, loss)
+        assert side not in v.opened.warnings
+    print("PASS giving up brought back nothing that a return had undone")
 def later_signature(folder):
     """A pretend second signature beside the first. It stands for a method of a later app."""
     v, _ = P.create(folder / "method.vault", **PASSWORD)
@@ -1000,6 +1037,7 @@ def run(folder):
     first_code(folder)
     give_up_section(folder)
     give_up_parts(folder)
+    undone_stays_undone(folder)
     later_signature(folder)
     whole_file(folder)
     going_back(folder)

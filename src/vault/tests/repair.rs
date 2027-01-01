@@ -54,6 +54,8 @@ fn an_owner_goes_back_over_a_save_that_lost_everything() {
     assert_eq!(mine.vault.secret(&home, item), Ok("good".into()));
     assert_eq!(mine.vault.set(&home, item, "x"), Err(Error::NotAllowed));
     assert_eq!(mine.vault.review(id).err(), Some(Error::NotAllowed));
+    // Nothing is damaged, so only going back brings the items back.
+    assert_eq!(mine.vault.loss(id), Ok(None));
     let line = mine.vault.sections[&id].line.clone();
     let bad = line.at(good + 1).unwrap().address;
     let signed = mine.vault.look(|view, file| {
@@ -457,4 +459,78 @@ fn a_damaged_save_between_two_checks_is_given_up_and_listed() {
     assert!(mine.vault.clean_up().unwrap().waiting.is_empty());
     let home = mine.vault.open(id);
     assert_eq!(mine.vault.secret(&home, item), Ok("three".into()));
+}
+
+/// Saves this, then goes back to the save before it.
+fn undone(vault: &mut Vault, save: impl FnOnce(&mut Vault)) {
+    let home = vault.home();
+    let good = vault.revision(home);
+    save(vault);
+    let kept = vault.kept_saves(home).unwrap();
+    let source = kept.iter().find(|one| one.point.revision == good).unwrap();
+    vault.go_back(source).unwrap();
+}
+
+#[test]
+fn giving_up_brings_nothing_back_that_a_return_undid() {
+    let mut mine = made();
+    let id = mine.home.id();
+    let edits = (0..70).map(|_| Edit::add(login("good"))).collect();
+    let all = mine.vault.save(&mine.home, edits).unwrap().value;
+    let item = all[0].0;
+    let mut planted = None;
+    undone(&mut mine.vault, |vault| {
+        let home = vault.open(id);
+        vault.set(&home, item, "attacker").unwrap();
+        planted = Some(vault.add(&home, "planted"));
+    });
+    assert_eq!(mine.vault.loss(id), Ok(None));
+
+    // The value that the return wrote.
+    let [_, details] = mine.vault.blocks_of(id, item, None);
+    mine.vault.spoil(details);
+    let loss = mine.vault.loss(id).unwrap().unwrap();
+    assert!(matches!(&loss, Loss::Parts(parts) if parts.older == [item]));
+    mine.vault.give_up(&loss).unwrap();
+    let home = mine.vault.open(id);
+    assert_eq!(mine.vault.secret(&home, item), Ok("good".into()));
+
+    // The part of the list that would name the planted item.
+    let planted = planted.unwrap();
+    let way = mine.vault.way_to(id, Top::Current, item);
+    let damaged = |mine: &Mine| {
+        let items = mine.vault.items(&mine.home).unwrap();
+        let is_under =
+            |(path, _): &(ListPath, Error)| ListPath::of(&planted, path.depth()) == Some(*path);
+        items.damaged.iter().any(is_under)
+    };
+    mine.vault.spoil(way[0]);
+    mine.home = mine.vault.open(id);
+    assert!(damaged(&mine));
+    let loss = mine.vault.loss(id).unwrap().unwrap();
+    mine.vault.give_up(&loss).unwrap();
+    let home = mine.vault.open(id);
+    assert_eq!(mine.vault.items(&home).unwrap().items.len(), all.len());
+    assert_eq!(mine.vault.secret(&home, item), Ok("good".into()));
+    assert_eq!(mine.vault.secret(&home, planted), Err(Error::Missing));
+}
+
+#[test]
+fn giving_up_keeps_a_bookmark_that_only_an_undone_save_still_shows() {
+    let mut mine = made();
+    let id = mine.home.id();
+    let mut side = None;
+    undone(&mut mine.vault, |vault| side = Some(vault.side().id()));
+    let side = side.unwrap();
+    let mark = Id::new(bookmark_id(&side)).unwrap();
+    for block in [
+        mine.vault.blocks_of(id, mark, None)[1],
+        mine.vault.way_to(id, Top::Current, mark)[0],
+    ] {
+        mine.vault.spoil(block);
+        let loss = mine.vault.loss(id).unwrap().unwrap();
+        assert!(matches!(&loss, Loss::Parts(parts) if parts.lost.is_empty()));
+        mine.vault.give_up(&loss).unwrap();
+        assert_eq!(mine.vault.warnings(side), Vec::new());
+    }
 }

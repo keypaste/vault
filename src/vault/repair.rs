@@ -5,7 +5,7 @@ use crate::contract::{
     Error, Hash, HeadName, Id, IdentityId, Result, SectionId, VersionId, ensure,
 };
 use crate::item::{History, Item, ItemKind};
-use crate::tree::{CurrentRow, ObjectKind, Pointer, Version};
+use crate::tree::{CurrentRow, ObjectKind, Pointer, Version, hides};
 use crate::verify::{
     Audit, Bookmarks, Contents, Fault, Head, Heads, Reader, SectionPoint, Undone, Visit, Warning,
     audit, faults, removable, undone,
@@ -476,11 +476,14 @@ struct Found {
 }
 
 /// Takes each item from the newest kept save that opens it. It writes nothing.
+///
+/// A save that a return undid gives only bookmarks, as the return itself does. So giving up never
+/// brings an undone value back.
 fn salvage<'a>(
     section: SectionId,
     is_home: bool,
     open: std::result::Result<&Open, &Error>,
-    contents: &dyn Fn(&Arc<Head>) -> Result<Contents<'a>>,
+    open_save: &dyn Fn(&Arc<Head>) -> Result<Contents<'a>>,
 ) -> Result<(Option<Loss>, Salvage<'a>)> {
     let whole = |reason| match reason {
         // Without a readable order of saves, only a backup helps home.
@@ -511,9 +514,17 @@ fn salvage<'a>(
     let head = open.line.head()?;
     let first = head.retention_point();
     let saves = open.line.saves().iter().rev();
+    // The next save on the way from the newest one to its base, and so on.
+    let mut next = head;
+    let mut damaged_parts = Vec::<Vec<_>>::new();
     for save in saves.take_while(|save| save.save.revision >= first) {
         let is_newest = save.address == head.address;
-        let contents = match contents(save) {
+        let is_undone = save.address != next.address;
+        let source = next;
+        if !is_undone {
+            next = open.line.base(save).map_or(next, |(base, _)| base);
+        }
+        let contents = match open_save(save) {
             Ok(contents) => contents,
             Err(error @ (Error::NeedsNewerApp | Error::Storage)) => return Err(error),
             Err(_) => {
@@ -529,8 +540,19 @@ fn salvage<'a>(
             lost.unnamed = Some(contents.count());
         }
         let at = found.saves.len();
-        for row in contents.rows().rows {
+        let (listing, histories) = (contents.rows(), contents.histories()?);
+        for row in listing.rows {
             let item = row.item;
+            // An item that a whole part of a later list does not have is not there any more.
+            let can_be_there = damaged_parts
+                .iter()
+                .all(|faults| hides(faults, &item).is_some());
+            let is_used = found.items.contains_key(&item) || can_be_there;
+            if !is_used
+                || (is_undone && !(is_home && was_bookmark(&contents, &row, source, open_save)?))
+            {
+                continue;
+            }
             let known = found.items.entry(item).or_insert_with(|| Found {
                 retired: row.versions.clone(),
                 is_in_newest: is_newest,
@@ -541,8 +563,8 @@ fn salvage<'a>(
                 known.is_whole = is_newest && opens.len() == row.versions.len();
                 known.content = (!opens.is_empty()).then_some((at, opens));
             }
-            if known.history.is_none() {
-                match contents.history(&item) {
+            if known.history.is_none() && !is_undone {
+                match histories.of(&row) {
                     Err(Error::Storage) => return Err(Error::Storage),
                     Err(_) => {}
                     Ok(mut history) => {
@@ -553,6 +575,9 @@ fn salvage<'a>(
                     }
                 }
             }
+        }
+        if !is_undone {
+            damaged_parts.push(listing.faults);
         }
         found.saves.push(contents);
     }
@@ -600,6 +625,29 @@ fn salvage<'a>(
     lost.unnamed = lost.unnamed.map(|count| count.saturating_sub(named));
     lost.histories.sort();
     Ok(((lost != nothing).then_some(Loss::Parts(lost)), found))
+}
+
+/// True if an undone save changed a bookmark here. A deletion counts if the save that the owner
+/// went back to has the bookmark.
+fn was_bookmark<'a>(
+    undone: &Contents<'_>,
+    row: &CurrentRow,
+    source: &Arc<Head>,
+    open_save: &dyn Fn(&Arc<Head>) -> Result<Contents<'a>>,
+) -> Result<bool> {
+    let found = if row.is_deleted() {
+        open_save(source).and_then(|source| {
+            let row = source.row(&row.item)?;
+            let bodies = row.map(|row| bookmark_bodies(&source, &row)).transpose()?;
+            Ok(bodies.flatten().is_some())
+        })
+    } else {
+        bookmark_bodies(undone, row).map(|bodies| bodies.is_some())
+    };
+    match found {
+        Err(Error::Storage) => Err(Error::Storage),
+        found => Ok(found.unwrap_or(false)),
+    }
 }
 
 fn what_opens(
