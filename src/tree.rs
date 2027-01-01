@@ -455,6 +455,12 @@ impl<R> Listing<R> {
     }
 }
 
+/// The damaged place that can hide the item.
+pub fn hides<'a>(faults: &'a [(Path, Error)], item: &Id) -> Option<&'a (Path, Error)> {
+    let hides = |place: &Path| Path::of(item, place.depth()) == Some(*place);
+    faults.iter().find(|(place, _)| hides(place))
+}
+
 pub fn walk<R: Row>(root: &Option<Edge>, open: &OpenNode<'_>) -> Listing<R> {
     walk_from(root.as_ref(), Path::default(), open)
 }

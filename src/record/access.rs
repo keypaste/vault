@@ -117,6 +117,7 @@ impl Record for AccessList {
 }
 
 /// The keys of one access list. A holder without history has only the first.
+#[derive(Clone)]
 pub struct SectionKeys {
     pub current: Key,
     pub history: Option<Key>,

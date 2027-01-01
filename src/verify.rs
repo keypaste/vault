@@ -1,7 +1,9 @@
 //! The rules between records: chains, comparison, retention and what a file must keep.
-use crate::contract::{Error, Hash, Place, Result, Source, ensure};
+use crate::contract::{Error, Hash, IdentityId, Place, Result, Source, ensure};
 use crate::crypto::sha256;
-use crate::record::{self, IdentityRecord, OwnerRecord, Party, Receipt, Signed, SigningPublic};
+use crate::record::{
+    self, IdentityRecord, OwnerRecord, Party, Receipt, SectionKeys, Signed, SigningPublic,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -41,6 +43,8 @@ pub struct Reader<'a> {
     proven: RefCell<BTreeSet<Hash>>,
     /// Owner records whose whole chain passed.
     accepted: Cache<Owner>,
+    /// The list and holder whose locked copy was opened last, because most saves follow one list.
+    opened: RefCell<Option<(Hash, IdentityId, SectionKeys)>>,
 }
 
 type Cache<T> = RefCell<BTreeMap<Hash, Arc<T>>>;
@@ -64,6 +68,7 @@ impl<'a> Reader<'a> {
             parties: Cache::default(),
             proven: RefCell::default(),
             accepted: Cache::default(),
+            opened: RefCell::default(),
         }
     }
 

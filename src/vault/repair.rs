@@ -283,6 +283,7 @@ impl Change<'_> {
             BTreeMap::new()
         };
         let limit = head.access.list.history_limit;
+        let histories = contents.histories()?;
         let mut again = Rewritten::default();
         for row in contents.rows().whole()? {
             let item = row.item;
@@ -298,7 +299,7 @@ impl Change<'_> {
                     bodies = newer;
                 }
             }
-            let history = contents.history(&item)?;
+            let history = histories.of(&row)?;
             let step = next_step(&row.versions, &history)?;
             let history = history.after(&row.versions, limit);
             self.write_again(&section, item, step, bodies, Some(history), &mut again)?;

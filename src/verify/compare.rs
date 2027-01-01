@@ -3,7 +3,7 @@ use super::{Contents, Head, Line, Reader};
 use crate::contract::{Error, Id, Result, VersionId, refusal};
 use crate::item::History;
 use crate::record::Keyring;
-use crate::tree::{CurrentRow, HistoryRow, Path, Pointer, Version, changes};
+use crate::tree::{CurrentRow, HistoryRow, Pointer, Version, changes, hides};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -154,22 +154,19 @@ fn compare_return(old: &Contents<'_>, new: &Contents<'_>, losses: &mut Losses) -
     let source = old.rows();
     let before = by_item(source.rows);
     let after = by_item(new.rows().whole()?);
+    let (old_histories, new_histories) = (old.histories()?, new.histories()?);
     let limit = new.head.access.list.history_limit;
-    let is_damaged = |item: &Id| {
-        let mut places = source.faults.iter();
-        places.any(|(place, _)| Path::of(item, place.depth()) == Some(*place))
-    };
     let mut from_earlier = 0_u64;
     for (item, row) in &after {
         if before.contains_key(item) {
             continue;
         }
-        if is_damaged(item) {
+        if hides(&source.faults, item).is_some() {
             // The content of this item is from an earlier save.
             losses.given_up.push(GivenUp::Item(*item));
             from_earlier = from_earlier.saturating_add(1);
         } else {
-            let after = (Some(row.clone()), new.history(item)?);
+            let after = (Some(row.clone()), new_histories.of(row)?);
             compare_versions(&Versions::default(), &after, limit, losses)?;
         }
     }
@@ -188,8 +185,8 @@ fn compare_return(old: &Contents<'_>, new: &Contents<'_>, losses: &mut Losses) -
         let same = |version: &Version| new_row.versions.iter().any(|new| new.id == version.id);
         let is_new = !row.versions.iter().any(same);
         rule(is_new, "restored version needs a new ID")?;
-        let new_history = new.history(&item)?;
-        let history = match old.history(&item) {
+        let new_history = new_histories.of(new_row)?;
+        let history = match old_histories.of(&row) {
             Ok(history) => history,
             Err(Error::NeedsNewerApp) => return Err(Error::NeedsNewerApp.into()),
             Err(_) => {

@@ -606,3 +606,33 @@ fn the_order_of_the_keyrings_has_no_meaning() {
         assert!(!removed.contains(&old_top) && !removed.contains(&page));
     }
 }
+
+#[test]
+fn the_comparison_of_a_return_reads_each_part_of_a_list_once() {
+    let world = &mut World::default();
+    let me = ring();
+    let line = world.private(&me);
+    let items = (1..=200).map(|number| Id::new([number; 16]).unwrap());
+    let (mut before, mut after) = ((Vec::new(), Vec::new()), (Vec::new(), Vec::new()));
+    for item in items {
+        let [a, b, c] = [1, 2, 3].map(|step| world.version(&line.section, item, step, "note"));
+        before.0.push(current(item, &[&b]));
+        before.1.push(world.past(&line.section, item, &[&a], &[]));
+        after.0.push(current(item, &[&c]));
+        after
+            .1
+            .push(world.past(&line.section, item, &[&b, &a], &[]));
+    }
+    let base = world.write(&line, &me, before.0, before.1).unwrap();
+    let next = world.write(&base, &me, after.0, after.1).unwrap();
+    world.memory.reads.take();
+    let reader = Reader::new(&world.memory);
+    let (base, save) = (base.head().unwrap(), next.head().unwrap());
+    let found = compare(&reader, base, save, true, &me).unwrap();
+    assert!(matches!(found, Comparison::Follows(losses) if losses.given_up.is_empty()));
+    let mut reads = world.memory.reads.take();
+    let count = reads.len();
+    reads.sort();
+    reads.dedup();
+    assert_eq!(count, reads.len());
+}
