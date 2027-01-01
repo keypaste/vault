@@ -54,6 +54,13 @@ fn an_owner_goes_back_over_a_save_that_lost_everything() {
     assert_eq!(mine.vault.secret(&home, item), Ok("good".into()));
     assert_eq!(mine.vault.set(&home, item, "x"), Err(Error::NotAllowed));
     assert_eq!(mine.vault.review(id).err(), Some(Error::NotAllowed));
+    let line = mine.vault.sections[&id].line.clone();
+    let bad = line.at(good + 1).unwrap().address;
+    let signed = mine.vault.look(|view, file| {
+        let reader = Reader::new(view);
+        crate::verify::audit(&reader, &line, &file.keyring)
+    });
+    assert_eq!(signed.err(), Some(damaged(bad)));
 
     let kept = mine.vault.kept_saves(id).unwrap();
     let source = kept.iter().find(|one| one.point.revision == good).unwrap();
@@ -399,4 +406,53 @@ fn a_save_of_a_newer_app_stays_and_its_section_is_read_only() {
     let done = mine.vault.change_keys(&lock(PASSWORD), None).unwrap();
     assert_eq!(done.value, [id]);
     assert!(mine.vault.has(newest));
+}
+
+#[test]
+fn an_earlier_save_gives_back_what_the_newest_one_lost() {
+    let mut mine = made();
+    let id = mine.home.id();
+    let edits = (0..70).map(|_| Edit::add(login("first"))).collect();
+    let all = mine.vault.save(&mine.home, edits).unwrap().value;
+    let (item, old) = all[0];
+    mine.vault.check(id).unwrap();
+    mine.vault.set(&mine.home, item, "second").unwrap();
+    let leaf = *mine.vault.way_to(id, Top::Current, item).last().unwrap();
+    mine.vault.spoil(leaf);
+    let Some(Loss::Parts(parts)) = mine.vault.loss(id).unwrap() else {
+        panic!("nothing is lost")
+    };
+    // The earlier save still names every item of the damaged part.
+    assert_eq!(parts.unnamed, Some(0));
+    assert!(parts.older.contains(&item) && parts.lost.is_empty());
+    mine.vault.give_up(&Loss::Parts(parts)).unwrap();
+    let home = mine.vault.open(id);
+    assert_eq!(mine.vault.secret(&home, item), Ok("first".into()));
+    assert_eq!(mine.vault.items(&home).unwrap().items.len(), all.len());
+    let history = mine.vault.history(&home, item).unwrap();
+    assert!(history.earlier.iter().any(|one| one.0 == old));
+}
+
+#[test]
+fn a_damaged_save_between_two_checks_is_given_up_and_listed() {
+    let mut mine = made();
+    let id = mine.home.id();
+    let item = mine.vault.add(&mine.home, "one");
+    mine.vault.check(id).unwrap();
+    mine.vault.set(&mine.home, item, "two").unwrap();
+    let (top, revision) = (
+        mine.vault.head_of(id).save.current_top,
+        mine.vault.revision(id),
+    );
+    mine.vault.set(&mine.home, item, "three").unwrap();
+    mine.vault.spoil(top);
+    assert_eq!(mine.vault.review(id).err(), Some(damaged(top)));
+    let loss = mine.vault.loss(id).unwrap().unwrap();
+    assert!(matches!(&loss, Loss::Parts(parts) if parts.damaged_saves == [revision]));
+    mine.vault.give_up(&loss).unwrap();
+    let audit = mine.vault.check(id).unwrap();
+    assert!(audit.damaged_saves.contains(&revision));
+    assert!(mine.vault.clean_up().unwrap().waiting.is_empty());
+    let home = mine.vault.open(id);
+    assert_eq!(mine.vault.secret(&home, item), Ok("three".into()));
 }

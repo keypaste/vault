@@ -265,7 +265,6 @@ impl Change<'_> {
         };
         let record = self.signed(signer, &record)?;
         let identity = self.reader.identity(record)?;
-        identity.body.check_keyring(&ring)?;
         let before = self.file().owner(vault)?.address;
         let owner = self.signed(signer, &owner_record(&ring, Some(before)))?;
         self.reader.owner(vault, owner)?;

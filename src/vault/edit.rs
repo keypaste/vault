@@ -126,11 +126,6 @@ impl Vault {
             let [only] = row.versions.as_slice() else {
                 return Err(Error::Clash);
             };
-            ensure(
-                only.id == version,
-                Error::Clash,
-                "another version is current",
-            )?;
             let mut content = contents.item(&item, only)?;
             change.refuse_bookmark(source.0, item, Some(&content))?;
             for file in &mut content.details.files {
@@ -303,7 +298,6 @@ impl Change<'_> {
     /// the section for a lost one.
     pub fn drop_section(&mut self, section: SectionId) -> Result<()> {
         let home = self.session.home().section;
-        ensure(section != home, Error::NotAllowed, "home")?;
         let item = Bookmark::item(&section)?;
         let change = ItemChange {
             item,
@@ -318,7 +312,6 @@ impl Change<'_> {
             }
         }
         self.session.bookmarks.by_section.remove(&section);
-        self.session.bookmarks.deleted.insert(item);
         self.session.points.remove(&section);
         self.note(section, None);
         Ok(())
