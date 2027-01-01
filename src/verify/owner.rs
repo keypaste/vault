@@ -1,5 +1,5 @@
 //! The chain of a vault's owner.
-use super::{Past, Reader, proven, unused};
+use super::{Past, Reader, cached, proven, unused};
 use crate::contract::{Error, Hash, HeadName, IdentityId, Place, Result, VaultId, ensure, need};
 use crate::record::{
     Keyring, OwnerRecord, OwnerRow, Party, Purpose, Receipt, Role, Roster, SigningPublic, Target,
@@ -158,7 +158,11 @@ impl Reader<'_> {
         let owners = roster
             .owners
             .iter()
-            .map(|row| self.named_party(row.identity_record, &known))
+            .map(|row| {
+                Ok(Party::clone(
+                    &*self.named_party(row.identity_record, &known)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         need(owners.is_sorted_by(|a, b| a.id < b.id), "owner order")?;
         let count = usize::try_from(roster.count).unwrap_or(usize::MAX);
@@ -181,13 +185,13 @@ impl Reader<'_> {
         &self,
         address: Hash,
         known: &dyn Fn(&IdentityId) -> Option<Hash>,
-    ) -> Result<Party> {
+    ) -> Result<Rc<Party>> {
         let record = self.identity(address)?;
         if let Some(earlier) = known(&record.body.id) {
             let continues = self.identity_continues(address, earlier)?;
             need(continues, "identity does not match last seen")?;
         }
-        Ok(record.body.party())
+        cached(&self.parties, address, || Ok(record.body.party()))
     }
 
     fn check_votes(&self, address: Hash, voting: &[Party], necessary: usize) -> Result<()> {

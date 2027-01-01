@@ -422,6 +422,32 @@ fn an_owner_opens_only_a_true_copy_of_the_organization_keys() {
     );
 }
 
+fn added(line: &Line) -> Vec<(Hash, Hash)> {
+    line.additions()
+        .map(|added| (added.issuer, added.target))
+        .collect()
+}
+
+// Otherwise a long section with many members fills the memory.
+#[test]
+fn a_list_holds_only_its_own_additions_and_shares_its_members() {
+    let world = &mut World::default();
+    let me = world.person();
+    let (ana, ben) = (world.person(), world.person());
+    let line = world.private(&me.ring);
+    let one = vec![row(&ana, Role::Editor)];
+    let line = world.enroll_by(&me, &line, &me.ring, one);
+    let both = vec![row(&ana, Role::Editor), row(&ben, Role::Editor)];
+    let line = world.enroll_by(&me, &line, &me.ring, both);
+    let line = world.check(&line, &me.ring, |_| {}).unwrap();
+    let me = me.ring.id;
+    assert_eq!(added(&line), [(me, ana.ring.id), (me, ben.ring.id)]);
+    let list = |revision| &line.at(revision).unwrap().access;
+    assert_eq!(list(3).additions.len(), 1);
+    let party = |revision| &list(revision).member(&ana.ring.id).unwrap().party;
+    assert!(std::rc::Rc::ptr_eq(party(2), party(3)));
+}
+
 #[test]
 fn a_member_enters_only_with_a_true_receipt_for_this_grant() {
     let world = &mut World::default();
@@ -440,10 +466,7 @@ fn a_member_enters_only_with_a_true_receipt_for_this_grant() {
     };
     let good = world.receipt(&me, &eve, good_terms(), Lies::default());
     let joined = enter(world, Some(good), Role::Editor).unwrap();
-    assert_eq!(
-        joined.head().unwrap().access.additions,
-        [(me.ring.id, eve.ring.id)]
-    );
+    assert_eq!(added(&joined), [(me.ring.id, eve.ring.id)]);
     refused("invitation scope", enter(world, Some(good), Role::Manager));
     let none = enter(world, None, Role::Editor);
     assert_eq!(none.err(), Some(Error::InvitationNotProven));
@@ -813,10 +836,7 @@ fn the_first_section_has_exactly_the_owners() {
         world.change(vault, Some(line), &next, NO_EDIT)
     };
     let both = add(line.section, &line).unwrap();
-    assert_eq!(
-        both.head().unwrap().access.additions,
-        [(boss.ring.id, ana.ring.id)]
-    );
+    assert_eq!(added(&both), [(boss.ring.id, ana.ring.id)]);
     refused("owner invitation here", add(Hash([8; 32]), &line));
 
     // Each owner checks the first section for itself.

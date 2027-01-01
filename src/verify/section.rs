@@ -10,7 +10,8 @@ use std::rc::Rc;
 /// A member with the keys of the identity record that the row names.
 #[derive(Clone, Debug)]
 pub struct Member {
-    pub party: Party,
+    /// All lists that name the same record share it.
+    pub party: Rc<Party>,
     pub identity_record: Hash,
     pub role: Role,
     pub history: bool,
@@ -35,9 +36,16 @@ pub struct Access {
     pub members: Vec<Member>,
     /// In home: the newest identity record that a list names.
     pub identity: Option<Hash>,
-    /// Who added whom, oldest first.
-    pub additions: Vec<(IdentityId, IdentityId)>,
-    used: BTreeSet<SigningPublic>,
+    /// The people that this list added.
+    pub additions: Vec<Addition>,
+}
+
+/// An accepted invitation.
+#[derive(Clone, Copy, Debug)]
+pub struct Addition {
+    pub issuer: IdentityId,
+    pub target: IdentityId,
+    proof_key: SigningPublic,
 }
 
 impl Access {
@@ -100,6 +108,8 @@ pub struct Line {
     pub vault: VaultId,
     pub section: SectionId,
     saves: Vec<Rc<Head>>,
+    /// The proof key of each accepted invitation. None works twice.
+    used: BTreeSet<SigningPublic>,
 }
 
 impl Line {
@@ -108,7 +118,27 @@ impl Line {
             vault,
             section,
             saves: Vec::new(),
+            used: BTreeSet::new(),
         }
+    }
+
+    fn push(&mut self, head: Rc<Head>) {
+        let is_new = |last: &Rc<Head>| last.access.address != head.access.address;
+        if self.saves.last().is_none_or(is_new) {
+            let additions = head.access.additions.iter();
+            self.used.extend(additions.map(|added| added.proof_key));
+        }
+        self.saves.push(head);
+    }
+
+    /// Who added whom, oldest first.
+    pub fn additions(&self) -> impl Iterator<Item = &Addition> {
+        let lists = self
+            .saves
+            .chunk_by(|a, b| a.access.address == b.access.address);
+        lists
+            .filter_map(|saves| saves.first())
+            .flat_map(|head| &head.access.additions)
     }
 
     pub fn head(&self) -> Result<&Rc<Head>> {
@@ -144,7 +174,7 @@ impl Reader<'_> {
         let mut line = Line::new(vault, section);
         for address in self.save_chain(newest)?.iter().rev() {
             let head = self.next_save(&line, *address)?;
-            line.saves.push(head);
+            line.push(head);
         }
         Ok(line)
     }
@@ -161,7 +191,7 @@ impl Reader<'_> {
         let mut line = Line::new(vault, section);
         for address in chain.iter().rev() {
             match self.next_save(&line, *address) {
-                Ok(head) => line.saves.push(head),
+                Ok(head) => line.push(head),
                 Err(Error::NeedsNewerApp)
                     if !line.saves.is_empty() && self.is_newer(*address)? =>
                 {
@@ -220,7 +250,7 @@ impl Reader<'_> {
         }
         for address in path.into_iter().rev() {
             let head = self.next_save(&line, address)?;
-            line.saves.push(head);
+            line.push(head);
         }
         let named = line.head()?.access.owner.address == owner_record;
         ensure(named, Error::OutOfDate, "owner change pending")?;
@@ -305,8 +335,7 @@ impl Reader<'_> {
             owner,
             members,
             identity: before_access.and_then(|before| before.identity),
-            additions: before_access.map_or(Vec::new(), |before| before.additions.clone()),
-            used: before_access.map_or(BTreeSet::new(), |before| before.used.clone()),
+            additions: Vec::new(),
         };
         match before {
             Some(before) => self.check_later_list(&next, before, &signer)?,
@@ -462,18 +491,21 @@ impl Reader<'_> {
         let issuer = self.parties(&receipt)?.0;
         let was_manager = before.as_ref().is_some_and(|before| {
             let listed = before.member(&issuer.id);
-            listed.is_some_and(|member| member.party == issuer && member.role == Role::Manager)
+            listed.is_some_and(|member| *member.party == issuer && member.role == Role::Manager)
         });
         let may_invite = was_manager || next.owner.owners.contains(&issuer);
         proven(may_invite && issuer.signing == *signer, "inviter")?;
-        unused(!next.used.contains(&receipt.proof_key), "invitation used")?;
+        unused(!line.used.contains(&receipt.proof_key), "invitation used")?;
         self.add(next, &receipt)
     }
 
     fn add(&self, next: &mut Access, receipt: &Receipt) -> Result<()> {
         let (issuer, target) = self.parties(receipt)?;
-        next.additions.push((issuer.id, target.id));
-        next.used.insert(receipt.proof_key);
+        next.additions.push(Addition {
+            issuer: issuer.id,
+            target: target.id,
+            proof_key: receipt.proof_key,
+        });
         Ok(())
     }
 }

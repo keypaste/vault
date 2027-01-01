@@ -22,7 +22,7 @@ pub use file::{LastSeen, OpenFile, OpenSection, Remembered, SectionPoint, Unlock
 pub use identity::accepts_kit_proof;
 pub use keep::{Heads, KeepSet, keep_set, removable};
 pub use owner::{Owner, organization_keyring};
-pub use section::{Access, Head, Line, Member};
+pub use section::{Access, Addition, Head, Line, Member};
 
 /// Reads records of one unchanging state and remembers which ones passed.
 pub struct Reader<'a> {
@@ -30,6 +30,7 @@ pub struct Reader<'a> {
     identities: Cache<Signed<IdentityRecord>>,
     owners: Cache<Signed<OwnerRecord>>,
     receipts: Cache<Receipt>,
+    parties: Cache<Party>,
     /// Identity records whose whole chain passed.
     proven: RefCell<BTreeSet<Hash>>,
     /// Owner records whose whole chain passed.
@@ -54,6 +55,7 @@ impl<'a> Reader<'a> {
             identities: Cache::default(),
             owners: Cache::default(),
             receipts: Cache::default(),
+            parties: Cache::default(),
             proven: RefCell::default(),
             accepted: Cache::default(),
         }
