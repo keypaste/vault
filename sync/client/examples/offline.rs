@@ -194,7 +194,26 @@ fn rotate(f: &Fixture) -> Result<()> {
     let old = prepare(&previous, &owner.store, &old_store)?;
     assert_eq!(old.renewed_from(), Some(source.pin));
 
+    // The server receives the request only after a valid edit advances the old generation.
+    assert_eq!(
+        owner.client.publish(&mut owner.journal, &old, &old_store),
+        Err(COMMIT_UNCERTAIN)
+    );
     let current = publish_peer(&mut peer, &mut group, b"after renewal draft")?;
+    assert_eq!(
+        owner.client.resolve(&mut owner.journal, &old, &old_store),
+        Err(COMMIT_UNCERTAIN)
+    );
+    assert!(owner.journal.pending().is_some());
+    assert!(!owner.client.resolve_rotation(
+        &mut owner.journal,
+        &old,
+        &old_store,
+        &previous,
+        &owner.store
+    )?);
+    assert_eq!(owner.accepted()?, source);
+    assert_eq!(owner.journal.pending(), None);
     let latest = owner.pull()?;
     assert_eq!(owner.accepted()?, current);
     assert_eq!(current.sequence, source.sequence + 1);

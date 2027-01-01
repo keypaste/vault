@@ -272,9 +272,9 @@ impl<'a> Client<'a> {
         observed: Receipt,
     ) -> Result<bool> {
         let next = journal.attempt()?.next;
-        let visible = self.batch(next.scope)?;
+        let visible = self.batch(observed.scope)?;
         let actual = at_sequence(group, &visible, observed, next.sequence)?;
-        if actual == next.pin {
+        if actual == next.pin && observed.scope == next.scope {
             self.confirm(journal, group, source, next, &[])?;
             return Ok(true);
         }
@@ -299,6 +299,37 @@ impl<'a> Client<'a> {
         journal: &mut Journal,
         group: &IndexedGroup,
         source: &dyn Store,
+    ) -> Result<bool> {
+        self.resolve_with_base(journal, group, source, None)
+    }
+
+    /// Settle a proposed rotation even if another writer advanced the outgoing generation.
+    /// Keep the accepted source and its old verification keys until this decision is durable.
+    pub fn resolve_rotation(
+        &self,
+        journal: &mut Journal,
+        group: &IndexedGroup,
+        source: &dyn Store,
+        previous: &IndexedGroup,
+        old_store: &dyn Store,
+    ) -> Result<bool> {
+        let prior = journal.accepted().ok_or(STALE)?;
+        if journal.attempt()?.next.scope == prior.scope
+            || previous.scope() != prior.scope
+            || previous.checkpoint() != Some(prior.pin)
+            || previous.is_dirty()
+        {
+            return Err(STALE);
+        }
+        self.resolve_with_base(journal, group, source, Some((previous, old_store)))
+    }
+
+    fn resolve_with_base(
+        &self,
+        journal: &mut Journal,
+        group: &IndexedGroup,
+        source: &dyn Store,
+        rotation_base: Option<(&IndexedGroup, &dyn Store)>,
     ) -> Result<bool> {
         let attempt = journal.attempt()?;
         let next = attempt.next;
@@ -335,9 +366,12 @@ impl<'a> Client<'a> {
         let observed = fence.observe().map_err(|_| COMMIT_UNCERTAIN)?;
         if let Some(r) = observed
             && r.sequence >= next.sequence
-            && next.scope == scope
         {
-            return self.resolve_advanced(journal, group, source, r);
+            if next.scope == scope {
+                return self.resolve_advanced(journal, group, source, r);
+            }
+            let (previous, prior) = rotation_base.ok_or(COMMIT_UNCERTAIN)?;
+            return self.resolve_advanced(journal, previous, prior, r);
         }
         if observed != old {
             return Err(COMMIT_UNCERTAIN);
