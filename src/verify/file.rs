@@ -1,0 +1,525 @@
+//! Opens a vault file. Damage in one place closes only what the format names for it.
+use super::{Contents, Head, Line, Owner, Reader, follow, organization_keyring};
+use crate::contract::{
+    Error, Hash, HeadName, Id, IdentityId, Result, SectionId, VaultId, ensure, need,
+};
+use crate::crypto::{Key, sha256};
+use crate::item::{Bookmark, ItemKind, bookmark_id};
+use crate::record::{
+    Home, IdentityRecord, Keyring, RecoveryCode, Signed, open_delivery, open_recovery_box,
+};
+use crate::tree::Version;
+use crate::wire::{Factors, UnlockBox, array, decode, encode, hash, list, write_list};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+/// What opens the keyring.
+pub enum Unlock<'a> {
+    /// Needs only the unlock box.
+    Factors(Factors<'a>),
+    /// A device copy also needs the key of the device.
+    Device(&'a Key, Factors<'a>),
+    /// Needs only the recovery box.
+    Code(RecoveryCode),
+}
+
+/// The accepted save of a section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SectionPoint {
+    pub section: SectionId,
+    pub revision: u64,
+    pub save: Hash,
+}
+
+/// What the caller keeps outside the file, to notice an older copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Remembered {
+    pub identity_record: Hash,
+    /// Each vault with its newest owner record, in increasing order.
+    pub owners: Vec<(VaultId, Hash)>,
+    /// In increasing order.
+    pub sections: Vec<SectionPoint>,
+}
+
+impl Remembered {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let found = decode(bytes, |value| {
+            array(value, 3)?;
+            Ok(Self {
+                identity_record: hash(value)?,
+                owners: list(value, |row| {
+                    array(row, 2)?;
+                    Ok((hash(row)?, hash(row)?))
+                })?,
+                sections: list(value, |row| {
+                    array(row, 3)?;
+                    Ok(SectionPoint {
+                        section: hash(row)?,
+                        revision: row.uint()?,
+                        save: hash(row)?,
+                    })
+                })?,
+            })
+        })?;
+        let in_order = found.owners.is_sorted_by(|a, b| a.0 < b.0)
+            && found.sections.is_sorted_by(|a, b| a.section < b.section);
+        need(in_order, "remembered order")?;
+        Ok(found)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        encode(|value| {
+            value.array(3)?;
+            value.bytes(&self.identity_record.0)?;
+            write_list(value, &self.owners, |value, (vault, record)| {
+                value.array(2)?;
+                value.bytes(&vault.0)?;
+                value.bytes(&record.0)
+            })?;
+            write_list(value, &self.sections, |value, point| {
+                value.array(3)?;
+                value.bytes(&point.section.0)?;
+                value.uint(point.revision)?;
+                value.bytes(&point.save.0)
+            })
+        })
+    }
+}
+
+/// The last known state, or the decision of a person to do without it.
+pub enum LastSeen<'a> {
+    Known(&'a Remembered),
+    FirstUse,
+}
+
+/// What is wrong without closing anything.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Warning {
+    /// Shows the last save that this app understands. The section cannot change.
+    NeedsNewerApp,
+    /// Only an owner's renewal can change the section.
+    NotRenewed,
+    NotConfirmedByHome,
+    /// Shows an earlier save. The section cannot change until an owner goes back.
+    DoesNotFollowTheSaveBefore,
+    CannotBeCompared,
+    /// Damage in home can hide a bookmark.
+    SectionsCanBeMissing,
+}
+
+/// A section, as far as it opens.
+pub struct OpenSection<'a> {
+    /// The signed saves. Going back starts here, also if the content does not open.
+    pub line: Option<Line>,
+    pub contents: Result<Contents<'a>>,
+    pub warnings: Vec<Warning>,
+}
+
+impl OpenSection<'_> {
+    fn refused(error: Error) -> Self {
+        Self {
+            line: None,
+            contents: Err(error),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// An unlocked file. Home is open, and every other section is still closed.
+pub struct OpenFile<'a> {
+    reader: &'a Reader<'a>,
+    address: Hash,
+    pub identity: Rc<Signed<IdentityRecord>>,
+    pub keyring: Keyring,
+    pub home: OpenSection<'a>,
+    /// Why this way in is closed, if it is.
+    pub unlock_box: Result<()>,
+    pub recovery_box: Result<()>,
+    owners: BTreeMap<VaultId, Hash>,
+    points: BTreeMap<SectionId, SectionPoint>,
+    bookmarks: BTreeMap<SectionId, Vec<Bookmark>>,
+    given_up: BTreeSet<Id>,
+}
+
+impl<'a> OpenFile<'a> {
+    pub fn open(
+        reader: &'a Reader<'a>,
+        last_seen: LastSeen<'_>,
+        unlock: Unlock<'_>,
+    ) -> Result<Self> {
+        let address = head(reader, HeadName::Identity)?;
+        let identity = reader.identity(address)?;
+        let (owners, points) = match last_seen {
+            LastSeen::FirstUse => Default::default(),
+            LastSeen::Known(known) => {
+                let continues = reader.identity_continues(address, known.identity_record)?;
+                matches_last_seen(continues, "identity does not match last seen")?;
+                let sections = known.sections.iter();
+                (
+                    known.owners.iter().copied().collect(),
+                    sections.map(|point| (point.section, *point)).collect(),
+                )
+            }
+        };
+        let keyring = unlock_keyring(reader, &identity.body, unlock)?;
+        let mut file = Self {
+            reader,
+            address,
+            keyring,
+            home: OpenSection::refused(Error::Missing),
+            unlock_box: unlock_box(reader, &identity.body),
+            recovery_box: recovery_box(reader, &identity.body),
+            identity,
+            owners,
+            points,
+            bookmarks: BTreeMap::new(),
+            given_up: BTreeSet::new(),
+        };
+        let home = file.home_place();
+        let owner = file.owner(home.vault)?;
+        let same_keys = owner.entity == file.identity.body.party();
+        need(
+            same_keys && !owner.is_organization,
+            "vault keys differ from identity keys",
+        )?;
+        file.home = file.open_held_section(home.section, home.vault, None);
+        if let Ok(contents) = &file.home.contents {
+            let found = Bookmarks::of(contents);
+            file.bookmarks = found.by_section;
+            file.given_up = found.deleted;
+            if found.is_incomplete {
+                file.home.warnings.push(Warning::SectionsCanBeMissing);
+            }
+        }
+        Ok(file)
+    }
+
+    fn home_place(&self) -> Home {
+        self.identity.body.home
+    }
+
+    /// The newest owner record of a vault. It must continue the one that was seen last.
+    fn owner(&self, vault: VaultId) -> Result<Rc<Owner>> {
+        let owner = self
+            .reader
+            .owner(vault, head(self.reader, HeadName::Owner(vault))?)?;
+        let continues = self
+            .owners
+            .get(&vault)
+            .is_none_or(|seen| owner.follows(*seen));
+        matches_last_seen(continues, "owner does not match last seen")?;
+        Ok(owner)
+    }
+
+    /// The other sections that this file should have. `stored` are those of its heads.
+    ///
+    /// A deleted bookmark says that the owner gave a section up.
+    pub fn sections(&self, stored: impl IntoIterator<Item = SectionId>) -> BTreeSet<SectionId> {
+        let is_expected = |section: &&SectionId| {
+            Id::new(bookmark_id(section)).is_ok_and(|item| !self.given_up.contains(&item))
+        };
+        let seen = self.points.keys().filter(is_expected).copied();
+        let mut sections: BTreeSet<_> = seen.chain(stored).collect();
+        sections.extend(self.bookmarks.keys());
+        sections.remove(&self.home_place().section);
+        sections
+    }
+
+    /// Opens one section. No other section is read, except the first one of its organization.
+    pub fn section(&self, section: SectionId) -> OpenSection<'a> {
+        if let Err(error) = head(self.reader, HeadName::Section(section)) {
+            return OpenSection::refused(error);
+        }
+        let vault = match self.reader.vault_of(section) {
+            Ok(vault) => vault,
+            Err(error) => return OpenSection::refused(error),
+        };
+        self.open_held_section(section, vault, self.bookmarks.get(&section))
+    }
+
+    fn open_held_section(
+        &self,
+        section: SectionId,
+        vault: VaultId,
+        bookmarks: Option<&Vec<Bookmark>>,
+    ) -> OpenSection<'a> {
+        let (line, mut warnings) = match self.signed_line(section, vault, bookmarks) {
+            Ok(found) => found,
+            Err(error) => return OpenSection::refused(error),
+        };
+        let contents = self.contents(&line, &mut warnings);
+        OpenSection {
+            line: Some(line),
+            contents,
+            warnings,
+        }
+    }
+
+    /// Checks the signed saves, and the points that are remembered or bookmarked.
+    fn signed_line(
+        &self,
+        section: SectionId,
+        vault: VaultId,
+        bookmarks: Option<&Vec<Bookmark>>,
+    ) -> Result<(Line, Vec<Warning>)> {
+        let owner = self.owner(vault)?;
+        let chain = self
+            .reader
+            .save_chain(head(self.reader, HeadName::Section(section))?)?;
+        let (line, is_newer) = self.reader.known_line(vault, section, &chain)?;
+        let point = self.points.get(&section);
+        if let Some(point) = point {
+            reached(&chain, point.revision, point.save)?;
+        }
+        let known = line.head()?;
+        let named = known.access.owner.address;
+        need(owner.follows(named), "section of another owner record")?;
+        let is_old = named != owner.address;
+        if is_old && self.owners.get(&vault) == Some(&owner.address) {
+            // Old keys can still sign. Nothing new may use them after this owner record was seen.
+            let is_late = known.save.revision > point.map_or(0, |point| point.revision);
+            ensure(!is_late || !is_newer, Error::NeedsNewerApp, "newer record")?;
+            need(!is_late, "save under an old owner record")?;
+        }
+        let is_home = self.home_place() == Home { vault, section };
+        let other_identity = is_home
+            && known.access.identity != Some(self.address)
+            && self.identity.body.previous.is_some();
+        let mut warnings = Vec::new();
+        if is_newer {
+            warnings.push(Warning::NeedsNewerApp);
+        } else if is_old || other_identity {
+            warnings.push(Warning::NotRenewed);
+        }
+        if is_home {
+            return Ok((line, warnings));
+        }
+        let own = known.access.names(&self.keyring.id);
+        need(own || bookmarks.is_none(), "bookmark of another identity")?;
+        let directory = if own {
+            Vec::new()
+        } else {
+            self.organization_bookmarks(vault, section)
+        };
+        let bookmarks = bookmarks.unwrap_or(&directory);
+        for bookmark in bookmarks {
+            need(bookmark.vault == vault, "bookmark of another vault")?;
+            reached(&chain, bookmark.revision, bookmark.save)?;
+        }
+        if bookmarks.is_empty() {
+            warnings.push(Warning::NotConfirmedByHome);
+        }
+        Ok((line, warnings))
+    }
+
+    /// Compares the saves and opens the one to show.
+    fn contents(&self, line: &Line, warnings: &mut Vec<Warning>) -> Result<Contents<'a>> {
+        let head = line.head()?;
+        let is_home = self.home_place().section == line.section;
+        let is_alone = head.access.members.is_empty();
+        need(!is_home || is_alone, "home has members")?;
+        let ring = self.holder(head)?;
+        let contents = Contents::open(self.reader, head, &ring)?;
+        let found = follow(self.reader, line, &ring, 0)?;
+        if found.shown.address != head.address {
+            warnings.push(Warning::DoesNotFollowTheSaveBefore);
+            return Contents::open(self.reader, &found.shown, &ring);
+        }
+        if found.not_compared.is_some() {
+            warnings.push(Warning::CannotBeCompared);
+        }
+        Ok(contents)
+    }
+
+    /// The keyring that opens a section. An individual owner also holds the organization's.
+    pub fn holder(&self, head: &Head) -> Result<Keyring> {
+        if head.access.names(&self.keyring.id) {
+            return Ok(self.keyring.clone());
+        }
+        let owner = self.owner(head.access.owner.vault)?;
+        organization_keyring(self.reader, &owner, &self.keyring)
+    }
+
+    /// What the first section of an organization says about another of its sections.
+    fn organization_bookmarks(&self, vault: VaultId, section: SectionId) -> Vec<Bookmark> {
+        let first =
+            self.bookmarks.values().flatten().find(|bookmark| {
+                bookmark.vault == vault && self.is_first_section(bookmark.section)
+            });
+        let Some(contents) = first.and_then(|first| self.section(first.section).contents.ok())
+        else {
+            return Vec::new();
+        };
+        let item = Id::new(bookmark_id(&section));
+        let row = item.and_then(|item| contents.row(&item)).ok().flatten();
+        let versions = row.map(|row| (row.item, row.versions));
+        let (item, versions) = match versions {
+            Some(found) => found,
+            None => return Vec::new(),
+        };
+        let bookmark = |version: &Version| contents.item(&item, version).ok()?.bookmark();
+        versions.iter().filter_map(bookmark).collect()
+    }
+
+    fn is_first_section(&self, section: SectionId) -> bool {
+        let list = self.reader.source.block(section);
+        list.and_then(|list| crate::record::open::<crate::record::AccessList>(&list))
+            .is_ok_and(|list| list.body.is_first_section)
+    }
+
+    /// What the caller must keep outside the file. `heads` are all heads of the file.
+    pub fn remember(&self, heads: impl IntoIterator<Item = HeadName>) -> Result<Remembered> {
+        let mut found = Remembered {
+            identity_record: self.address,
+            owners: Vec::new(),
+            sections: Vec::new(),
+        };
+        for name in heads {
+            match name {
+                HeadName::Owner(vault) => found.owners.push((vault, head(self.reader, name)?)),
+                HeadName::Section(section) => {
+                    let save = head(self.reader, name)?;
+                    let revision = self.reader.save_chain(save)?.len() as u64;
+                    found.sections.push(SectionPoint {
+                        section,
+                        revision,
+                        save,
+                    });
+                }
+                _ => {}
+            }
+        }
+        found.owners.sort();
+        found.sections.sort_by_key(|point| point.section);
+        Ok(found)
+    }
+}
+
+/// The bookmarks in home.
+#[derive(Default)]
+struct Bookmarks {
+    by_section: BTreeMap<SectionId, Vec<Bookmark>>,
+    /// Items whose current versions are all deletions.
+    deleted: BTreeSet<Id>,
+    is_incomplete: bool,
+}
+
+impl Bookmarks {
+    /// Opens each summary, and the details of each bookmark.
+    fn of(home: &Contents<'_>) -> Self {
+        let rows = home.rows();
+        let mut found = Self {
+            is_incomplete: !rows.faults.is_empty(),
+            ..Self::default()
+        };
+        for row in rows.rows {
+            if row.is_deleted() {
+                found.deleted.insert(row.item);
+            }
+            for version in row
+                .versions
+                .iter()
+                .filter(|version| version.content.is_some())
+            {
+                let bookmark = home.summary(&row.item, version).and_then(|summary| {
+                    if summary.kind != ItemKind::Bookmark {
+                        return Ok(None);
+                    }
+                    Ok(home.item(&row.item, version)?.bookmark())
+                });
+                match bookmark {
+                    Ok(Some(bookmark)) => {
+                        let section = found.by_section.entry(bookmark.section);
+                        section.or_default().push(bookmark);
+                    }
+                    Ok(None) | Err(Error::NeedsNewerApp) => {}
+                    Err(_) => found.is_incomplete = true,
+                }
+            }
+        }
+        found
+    }
+}
+
+fn head(reader: &Reader<'_>, name: HeadName) -> Result<Hash> {
+    let value = reader.source.head(name)?.ok_or(Error::Missing)?;
+    let place = crate::contract::Place::Head(name);
+    value
+        .try_into()
+        .map(Hash)
+        .map_err(|_| Error::Damaged(place))
+}
+
+fn matches_last_seen(holds: bool, reason: &'static str) -> Result<()> {
+    ensure(holds, Error::DoesNotMatchLastSeen, reason)
+}
+
+/// Requires a save at its revision. `chain` is newest first.
+fn reached(chain: &[Hash], revision: u64, save: Hash) -> Result<()> {
+    let count = chain.len() as u64;
+    let is_newer = revision <= count;
+    ensure(is_newer, Error::OlderThanLastSeen, "older than last seen")?;
+    let at = count
+        .checked_sub(revision)
+        .and_then(|at| usize::try_from(at).ok());
+    let found = at.and_then(|at| chain.get(at));
+    matches_last_seen(found == Some(&save), "does not match last seen")
+}
+
+fn unlock_keyring(
+    reader: &Reader<'_>,
+    identity: &IdentityRecord,
+    unlock: Unlock<'_>,
+) -> Result<Keyring> {
+    let keyring = match unlock {
+        Unlock::Factors(factors) => Keyring::decode(
+            UnlockBox::read(&stored_box(reader)?)?
+                .open(&factors)?
+                .bytes(),
+        )?,
+        Unlock::Device(key, factors) => {
+            let delivery = stored_box(reader)?;
+            need(is_delivery(identity, &delivery), "device delivery")?;
+            let unlock_box = open_delivery(key, &identity.id, &delivery)?;
+            Keyring::decode(UnlockBox::read(unlock_box.bytes())?.open(&factors)?.bytes())?
+        }
+        Unlock::Code(code) => {
+            let id: &IdentityId = &identity.id;
+            let same = id.0.starts_with(&code.finder) && code.keys() == identity.code;
+            ensure(same, Error::DidNotOpen, "incorrect or replaced code")?;
+            open_recovery_box(&code, id, &reader.source.block(identity.recovery_box)?)?
+        }
+    };
+    identity.check_keyring(&keyring)?;
+    Ok(keyring)
+}
+
+fn stored_box(reader: &Reader<'_>) -> Result<Vec<u8>> {
+    reader
+        .source
+        .head(HeadName::UnlockBox)?
+        .ok_or(Error::Missing)
+}
+
+fn is_delivery(identity: &IdentityRecord, stored: &[u8]) -> bool {
+    let address = sha256(&[stored]);
+    identity
+        .devices
+        .iter()
+        .any(|device| device.delivery == address)
+}
+
+/// Says if the unlock box can be tried. Nobody can tell more without the factors.
+fn unlock_box(reader: &Reader<'_>, identity: &IdentityRecord) -> Result<()> {
+    let bytes = stored_box(reader)?;
+    if is_delivery(identity, &bytes) {
+        return Ok(());
+    }
+    UnlockBox::read(&bytes).map(|_| ())
+}
+
+fn recovery_box(reader: &Reader<'_>, identity: &IdentityRecord) -> Result<()> {
+    let sealed = reader.source.block(identity.recovery_box)?;
+    let is_newer = sealed.first().is_some_and(|method| *method > 1);
+    ensure(!is_newer, Error::NeedsNewerApp, "wrap method")
+}

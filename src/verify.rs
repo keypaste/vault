@@ -1,0 +1,104 @@
+//! The rules between records: chains, comparison, retention and what a file must keep.
+use crate::contract::{Error, Hash, Place, Result, Source, ensure};
+use crate::crypto::sha256;
+use crate::record::{self, IdentityRecord, OwnerRecord, Party, Receipt, Signed, SigningPublic};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+mod compare;
+mod content;
+mod file;
+mod identity;
+mod keep;
+mod owner;
+mod section;
+#[cfg(test)]
+mod tests;
+
+pub use compare::{Comparison, Followed, GivenUp, Losses, compare, follow};
+pub use content::{Contents, open_keys};
+pub use file::{LastSeen, OpenFile, OpenSection, Remembered, SectionPoint, Unlock, Warning};
+pub use identity::accepts_kit_proof;
+pub use keep::{Heads, KeepSet, keep_set, removable};
+pub use owner::{Owner, organization_keyring};
+pub use section::{Access, Head, Line, Member};
+
+/// Reads records of one unchanging state and remembers which ones passed.
+pub struct Reader<'a> {
+    pub(crate) source: &'a dyn Source,
+    identities: Cache<Signed<IdentityRecord>>,
+    owners: Cache<Signed<OwnerRecord>>,
+    receipts: Cache<Receipt>,
+    /// Identity records whose whole chain passed.
+    proven: RefCell<BTreeSet<Hash>>,
+    /// Owner records whose whole chain passed.
+    accepted: Cache<Owner>,
+}
+
+type Cache<T> = RefCell<BTreeMap<Hash, Rc<T>>>;
+
+fn cached<T>(cache: &Cache<T>, address: Hash, read: impl FnOnce() -> Result<T>) -> Result<Rc<T>> {
+    if let Some(found) = cache.borrow().get(&address) {
+        return Ok(found.clone());
+    }
+    let found = Rc::new(read().map_err(|error| error.at(Place::Block(address)))?);
+    cache.borrow_mut().insert(address, found.clone());
+    Ok(found)
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(source: &'a dyn Source) -> Self {
+        Self {
+            source,
+            identities: Cache::default(),
+            owners: Cache::default(),
+            receipts: Cache::default(),
+            proven: RefCell::default(),
+            accepted: Cache::default(),
+        }
+    }
+
+    pub(crate) fn identity_record(&self, address: Hash) -> Result<Rc<Signed<IdentityRecord>>> {
+        cached(&self.identities, address, || {
+            record::open(&self.source.block(address)?)
+        })
+    }
+
+    pub(crate) fn owner_record(&self, address: Hash) -> Result<Rc<Signed<OwnerRecord>>> {
+        cached(&self.owners, address, || {
+            record::open(&self.source.block(address)?)
+        })
+    }
+
+    pub(crate) fn receipt(&self, address: Hash) -> Result<Rc<Receipt>> {
+        cached(&self.receipts, address, || {
+            Receipt::open(&self.source.block(address)?)
+        })
+    }
+}
+
+/// The keys and proofs of the earlier records in one chain.
+#[derive(Default)]
+struct Past {
+    signing: BTreeSet<SigningPublic>,
+    opening: BTreeSet<Hash>,
+    proofs: BTreeSet<SigningPublic>,
+}
+
+impl Past {
+    /// False if either key occurred before.
+    fn add_keys(&mut self, party: &Party) -> bool {
+        let signing = self.signing.insert(party.signing);
+        let opening = self.opening.insert(sha256(&[&party.opening]));
+        signing && opening
+    }
+}
+
+fn proven(holds: bool, reason: &'static str) -> Result<()> {
+    ensure(holds, Error::InvitationNotProven, reason)
+}
+
+fn unused(holds: bool, reason: &'static str) -> Result<()> {
+    ensure(holds, Error::InvitationExpiredOrUsed, reason)
+}

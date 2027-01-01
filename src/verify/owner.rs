@@ -1,0 +1,267 @@
+//! The chain of a vault's owner.
+use super::{Past, Reader, proven, unused};
+use crate::contract::{Error, Hash, HeadName, IdentityId, Place, Result, VaultId, ensure, need};
+use crate::record::{
+    Keyring, OwnerRecord, OwnerRow, Party, Purpose, Receipt, Role, Roster, SigningPublic, Target,
+    identity_id, open_key_copy, voters,
+};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+/// An owner record whose whole chain passed.
+#[derive(Debug)]
+pub struct Owner {
+    pub address: Hash,
+    pub vault: VaultId,
+    pub entity: Party,
+    pub is_organization: bool,
+    /// Who decides, in increasing order of their IDs. In a private vault, only the entity.
+    pub owners: Vec<Party>,
+    /// The rows of an organization, in the same order.
+    pub rows: Vec<OwnerRow>,
+    pub count: usize,
+    pub receipt: Option<Hash>,
+    /// The first record through this one or a later one.
+    chain: Rc<[Hash]>,
+    /// The place of this record in the chain.
+    at: usize,
+}
+
+impl Owner {
+    /// This record and every one before it, newest first.
+    pub fn chain(&self) -> impl Iterator<Item = Hash> {
+        self.chain
+            .iter()
+            .take(self.at.saturating_add(1))
+            .rev()
+            .copied()
+    }
+
+    pub fn follows(&self, earlier: Hash) -> bool {
+        self.chain().any(|address| address == earlier)
+    }
+
+    fn party(&self, id: &IdentityId) -> Option<(&Party, &OwnerRow)> {
+        self.owners
+            .iter()
+            .zip(&self.rows)
+            .find(|(party, _)| party.id == *id)
+    }
+
+    pub(super) fn has_signer(&self, key: &SigningPublic) -> bool {
+        self.owners.iter().any(|owner| owner.signing == *key)
+    }
+}
+
+impl Reader<'_> {
+    /// Checks the whole chain of an owner record of this vault.
+    pub fn owner(&self, vault: VaultId, address: Hash) -> Result<Rc<Owner>> {
+        if let Some(owner) = self.accepted.borrow().get(&address).cloned() {
+            need(owner.vault == vault, "owner of another vault")?;
+            return Ok(owner);
+        }
+        let (mut chain, mut next) = (Vec::new(), Some(address));
+        while let Some(address) = next {
+            chain.push(address);
+            next = self.owner_record(address)?.body.previous;
+        }
+        chain.reverse();
+        let chain: Rc<[Hash]> = chain.into();
+        let (mut past, mut before) = (Past::default(), None::<Rc<Owner>>);
+        for (at, address) in chain.iter().enumerate() {
+            let next = self
+                .next_owner(vault, before.as_deref(), &chain, at, &mut past)
+                .map_err(|error| error.at(Place::Block(*address)))?;
+            let next = Rc::new(next);
+            self.accepted.borrow_mut().insert(*address, next.clone());
+            before = Some(next);
+        }
+        before.ok_or(Error::Missing)
+    }
+
+    fn next_owner(
+        &self,
+        vault: VaultId,
+        before: Option<&Owner>,
+        chain: &Rc<[Hash]>,
+        at: usize,
+        past: &mut Past,
+    ) -> Result<Owner> {
+        let address = *chain.get(at).ok_or(Error::Missing)?;
+        let signed = self.owner_record(address)?;
+        let (record, signer) = (&signed.body, &signed.signer);
+        let entity = Party {
+            id: record.id,
+            signing: record.signing,
+            opening: record.opening,
+        };
+        let (owners, rows, count) = match &record.roster {
+            None => (vec![entity.clone()], Vec::new(), 1),
+            Some(roster) => {
+                let (owners, count) = self.roster(&entity, roster, before)?;
+                (owners, roster.owners.clone(), count)
+            }
+        };
+        let is_organization = record.roster.is_some();
+        let keeps_keys = match before {
+            None => {
+                need(address == vault, "owner of another vault")?;
+                let named = entity.id == identity_id(&entity.signing);
+                need(named, "owner ID without its key")?;
+                let is_first = owners.len() == 1 && record.receipt.is_none();
+                need(is_first, "first owner")?;
+                need(*signer == entity.signing, "owner succession")?;
+                true
+            }
+            Some(before) => {
+                let same =
+                    before.entity.id == entity.id && before.is_organization == is_organization;
+                need(same, "owner identity changed")?;
+                need(*signer == before.entity.signing, "owner succession")?;
+                before.entity == entity
+            }
+        };
+        let is_new = past.add_keys(&entity);
+        need(keeps_keys || is_new, "owner keys used before")?;
+        if is_organization {
+            let before_owners = before.map_or(&owners, |before| &before.owners);
+            let gone = before_owners.iter().any(|owner| !owners.contains(owner));
+            need(!gone || !keeps_keys, "removed owner keeps the keys")?;
+            let necessary = before.map_or(count, |before| before.count.max(count));
+            self.check_votes(address, before_owners, necessary)?;
+            self.check_new_owner(vault, record, before, &owners, past)?;
+        } else {
+            need(record.receipt.is_none(), "unexpected owner proof")?;
+        }
+        Ok(Owner {
+            address,
+            vault,
+            entity,
+            is_organization,
+            owners,
+            rows,
+            count,
+            receipt: record.receipt,
+            chain: chain.clone(),
+            at,
+        })
+    }
+
+    /// The owners of an organization, from the identity records that the rows name.
+    fn roster(
+        &self,
+        entity: &Party,
+        roster: &Roster,
+        before: Option<&Owner>,
+    ) -> Result<(Vec<Party>, usize)> {
+        let known = |id: &IdentityId| Some(before?.party(id)?.1.identity_record);
+        let owners = roster
+            .owners
+            .iter()
+            .map(|row| self.named_party(row.identity_record, &known))
+            .collect::<Result<Vec<_>>>()?;
+        need(owners.is_sorted_by(|a, b| a.id < b.id), "owner order")?;
+        let count = usize::try_from(roster.count).unwrap_or(usize::MAX);
+        need((1..=owners.len()).contains(&count), "owner count")?;
+        let signing: BTreeSet<_> = owners.iter().map(|owner| owner.signing).collect();
+        let opening: BTreeSet<_> = owners.iter().map(|owner| owner.opening).collect();
+        let distinct = signing.len() == owners.len() && opening.len() == owners.len();
+        need(distinct, "owner keys")?;
+        let apart = owners.iter().all(|owner| {
+            owner.id != entity.id
+                && owner.signing != entity.signing
+                && owner.opening != entity.opening
+        });
+        need(apart, "shared key")?;
+        Ok((owners, count))
+    }
+
+    /// The person that a row names. While the ID stays listed, only a later record can follow.
+    pub(super) fn named_party(
+        &self,
+        address: Hash,
+        known: &dyn Fn(&IdentityId) -> Option<Hash>,
+    ) -> Result<Party> {
+        let record = self.identity(address)?;
+        if let Some(earlier) = known(&record.body.id) {
+            let continues = self.identity_continues(address, earlier)?;
+            need(continues, "identity does not match last seen")?;
+        }
+        Ok(record.body.party())
+    }
+
+    fn check_votes(&self, address: Hash, voting: &[Party], necessary: usize) -> Result<()> {
+        let votes = self.source.head(HeadName::Votes(address))?;
+        let voters = voters(&votes.unwrap_or_default(), &address);
+        let valid = voting
+            .iter()
+            .filter(|owner| voters.contains(&owner.signing));
+        ensure(
+            valid.count() >= necessary,
+            Error::MoreOwnersMustSign,
+            "more owners must sign",
+        )
+    }
+
+    fn check_new_owner(
+        &self,
+        vault: VaultId,
+        record: &OwnerRecord,
+        before: Option<&Owner>,
+        owners: &[Party],
+        past: &mut Past,
+    ) -> Result<()> {
+        let (Some(before), Some(roster)) = (before, &record.roster) else {
+            return Ok(());
+        };
+        let mut added = owners
+            .iter()
+            .zip(&roster.owners)
+            .filter(|(owner, _)| before.party(&owner.id).is_none())
+            .map(|(_, row)| row.identity_record);
+        let Some(new) = added.next() else {
+            return need(record.receipt.is_none(), "extra owner invitation");
+        };
+        let receipt = self.receipt(record.receipt.ok_or(Error::InvitationNotProven)?)?;
+        let terms = &receipt.terms;
+        let scope = terms.purpose == Purpose::Owner && terms.vault == vault;
+        proven(scope, "owner invitation")?;
+        let rights = terms.role == Role::Manager as u64 && terms.history;
+        proven(rights, "owner invitation rights")?;
+        let issuer = self.parties(&receipt)?.0;
+        proven(before.owners.contains(&issuer), "owner inviter")?;
+        let named = terms.target == Target::IdentityRecord(new) && added.next().is_none();
+        proven(named, "owner invitation of another person")?;
+        unused(
+            past.proofs.insert(receipt.proof_key),
+            "owner invitation used",
+        )
+    }
+
+    /// Receipts of the owners that were added after one owner record, oldest first.
+    pub(super) fn owner_receipts(&self, newest: &Owner, after: Hash) -> Result<Vec<Rc<Receipt>>> {
+        let mut receipts = Vec::new();
+        for address in newest.chain().take_while(|address| *address != after) {
+            if let Some(receipt) = self.owner_record(address)?.body.receipt {
+                receipts.push(self.receipt(receipt)?);
+            }
+        }
+        receipts.reverse();
+        Ok(receipts)
+    }
+}
+
+/// Opens an owner's own copy of the organization's keyring.
+pub fn organization_keyring(reader: &Reader<'_>, owner: &Owner, ring: &Keyring) -> Result<Keyring> {
+    let own = owner.party(&ring.id);
+    ensure(own.is_some(), Error::NotAllowed, "no copy")?;
+    let (party, row) = own.ok_or(Error::NotAllowed)?;
+    let pair = ring.pair(&party.signing, &party.opening)?;
+    let copy = reader.source.block(row.key_copy)?;
+    let place = Place::Block(row.key_copy);
+    let found = open_key_copy(&pair.opening, &owner.entity.id, &ring.id, &copy)
+        .map_err(|error| error.at(place))?;
+    let matches = found.party() == owner.entity;
+    need(matches, "organization keys").map_err(|error| error.at(place))?;
+    Ok(found)
+}

@@ -1,0 +1,133 @@
+//! What a holder can open in one save.
+use super::{Head, Reader};
+use crate::contract::{Error, Hash, Id, Place, Result, ensure, need};
+use crate::crypto::SecretBytes;
+use crate::item::{FileName, FileRecord, History, Item, Summary};
+use crate::record::{Keyring, SectionKeys, open_copy};
+use crate::tree::{
+    self, Content, CurrentRow, Edge, HistoryRow, Listing, ObjectKind, Pointer, Top, Version,
+    lookup, open_object, walk,
+};
+use std::rc::Rc;
+
+/// Opens the holder's own copy of the section keys.
+pub fn open_keys(reader: &Reader<'_>, head: &Head, ring: &Keyring) -> Result<SectionKeys> {
+    let (access, list) = (&head.access, &head.access.list);
+    let entity = &access.owner.entity;
+    if entity.id == ring.id {
+        let pair = ring.pair(&entity.signing, &entity.opening)?;
+        return open_copy(&pair.opening, list, &ring.id, true, &list.owner_copy)
+            .map_err(|error| error.at(Place::Block(access.address)));
+    }
+    let member = access.member(&ring.id);
+    ensure(member.is_some(), Error::NotAllowed, "no copy")?;
+    let member = member.ok_or(Error::NotAllowed)?;
+    let pair = ring.pair(&member.party.signing, &member.party.opening)?;
+    let copy = reader.source.block(member.copy)?;
+    open_copy(&pair.opening, list, &ring.id, member.history, &copy)
+        .map_err(|error| error.at(Place::Block(member.copy)))
+}
+
+/// The lists of one save. Nothing else is open yet.
+pub struct Contents<'a> {
+    reader: &'a Reader<'a>,
+    pub head: Rc<Head>,
+    pub(super) current: Option<Edge>,
+    /// `None` if the holder has no history key.
+    pub(super) past: Option<Option<Edge>>,
+}
+
+impl<'a> Contents<'a> {
+    pub fn open(reader: &'a Reader<'a>, head: &Rc<Head>, ring: &Keyring) -> Result<Self> {
+        let keys = open_keys(reader, head, ring)?;
+        let save = &head.save;
+        let top = |top, key, address: Hash| {
+            let locked = reader.source.block(address)?;
+            tree::open_top(top, key, &save.section, &save.list, &locked)
+                .map_err(|error| error.at(Place::Block(address)))
+        };
+        let history = keys.history.as_ref();
+        Ok(Self {
+            reader,
+            head: head.clone(),
+            current: top(Top::Current, &keys.current, save.current_top)?,
+            past: history
+                .map(|key| top(Top::History, key, save.history_top))
+                .transpose()?,
+        })
+    }
+
+    pub(super) fn object(&self, kind: ObjectKind, pointer: &Pointer) -> Result<SecretBytes> {
+        let block = self.reader.source.block(pointer.address)?;
+        open_object(&self.head.save.section, kind, &pointer.key, &block)
+            .map_err(|error| error.at(Place::Block(pointer.address)))
+    }
+
+    /// Every item, and the parts of the list that are damaged.
+    pub fn rows(&self) -> Listing<CurrentRow> {
+        walk(&self.current, &|kind, pointer| self.object(kind, pointer))
+    }
+
+    pub fn row(&self, item: &Id) -> Result<Option<CurrentRow>> {
+        lookup(&self.current, item, &|kind, pointer| {
+            self.object(kind, pointer)
+        })
+    }
+
+    /// Opens what a list shows of one version, without its secret part.
+    pub fn summary(&self, item: &Id, version: &Version) -> Result<Summary> {
+        let content = content(version)?;
+        let bytes = self.object(ObjectKind::Summary, &content.summary)?;
+        Summary::decode(bytes.bytes(), item, &version.id)
+            .map_err(|error| error.at(Place::Block(content.summary.address)))
+    }
+
+    /// Opens one version. Files stay closed.
+    pub fn item(&self, item: &Id, version: &Version) -> Result<Item> {
+        let content = content(version)?;
+        let summary = self.object(ObjectKind::Summary, &content.summary)?;
+        let details = self.object(ObjectKind::Details, &content.details)?;
+        Item::decode(summary.bytes(), details.bytes(), item, &version.id)
+            .map_err(|error| error.at(Place::Block(content.details.address)))
+    }
+
+    pub fn history(&self, item: &Id) -> Result<History> {
+        let past = self.past.as_ref();
+        ensure(past.is_some(), Error::NotAllowed, "history locked")?;
+        let open = |kind, pointer: &Pointer| self.object(kind, pointer);
+        match lookup::<HistoryRow>(past.unwrap_or(&None), item, &open)? {
+            Some(row) => History::read(item, &row.first_page, self.row(item)?.as_ref(), &open),
+            None => Ok(History::default()),
+        }
+    }
+
+    pub fn file_record(&self, file: &FileName) -> Result<FileRecord> {
+        let bytes = self.object(ObjectKind::File, &file.file)?;
+        FileRecord::decode(bytes.bytes(), &file.id)
+            .map_err(|error| error.at(Place::Block(file.file.address)))
+    }
+
+    pub(super) fn piece(&self, pointer: &Pointer, length: u64) -> Result<SecretBytes> {
+        let piece = self.object(ObjectKind::Piece, pointer)?;
+        need(piece.bytes().len() as u64 == length, "piece")
+            .map_err(|error| error.at(Place::Block(pointer.address)))?;
+        Ok(piece)
+    }
+
+    /// Gives a file piece by piece, so a large one never fills the memory.
+    pub fn read_file(
+        &self,
+        file: &FileName,
+        mut take: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let record = self.file_record(file)?;
+        for (pointer, length) in record.lengths() {
+            take(self.piece(pointer, length)?.bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn content(version: &Version) -> Result<&Content> {
+    version.content.as_ref().ok_or(Error::Missing)
+}
