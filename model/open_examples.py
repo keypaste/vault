@@ -51,7 +51,7 @@ def report(opened):
         if sid in opened.faults:
             continue
         head = opened.shown.get(sid, head)
-        view = R.View(opened.get, head, opened.ring)
+        view = R.View(opened.get, head, opened.rings[sid])
         items, faults = view.contents()
         result["sections"][sid.hex()] = {
             "revision": head.revision, "last_check": head.last, "list_faults": [[p, word(e)] for p, e in faults],

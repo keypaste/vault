@@ -710,7 +710,8 @@ def transition(get, before, after, ring, back=False, dropped=None):
             continue
         count_deletion(a, b, counts)
         if full:
-            versions(a, b, old.history(iid), new.history(iid), limit, counts)
+            gone = versions(a, b, old.history(iid), new.history(iid), limit, counts)
+            need(not gone, "version disappeared")
     return counts
 
 
@@ -719,13 +720,24 @@ def count_deletion(a, b, counts):
 
 
 def returned(old, new, limit, counts, dropped):
-    """Going back or giving up. Every part of the source is kept, or listed as dropped."""
-    before = dict(radix.walk(old.current, 1, lambda p: old.obj(1, p), lambda *_: None))
+    """Going back or giving up. Every part of the source is kept, or listed as dropped.
+
+    What stays follows every other rule.
+    """
+    faults = []
+    before = dict(radix.walk(old.current, 1, lambda p: old.obj(1, p),
+                             lambda depth, prefix, _: faults.append(prefix.hex()[:depth])))
     after = dict(radix.walk(new.current, 1, lambda p: new.obj(1, p)))
-    hidden = (old.current[0] if old.current else 0) - len(before)
-    if hidden:
-        found = sorted(after.keys() - before.keys())  # Their content is from an earlier save.
-        dropped += [(iid, None) for iid in found] + [(None, max(0, hidden - len(found)))]
+    found = []
+    for iid in sorted(after.keys() - before.keys()):
+        if any(H(iid).hex().startswith(path) for path in faults):
+            found.append((iid, None))  # Its content is from an earlier save.
+        else:
+            versions(None, after[iid], {2: [], 3: []}, new.history(iid), limit, counts)
+    dropped += found
+    if faults:
+        hidden = (old.current[0] if old.current else 0) - len(before)
+        dropped.append((None, max(0, hidden - len(found))))
     for iid, a in before.items():
         b = after.get(iid)
         if b is None:
@@ -733,31 +745,25 @@ def returned(old, new, limit, counts, dropped):
             continue
         count_deletion(a, b, counts)
         need(not {v[0] for v in a[2]} & {v[0] for v in b[2]}, "restored version needs a new ID")
-        past, hb = None, new.history(iid)
+        past, hb = {2: [], 3: []}, new.history(iid)
         try:
             past = old.history(iid)
         except ValueError as error:
             need(str(error) != NEWER, str(error))
             dropped.append((iid, None))
-        if past:
-            seen = {v[0] for v in b[2] + hb[2]} | set(hb[3])
-            gone = ({v[0] for v in a[2] + past[2]} | set(past[3])) - seen
-            dropped.extend((iid, v) for v in sorted(gone))
-            if not gone:
-                versions(a, b, past, hb, limit, counts)
+        dropped.extend((iid, v) for v in sorted(versions(a, b, past, hb, limit, counts)))
     return counts
 
 
 def versions(a, b, ha, hb, limit, counts):
-    """The version rules for one item."""
+    """The version rules for one item. Return the IDs that are gone."""
     was = {v[0]: v for v in a[2]} if a else {}
     now, current = {v[0]: v for v in b[2]}, set(was)
     need(not now.keys() & ({v[0] for v in ha[2]} | set(ha[3])), "replaced version returned")
     was.update({v[0]: v for v in ha[2]})
     now.update({v[0]: v for v in hb[2]})
     known, seen = was.keys() | set(ha[3]), now.keys() | set(hb[3])
-    need(known <= seen, "version disappeared")
-    need(set(ha[3]) <= set(hb[3]), "erased version returned")
+    need(not set(ha[3]) & now.keys(), "erased version returned")
     need(all(now[i] == was[i] for i in was.keys() & now.keys()), "version content changed")
     past = seen - {v[0] for v in b[2]}
     beyond = set(sorted(past, reverse=True)[limit:])
@@ -771,6 +777,7 @@ def versions(a, b, ha, hb, limit, counts):
         step = int.from_bytes(vid[:8], "big")
         need(step <= top + 1, "version step")
         top = max(top, step)
+    return known - seen
 
 
 def item_ids(view):
@@ -969,7 +976,9 @@ def open_keys(get, head, ring):
 def tops(get, sid, digest, roots, keys):
     ctx = sid + digest
     def read(label, key, address):
-        return dec(unpad(unlock(key, label, ctx, block(get, address))))
+        edge = dec(unpad(unlock(key, label, ctx, block(get, address))))
+        need(fits(edge, (None, [int, POINTER])) and (edge is None or 0 < edge[0] < 1 << 32), "list top")
+        return edge
     return (read(b"current", keys[0], roots[0]),
             read(b"history", keys[1], roots[1]) if keys[1] else None)
 
@@ -1246,7 +1255,8 @@ def _rows(x, shape):
 
 
 def _extra(x):
-    return type(x) is dict and 0 < len(x) and all(type(v) in (str, bytes, int) for v in x.values())
+    return type(x) is dict and 0 < len(x) and 0 not in x and all(
+        type(v) in (str, bytes, int) for v in x.values())
 
 
 def _link(x):
@@ -1378,17 +1388,17 @@ def droppable(get, heads, rings, stored, waiting=None):
 
 
 def stored_head(get, name, digest, rings):
-    """The save of a head row, and the keyring that it names."""
+    """The save of a head row, and every keyring that it names."""
     vault = signed(get, signed(get, digest, b"save", 7)[0][3], b"access", 11)[0][0]
     head = trace(get, vault, name[1:], digest, FIRST)
-    ring = next((r for r in rings if named(head, r)), None)
-    need(ring is not None, "no copy")
-    return head, ring
+    rings = [r for r in rings if named(head, r)]
+    need(rings, "no copy")
+    return head, rings
 
 
 def section_blocks(get, heads, name, rings):
     """What one section or draft needs."""
-    head, ring = stored_head(get, name, heads[name], rings)
+    head, rings = stored_head(get, name, heads[name], rings)
     if name[:1] == b"S":
         start = keep_from(head)
     else:
@@ -1397,37 +1407,46 @@ def section_blocks(get, heads, name, rings):
         while start < min(live.revision, head.revision) and (
                 point(get, live, start + 1) == point(get, head, start + 1)):
             start += 1  # Joining needs the save from which the draft started.
-    return records(get, head) | reachable(get, head, ring, start)
+    return records(get, head).union(*(reachable(get, head, ring, start) for ring in rings))
 
 
 def earlier_blocks(get, name, digest, rings):
     """What opens in the saves of one section before its retention point."""
-    head, ring = stored_head(get, name, digest, rings)
+    head, rings = stored_head(get, name, digest, rings)
     found, checked = set(), {}
     for save in heads_of(get, head).values():
-        if save.revision < keep_from(head) and named(save, ring) and opens(get, save, ring):
-            found |= View(get, save, ring, checked).reach()
+        for ring in rings:
+            if save.revision < keep_from(head) and named(save, ring) and opens(get, save, ring):
+                found |= View(get, save, ring, checked).reach()
     return found
 
 
 def reachable(get, head, ring, start):
-    """Blocks that a save from this revision through the head reaches, if it names this holder."""
+    """Blocks that a save from this revision through the head reaches, if it names this holder.
+
+    Every older value must open too, because its damage can hide a file.
+    """
     found, checked = set(), {}
     for save in heads_of(get, head).values():
         if save.revision >= start and named(save, ring):
             view = View(get, save, ring, checked)
-            view.inspect({}, save is head or save.digest == head.digest)
+            view.inspect()
             found |= view.seen
     return found
 
 
-def remember(get, heads):
-    """What the caller keeps outside the file: identity, owner records and section points."""
-    sections = []
-    for name, digest in sorted(heads.items()):
-        if name[:1] == b"S":
-            sections.append([name[1:], signed(get, digest, b"save", 7, True)[0][1], digest])
-    return [heads[b"P"], sorted([n[1:], h] for n, h in heads.items() if n[:1] == b"O"), sections]
+def remember(opened, known):
+    """What the caller keeps outside the file: identity, owner records and section points.
+
+    Only what passed replaces an entry of known. Only a section that home gave up loses its entry.
+    """
+    _, owners, points = [None, [], []] if known is FIRST else known
+    points = {s: [s, r, h] for s, r, h in points if bookmark_id(s) not in opened.closed}
+    for sid, head in opened.sections.items():
+        if sid not in points or points[sid][1] < head.revision:
+            points[sid] = [sid, head.revision, head.digest]
+    owners = {**dict(owners), **opened.owners}
+    return [opened.heads[b"P"], sorted([v, h] for v, h in owners.items()), sorted(points.values())]
 
 
 @dataclass
@@ -1440,6 +1459,9 @@ class Opened:
     faults: dict    # section ID to the reason that it does not open
     warnings: dict  # section ID, b"R" or b"U" to what is wrong without closing anything
     shown: dict     # section ID to an earlier save, if the newest one breaks a comparison
+    rings: dict     # section ID to the keyring that opens it
+    owners: dict    # vault ID to its newest owner record, if its chain passed
+    closed: set     # items of home whose current versions are all deletions
 
     def may_change(self, sid):
         """A section that is not renewed, or not fully understood, can only be read."""
@@ -1467,17 +1489,35 @@ def expected(marks, pins, closed):
     return set(marks) | {s for s in pins if bookmark_id(s) not in closed}
 
 
+def holder(get, root, head, ring):
+    """The keyring that opens a section. An owner also holds the organization's, which opens more
+    than an own row. The first section is open only to the own row of each owner."""
+    own = named(head, ring)
+    if own and (head.owner[2] == 0 or head.roster[8]):
+        return ring
+    try:
+        return organization_keys(get, root, ring)
+    except ValueError:
+        need(own, "no copy")
+        return ring
+
+
 def survey(get, heads, card, ring, owners=(), points=()):
     """Open every section on its own. Damage in one place is reported and closes no other."""
     vault, home = card[8]
-    record = heads.get(b"O" + vault)
-    need(record is not None, "missing owner")
-    root, accepted = owner(get, vault, record)
-    need(all(h in accepted for v, h in owners if v == vault), "owner does not match last seen")
-    need(root[3] == card[0] and root[4:6] == card[2:4], "vault keys differ from identity keys")
     pins = {s: (r, h) for s, r, h in points}
-    settled = [vault, record] in owners
-    opened = Opened(get, heads, card, ring, {}, {}, {}, {})
+    opened = Opened(get, heads, card, ring, {}, {}, {}, {}, {}, {}, set())
+    marks = {}
+
+    def newest_owner(vid):
+        record = heads.get(b"O" + vid)
+        need(record is not None, "missing owner")
+        root, accepted = owner(get, vid, record)
+        need(all(h in accepted for v, h in owners if v == vid), "owner does not match last seen")
+        opened.owners[vid] = record
+        return record, root, accepted
+    root = newest_owner(vault)[1]
+    need(root[3] == card[0] and root[4:6] == card[2:4], "vault keys differ from identity keys")
 
     def warn(name, reason):
         opened.warnings.setdefault(name, []).append(reason)
@@ -1488,56 +1528,85 @@ def survey(get, heads, card, ring, owners=(), points=()):
         except ValueError as error:
             warn(name, NEWER if str(error) == NEWER else "damaged box")
 
+    def first_list(sid):
+        return signed(get, sid, b"access", 11)[0]
+
     def signed_head(sid):
+        """The newest save that this app understands, and what is wrong without closing it."""
         need(b"S" + sid in heads, "missing section")
-        digest = heads[b"S" + sid]
-        head = trace(get, vault, sid, digest, pins.get(sid, FIRST), True)
+        vid, digest = vault if sid == home else first_list(sid)[0], heads[b"S" + sid]
+        record, _, accepted = newest_owner(vid)
+        head = trace(get, vid, sid, digest, pins.get(sid, FIRST), True)
         reason = NEWER if head.digest != digest else "not renewed"
         if head.roster[1] != record:
             # Old keys can still sign. After this owner record was seen, nothing new may use them.
             need(head.roster[1] in accepted, "section of another owner record")
-            late = settled and head.revision > pins.get(sid, (0,))[0]
+            late = [vid, record] in owners and head.revision > pins.get(sid, (0,))[0]
             need(not late or reason != NEWER, NEWER)
             need(not late, "save under an old owner record")
         unnamed = sid == home and head.person != heads[b"P"] and card[1] is not None
-        if head.roster[1] != record or unnamed or reason == NEWER:
-            warn(sid, reason)
-        return head
+        found = [reason] if head.roster[1] != record or unnamed or reason == NEWER else []
+        if sid == home:
+            return head, found
+        if sid in marks:
+            may_bookmark(head, card[0])
+        listed = marks.get(sid, []) if named(head, ring) else directory(vid, sid)
+        for mark in listed:  # Each one is a lower bound, so all must hold.
+            need(mark[1] == vid, "bookmark of another vault")
+            reached(chain(get, digest), (mark[3], mark[4]))
+        return head, found + ([] if listed else ["not confirmed by home"])
 
     def view_of(sid, head):
-        View(get, head, ring)
-        shown, faults = follow(get, head, ring)
-        if faults:
-            warn(sid, BROKEN if shown is not head else "cannot be compared with the save before")
+        """The save to show, and what its comparison says."""
+        keys = holder(get, newest_owner(head.roster[0])[1], head, ring)
+        View(get, head, keys)
+        shown, faults = follow(get, head, keys)
+        found = [BROKEN if shown is not head else "cannot be compared with the save before"]
+        return keys, shown, View(get, shown, keys), found if faults else []
+
+    def directory(vid, sid):
+        """The bookmarks of a section in the first section of its organization."""
+        try:
+            first = next(m[2] for row in marks.values() for m in row
+                         if m[1] == vid and first_list(m[2])[8])
+            return bookmarks_of(view_of(first, signed_head(first)[0])[2])[0].get(sid, [])
+        except (ValueError, StopIteration):
+            return []
+
+    def open_section(sid):
+        head, found = signed_head(sid)
+        opened.sections[sid] = head  # Signed order is good. An owner can go back from here.
+        for reason in found:
+            warn(sid, reason)
+        need(sid != home or not head.roster[6], "home has members")
+        opened.rings[sid], shown, view, found = view_of(sid, head)
+        for reason in found:
+            warn(sid, reason)
         if shown is not head:
             opened.shown[sid] = shown
-        return View(get, shown, ring)
-    marks, closed = {}, set()
+        return view
     try:
-        head = opened.sections[home] = signed_head(home)
-        need(not head.roster[6], "home has members")
-        items, broken = view_of(home, head).contents()
-        for state, summary, details in (v for row in items.values() for v in row):
-            if state == "live" and summary[3] == 13:
-                marks.setdefault(details[8][2], []).append(details[8])
-            broken += ["item"] if state == "damaged" else []
-        closed = {i for i, row in items.items() if all(v[0] == "deleted" for v in row)}
+        found, opened.closed, broken = bookmarks_of(open_section(home))
+        marks.update(found)
         if broken:
             warn(home, "list of sections can be incomplete")
     except ValueError as error:
         opened.faults[home] = str(error)
     stored = {n[1:] for n in heads if n[:1] == b"S"}
-    for sid in sorted((expected(marks, pins, closed) | stored) - {home}):
+    for sid in sorted((expected(marks, pins, opened.closed) | stored) - {home}):
         try:
-            head = signed_head(sid)
-            for mark in marks.get(sid, ()):  # Each one is a lower bound, so all must hold.
-                need(mark[1] == vault, "bookmark of another vault")
-                may_bookmark(head, card[0])
-                reached(chain(get, heads[b"S" + sid]), (mark[3], mark[4]))
-            if sid not in marks:
-                warn(sid, "not confirmed by home")
-            opened.sections[sid] = head  # Signed order is good. An owner can go back from here.
-            view_of(sid, head)
+            open_section(sid)
         except ValueError as error:
             opened.faults[sid] = str(error)
     return opened
+
+
+def bookmarks_of(view):
+    """The bookmarks by section, the items that are only deletions, and if damage can hide one."""
+    marks, (items, faults) = {}, view.contents()
+    for state, summary, details in (v for row in items.values() for v in row):
+        if state == "live" and summary[3] == 13:
+            marks.setdefault(details[8][2], []).append(details[8])
+        faults += ["item"] if state == "damaged" else []
+    closed = {i for i, row in items.items() if all(v[0] == "deleted" for v in row)}
+    return marks, closed, bool(faults)

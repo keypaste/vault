@@ -121,7 +121,7 @@ The accepted first-section save decides which owner record counts. A dishonest s
 
 **Going back.** The source is any kept save that the owner can open. Copy it into a new save with new section keys and version IDs. Keep today's members, except those removed, and today's bookmarks. An edit made on an undone save then appears as a clash. The next check lists each undone save with its signer and changed items. Newer content there does not stop a return.
 
-**Giving up** keeps everything that opens in any kept save and drops only the rest. First look for a good copy of the damaged blocks. Show the number of unnamed items, each older or lost value, each lost history and each damaged earlier save. Nothing is written until the owner confirms this. [A section that was given up](../FORMAT.md#give-up) leaves a signed deletion, so nobody mistakes it for a lost one.
+**Giving up** keeps everything that opens in any kept save and drops only the rest. First look for a good copy of the damaged blocks. Show the number of unnamed items, each older or lost value, each lost history, each earlier version that does not open and each damaged earlier save. Nothing is written until the owner confirms this. [A section that was given up](../FORMAT.md#give-up) leaves a signed deletion, so nobody mistakes it for a lost one.
 
 ## Local file
 

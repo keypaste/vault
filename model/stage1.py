@@ -218,7 +218,7 @@ def give_up_parts(folder):
         refuses("damaged block", v.go_back, home, v.opened.sections[home].revision)
         loss = v.loss(home)
         assert loss == {"unnamed": len(under), "older": [worn], "lost": [], "histories": [page],
-                        "saves": []}
+                        "versions": [], "saves": []}
         v.give_up(home, loss)
         assert value(v, home, page) == b"second" and value(v, home, worn) == b"first"
         assert len(v.view(home).contents()[0]) == len(ids) - len(under)
@@ -428,10 +428,83 @@ def going_back(folder):
         guard("undone-listed", "loss not shown", unseen)
         assert report["undone"] == [(top.revision - 1, v.opened.ring[0], [extra])]
 
+        # What a return leaves out excuses no other fault.
+        b, new, ring = v.batch(), rnd(16), v.opened.ring
+        view = R.View(b.blocks.get, top, ring)
+        row = lambda step: {1: new, 2: [W.version(b, home, new, step, {3: 5}, {})]}
+
+        def jump(step):
+            contents = W.trees(b, home, None, None, {new: row(step)}, {}, None)
+            return change(b, top.roster[0], top.roster[1], ring, [], top,
+                          contents=contents, source=top.digest)
+        report = R.audit(b.blocks.get, jump(1), ring, top.revision)
+        assert sorted(report["dropped"]) == sorted((i, None) for i, _ in R.radix.walk(
+            view.current, 1, lambda p: view.obj(1, p)))
+        guard("return-version-step", "version step", lambda: bool(jump(2**64 - 1)))
+
+        # A list top has an edge or null.
+        for edge in ([1, None], [1, [b"short", bytes(32)]], [0, [bytes(32)] * 2], [1, 2]):
+            raw = W.save(b, home, top.access, signing(ring), W.tops(
+                b, W.Access(home, top.access, *view.keys), view.current, edge), top)
+            heads = {**v.opened.heads, b"S" + home: raw}
+            opened = R.open_file(b.blocks.get, heads, R.FIRST, **PASSWORD)
+            assert opened.faults == {home: "list top"}
+
+
+def refused_is_not_remembered(folder):
+    """A file that was refused or lost a part is refused again the next time."""
+    v, _ = P.create(folder / "again.vault", **PASSWORD)
+    with v:
+        iid, home, side = rnd(16), v.home, v.create_section()
+        v.save(home, {iid: item(b"one")})
+        older, known = v.opened.sections[home], v.remember()
+        v.save(home, {iid: item(b"two")})
+        pin, b = v.remember(), v.batch()
+        rival = v.edit(b, home, {iid: item(b"rival")}, older)
+        for name, digest in ((b"S" + home, older.digest), (b"S" + home, rival.digest),
+                             (b"S" + side, None), (b"S" + side, older.digest)):
+            heads = {n: x for n, x in {**v.opened.heads, name: digest}.items() if x}
+            opened = R.open_file(b.blocks.get, heads, pin, **PASSWORD)
+            assert name[1:] in opened.faults and R.remember(opened, pin) == pin
+        assert R.remember(v.opened, known) == pin
+    print("PASS what was refused or missing keeps its remembered point")
+
+
+def old_value_with_a_file(folder):
+    """A damaged older value still names its file. Giving the value up lets cleanup go on."""
+    v, _ = P.create(folder / "old-file.vault", **PASSWORD)
+    with v:
+        iid, home, b = rnd(16), v.home, v.batch()
+        pointer = W.attachment(b, home, b"example file 003", b"contents")
+        named = {3: 5}, {4: [[b"example file 003", "a.txt", pointer]]}
+        v.commit(b, {b"S" + home: v.edit(b, home, {iid: named}).digest})
+        v.save(home, {iid: item(b"next")})
+        v.check(home)
+        old = v.view(home).history(iid)[2][0]
+        spoil(v, old[2][0])
+        stored = [h for h, in v.db.execute("SELECT hash FROM block")]
+        inspect = R.View.inspect
+
+        def file_lost(enabled):
+            with patch.object(R.View, "inspect", inspect if enabled else
+                              lambda self: inspect(self, {}, False)):
+                return pointer[0] in R.droppable(v.get, v.opened.heads, [v.opened.ring], stored)
+        harm("old-damage-keeps-file", file_lost)
+        v.clean()
+        assert v.waiting == [home]
+        loss = v.loss(home)
+        assert loss == {**P.NO_LOSS, "versions": [(iid, old[0])]}
+        v.give_up(home, loss)
+        assert (iid, old[0]) in v.check(home, v.review(home))["dropped"]
+        assert v.clean() > 0 and v.waiting == [] and v.get(pointer[0]) is None
+        assert value(v, home, iid) == b"next"
+    print("PASS a damaged older value kept its file until the owner gave the value up")
+
 
 BAD_CONTENT = {
     "title": ({3: 1, 4: "x" * 4097}, {}),
     "reserved": ({3: 1}, {10: 1}), "empty-array": ({3: 1, 5: []}, {}),
+    "imported-key-zero": ({3: 1}, {8: {0: b"b", 1: "a"}}),
     "time": ({3: 1, 11: "now"}, {}), "notes": ({3: 1}, {5: b"bytes"}),
     "same-field": ({3: 1}, {3: [{1: b"f" * 16, 2: "f", 3: 0, 4: "v"}] * 2}),
     "link-value": ({3: 1}, {3: [{1: b"f" * 16, 2: "f", 3: 11, 4: "v"}]}),
@@ -603,7 +676,9 @@ def newer_save(folder):
         body = [side, head.revision + 1, head.digest, *head.body[3:6], None, "new rule"]
         digest = b.add(W.signed(signing(v.opened.ring), b"save", body))
         W.commit(v.db, b, {b"S" + side: (head.digest, digest)}, lambda: None)
-        pin = R.remember(v.get, P.read_heads(v.db))
+        pin = v.remember()
+        # The newer app on this device has seen the longer save.
+        pin[2] = [[s, r + 1, digest] if s == side else [s, r, h] for s, r, h in pin[2]]
     with P.Vault(path, pin, **PASSWORD) as v:
         assert not v.opened.faults and v.opened.warnings == {side: [R.NEWER]}
         assert value(v, side, iid) == b"known" and v.opened.sections[side].digest == head.digest
@@ -928,6 +1003,8 @@ def run(folder):
     later_signature(folder)
     whole_file(folder)
     going_back(folder)
+    refused_is_not_remembered(folder)
+    old_value_with_a_file(folder)
     invalid_content(folder)
     restored(folder)
     work_box()

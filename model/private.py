@@ -44,7 +44,7 @@ def read_heads(db):
 
 class Vault:
     def __init__(self, path, known, new=False, **secrets):
-        self.path = path
+        self.path, self.known = path, known
         self.db = W.create(path) if new else sqlite3.connect(path, isolation_level=None)
         if not new:
             self.db.execute("PRAGMA secure_delete=ON")
@@ -252,7 +252,8 @@ class Vault:
         return len(gone)
 
     def remember(self):
-        return R.remember(self.get, self.opened.heads)
+        self.known = R.remember(self.opened, self.known)
+        return self.known
 
 
 def change_factors(vaults, **secrets):
@@ -308,7 +309,7 @@ def copied(b, source, ring, head):
     return W.trees(b, source.sid, None, None, rows, pasts, None)
 
 
-NO_LOSS = {"unnamed": 0, "older": [], "lost": [], "histories": [], "saves": []}
+NO_LOSS = {"unnamed": 0, "older": [], "lost": [], "histories": [], "versions": [], "saves": []}
 
 
 def salvage(get, head, ring):
@@ -317,7 +318,8 @@ def salvage(get, head, ring):
     Return None or {item ID: (IDs to retire, content, history)}, and the loss:
     unnamed: items that no save names. None if the newest list top does not open.
     older: items whose content comes from an earlier save or version. lost: no content opens.
-    histories: items whose history does not open. saves: earlier kept saves with a damaged list.
+    histories: items whose history does not open. versions: earlier ones that do not open.
+    saves: earlier kept saves with a damaged list.
     """
     items, loss, opened = {}, {**{k: [] for k in NO_LOSS}, "unnamed": None}, False
     for revision in range(head.revision, R.keep_from(head) - 1, -1):
@@ -354,6 +356,9 @@ def salvage(get, head, ring):
         if x["past"] is None:
             loss["histories"].append(iid)
             x["past"] = {1: iid, 2: [], 3: []}
+        now = {v[0] for v in x["retire"]}
+        x["gone"] = {v[0] for v in x["past"][2] + x["retire"] if v[1] and not whole(view, iid, v)}
+        loss["versions"] += [(iid, v) for v in sorted(x["gone"] - now)]
         if not x["bodies"]:
             for v in x["past"][2]:
                 x["bodies"] = x["bodies"] or (v[1] and contents_of(view, iid, [v]))
@@ -366,6 +371,14 @@ def salvage(get, head, ring):
         loss["unnamed"] = max(0, loss["unnamed"] - len(items))
     loss["histories"].sort()
     return (items if opened else None), loss
+
+
+def whole(view, iid, version):
+    """False if damage hides this version or a file of it. Newer content is not damage."""
+    try:
+        return bool(view.logical(iid, version))
+    except ValueError as error:
+        return str(error) == R.NEWER
 
 
 def contents_of(view, iid, versions):
@@ -387,7 +400,8 @@ def rebuilt(b, head, items):
         earlier = {v[0]: v for v in x["past"][2] + x["retire"]}
         step = 1 + max(int.from_bytes(v[:8], "big") for v in earlier)
         rows[iid] = {1: iid, 2: sorted(W.version(b, head.sid, iid, step, *c) for c in x["bodies"])}
-        pasts[iid] = history(iid, list(earlier.values()), x["past"][3], head.roster[10],
+        kept = [v for v in earlier.values() if v[0] not in x["gone"]]
+        pasts[iid] = history(iid, kept, x["past"][3], head.roster[10],
                              [v[0] for v in x["retire"]])
     return W.trees(b, head.sid, None, None, rows, pasts, None)
 
@@ -408,7 +422,7 @@ def create(path, code=None, entered=None, **secrets):
              b"S" + home.sid: home.digest}
     text = printed(ring[0], code)
     R.prove_code(b.blocks.get, card, *typed(entered(text) if entered else text))
-    v = Vault(path, None, new=True)
+    v = Vault(path, R.FIRST, new=True)
     v.get = R.sql_store(v.db)
 
     def verify():

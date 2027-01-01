@@ -282,7 +282,7 @@ The signer opens its own copies, for an organization also the key copy. It opens
 
 An owner can drop a part that never opens, after confirming [this loss](docs/ARCHITECTURE.md#owner-checks).
 
-**Part of a section.** This is a return whose source is the predecessor, which need not open. Each item takes its content from the newest kept save that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. Unnamed items and damaged history pages are left out. If no kept save of home or a first section opens, its next save is empty.
+**Part of a section.** This is a return whose source is the predecessor, which need not open. Each item takes its content from the newest kept save that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. Unnamed items, damaged history pages and earlier versions that do not open are left out, so cleanup can continue. If no kept save of home or a first section opens, its next save is empty.
 
 **A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. In the same way, it can leave a shared section that still opens. Nobody is told and the member stays listed, so the app must tell the owner. **[2]** If another device still has the section, its next save writes the bookmark again.
 
@@ -373,7 +373,7 @@ Summary and details are maps. A text can be empty. Plural texts are arrays. Fold
 | 5 | Site texts | Notes text |
 | 6 | Username texts | Array of `[fieldID,formerNameTexts]` |
 | 7 | Tag texts | Text: the app that wrote this version |
-| 8 | Folder item ID | Imported values without another place: map of numbers to text, bytes or numbers |
+| 8 | Folder item ID | Imported values without another place: map of numbers from 1 to text, bytes or numbers |
 | 9 | Array of `[fieldID,nameText,type]` | Previous folder ID |
 | 10 | Has files, true | |
 | 11–14 | Creation, change, expiry and trash time | |
