@@ -284,7 +284,7 @@ An owner can drop a part that never opens, after confirming [this loss](docs/ARC
 
 **Part of a section.** This is a return whose source is the predecessor, which need not open. Follow the bases from the predecessor through the kept saves. Each item takes its content from the first that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. A save that a return undid gives only bookmarks. An item that an undamaged part of a later list does not have stays out. Unnamed items, damaged history pages and earlier versions that do not open are listed and left out, so cleanup can continue. If no kept save of home or a first section opens, its next save is empty.
 
-**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. In the same way, it can leave a shared section that still opens. The member stays listed, so the app must tell the owner. **[2]** If another device still has the section, its next save writes the bookmark again.
+**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. It can also leave a shared section that opens. The member stays listed, so the app must tell the owner. **[2]** If another device still has the section, its next save writes the bookmark again.
 
 ## Comparison with the save before
 
@@ -297,7 +297,7 @@ For the first save under a list with position 10, the **base** is the source. Fo
 5. After going back, each current version ID of the base goes to history. An item or version can be missing then. The reader lists it as given up. What stays follows all other rules. An item that the source does not have is new, unless damage in the source can hide it.
 6. If anything of an item changed, every earlier version after the history limit was current in the base.
 
-**On opening,** a reader follows the bases from the head to the retention point and compares each save with its base. If one fails, neither it nor a save based on it is used. The reader shows its base, and the section cannot change until an owner goes back. If damage prevents a comparison, the reader says so and shows the head.
+**On opening,** a reader follows the bases from the head to the retention point and compares each save with its base. If one fails, neither it nor a save based on it is used. The reader shows its base. Only going back can change the section. If damage prevents a comparison, the reader says so and shows the head.
 
 **[2] A device that is behind** verifies all signatures and the order. Then it takes the save and compares in the same way. This decides only what is shown and whether the section can change. **[3]** If the holder's copy of an earlier list was false, it starts at the list after it. **[2]** Then it lists each item ID of its own last save that is gone.
 
@@ -431,7 +431,7 @@ The first page can be empty. Other pages have an empty array at key 2 and at lea
 
 ## SQLite file
 
-One closed `.vault` file holds one identity: a SQLite 3 database in rollback journal mode, without a side file. Application ID is `0x4B505632`, user version 2 and page size 4,096 bytes. With another application ID it is no vault but damaged, whatever its version. Import, backup, restore and the check of a vault test the whole database, an opening does not. The schema has only these statements, stored without the final semicolon.
+One closed `.vault` file holds one identity: a SQLite 3 database in rollback journal mode, without a side file. Application ID is `0x4B505632`, user version 2 and page size 4,096 bytes. With another application ID it is damaged, whatever its version. The schema has only these statements, stored without the final semicolon.
 
 ```sql
 CREATE TABLE block (hash BLOB NOT NULL UNIQUE, data BLOB NOT NULL) STRICT;
@@ -470,8 +470,8 @@ Each fault closes only what its row names.
 | A history page, a history row without a current item, or a version ID in two places | That item's history is damaged. Its current values open, but the item cannot change |
 | An item or file: its block, a limit or any rule in Items | That version is damaged. A new version or deletion can replace it |
 
-A wrong count in an edge damages the node that it points to. Damage to a list node, summary or bookmark in home can hide a bookmark. Only then an opening says that the list of sections can be incomplete. A check of the vault names every damaged place.
+A wrong count in an edge damages the node that it points to. Damage to a list node, summary or bookmark in home can hide a bookmark. Only then an opening says that the list of sections can be incomplete.
 
 ## Examples
 
-[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. Bytes start with `hex:`. A long value is given by its length and SHA-256. [One script](model/make_examples.py) makes the files, [another](model/open_examples.py) opens them.
+[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. [One script](model/make_examples.py) makes the files, [another](model/open_examples.py) opens them.

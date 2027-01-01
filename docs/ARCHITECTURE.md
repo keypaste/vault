@@ -74,7 +74,7 @@ Home bookmarks identify the expected sections and minimum points. Without one, a
 
 With shared sections, it changes each section that the identity owns or manages. The others wait for a manager or owner, who lists the newest identity record. Until then the old keys still work there.
 
-**Work identity.** The factors lock its box, never the private keys. If a key file is its only factor, never store that file in the private vault: the private code would then lead to the work box. A changed factor locks both identities' boxes again. The command returns each identity that is not done. Two files with one challenge open with one hardware touch, but this shows that they belong together. Separate challenges need one more touch.
+**Work identity.** The factors lock its box, never the private keys. If a key file is its only factor, never store that file in the private vault: the private code would then lead to the work box. A changed factor locks both identities' boxes again. The command returns each identity that is not done. Files with one challenge open with one hardware touch, but this shows that they belong together.
 
 **Recovery code.** A new code waits in memory until the person types it. The command tries it against the new box. If it fails, nothing is written. An old code still works. Give and take changes never accept or return a code.
 
@@ -102,8 +102,6 @@ Use [one exchange](../FORMAT.md#invitations) for members and devices. Keep the s
 
 A list names [identity records](../FORMAT.md#identity-keys), which prove who holds the keys. Take the record from the service, which [knows the accepted one](../FORMAT.md#ordering-service).
 
-Removal takes exactly the named IDs.
-
 A removal changes the list, both section keys and the save together. Show whom the removed person added, and let the owner name them too. An offline copy still opens what it held.
 
 ### Organization
@@ -130,11 +128,11 @@ The accepted first-section save decides which owner record counts. A dishonest s
 
 Reject side files on import. Use defensive SQLite, trusted schema off, no extensions or memory mapping, and a 3 MiB row limit. Check schema, version, cost and size before decoding. Only import, backup, restore and check vault test the whole database.
 
-Use DELETE journaling, EXTRA synchronization, secure deletion and full filesystem sync. One immediate transaction compares heads, writes blocks, updates heads and verifies. It reads each file from its source piece by piece. If the commit is uncertain, return maybe saved.
+Use DELETE journaling, EXTRA synchronization, secure deletion and full filesystem sync. One immediate transaction compares heads, writes blocks, updates heads and verifies. If the commit is uncertain, return maybe saved.
 
 A backup is a new file with the factor box. Reopen it. Cleanup keeps the [keep set](../FORMAT.md#owner-check).
 
-**Restore** never replaces or joins a file. It makes a separate file, which opens with the password or code of its time. First show what is older than the remembered value. Two continued copies cannot be joined.
+**Restore** makes a separate file, which opens with the password or code of its time. First show what is older than the remembered value. Two continued copies cannot be joined.
 
 ## Limits
 
