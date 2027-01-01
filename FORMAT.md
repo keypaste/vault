@@ -2,7 +2,7 @@
 
 **Version 1 · Not yet used for real data.** [Architecture](docs/ARCHITECTURE.md) defines commands.
 
-**Stages.** A mark gives the first stage with a rule: **[1]** private vault, **[2]** sync, **[3]** sharing, **[4]** organizations. At the start of a section it holds for the section, elsewhere for the rest of its paragraph or table row. Text without a mark is stage 1. Stage 1 writes the given empty, null or false value for later fields.
+**Stages.** A mark gives the first stage with a rule: **[1]** private vault, **[2]** sync, **[3]** sharing, **[4]** organizations. It holds for its section, or for the rest of its paragraph or table row. Text without a mark is stage 1, which writes the given empty, null or false value for later fields.
 
 **Terms.**
 
@@ -16,14 +16,14 @@
 ## Encoding
 
 `C(x)` is deterministic CBOR, RFC 8949 section 4.2.1. One value uses all the bytes.
-Permitted values are unsigned integers through 2⁶⁴−1, byte strings, UTF-8 text, arrays, maps, booleans and nulls. Map keys are increasing unsigned integers. Maximum depth is 16. A scalar has depth zero. Each array or map adds one.
+Permitted values are unsigned integers through 2⁶⁴−1, byte strings, UTF-8 text, arrays, maps, booleans and nulls. Map keys are increasing unsigned integers. Maximum depth is 16. Each array or map adds one.
 
-Square brackets give exact array order, with nulls. Omit an absent map key. Optional arrays cannot be empty. Reserved keys and key 0 are absent. Keys above 17 in a summary or details, and above 8 in a field, are optional data that a writer keeps. Every other structure has only the fields shown.
+Square brackets give exact array order, with nulls. Omit an absent map key. Optional arrays cannot be empty. Reserved keys and key 0 are absent. A writer keeps optional data under keys above 17 in a summary or details, and above 8 in a field. Every other structure has only the fields shown.
 
 **Newer content.** The number of positions in a signed record is its version. Known positions keep their meaning. In one chain, a later record of the same type never has fewer. The number of parts in a seal is its [signature method](#a-later-signature-method).
 These give **needs newer app**, never damaged:
 
-- **A longer signed record or seal with a valid signature.** In an identity or owner record, it closes the file, or only the section that names it. In a list or save, the reader shows the last save that it understands, and the section cannot change.
+- **A longer signed record or seal with a valid signature.** An identity or owner record closes the file, or only the section that names it. With a list or save, the reader shows the last save that it understands, and the section cannot change.
 - **An item kind above 13 or a field type above 11.** Only that version is marked, and it cannot be replaced. Other items can change. No check is signed. An owner can [go back](#section-access) over it if the reader understands the source.
 - **A higher user version, first number of the unlock header or wrap method.**
 - **A device list, member row, organization or head row** of a later stage.
@@ -77,7 +77,7 @@ It reduces the hash `h` modulo the group order. The encoding of `[s]B − [h]A` 
 
 Wrap method 1 is X-Wing (ML-KEM-768 and X25519), `draft-connolly-cfrg-xwing-kem-10`, pinned here to `crypto_kem_xwing` in libsodium 1.0.22. Seeds are 32 bytes, public keys 1,216, ciphertexts 1,120 and shared secrets 32.
 
-Fixture: seed bytes 0–31, encapsulation input bytes 0–63. SHA-256 of public key, ciphertext and shared secret:
+With seed bytes 0–31 and encapsulation input bytes 0–63, the SHA-256 of public key, ciphertext and shared secret:
 
 ```text
 c9a3565ffde4f72b51661be391ee13e46378d7f06dd5c8bf5af9d2cfb5b8336b
@@ -88,7 +88,7 @@ c9a3565ffde4f72b51661be391ee13e46378d7f06dd5c8bf5af9d2cfb5b8336b
 ## Identity keys
 
 One pair is `[openingSeed, signingSeed]`. Each seed is 32 independently random bytes.
-A keyring is `[P, currentPair, earlierPairs]`. Earlier pairs are distinct, newest first. A new identity record can drop pairs that no kept state needs. The identity ID `P` is `H("KPV2 person" + firstSigningPublic)`.
+A keyring is `[P, currentPair, earlierPairs]`, newest first. A reader refuses a repeated pair. A new identity record can drop pairs that no kept state needs. The identity ID `P` is `H("KPV2 person" + firstSigningPublic)`.
 
 ```text
 factors = C([passwordBytes, fileBytes, hardwareBytes])
@@ -102,13 +102,13 @@ R       = wrap(X-WingPublic(codeOpen),"recovery",P,pad(C(keyring)))
 delivery = wrap(devicePublic,"device",P,U)      [2]
 ```
 
-An absent factor is null. At least one is present and none is empty. Password bytes are UTF-8 after NFC. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32. Another method needs a new first number in the header. The file does not say which factors are required.
+An absent factor is null. At least one is present and none is empty. The engine itself makes the UTF-8 NFC form of a password, because systems type the same letter differently. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32. Another method needs a new first number in the header.
 
-Each salt and challenge is random, also without hardware. A new box can keep the challenge. Passes are 3–16. Memory is 65,536–1,048,576 KiB. The header is at most 1,024 bytes and `U` 65,536. The lock in `U` has at least 72 bytes: mark, nonce and tag.
+Each salt and challenge is random, also without hardware. A new box can keep the challenge. Passes are 3–16. Memory is 65,536–1,048,576 KiB. The header is at most 1,024 bytes and `U` 65,536. The locks in `U` and `R` have at least 72 bytes: mark, nonce and tag.
 
-A printed code is two unpadded RFC 4648 Base32 strings separated by a space, in uppercase. A reader accepts any case and refuses nonzero unused bits. The first is the first 16 bytes of `P`. It only finds a record. The second is the random 32-byte `code`. Its two keys match position 5, and it opens the keyring of position 7.
+A printed code is two unpadded RFC 4648 Base32 strings separated by a space, in uppercase. A reader accepts any case and refuses nonzero unused bits. The first, 16 bytes of `P`, only finds a record. The second is the random 32-byte `code`. Its two keys match position 5.
 
-**[2]** A kit proof shows a service that a person has the code. A command makes it for a named service and challenge: `sign(codeProve,"kit",[P,service,purpose,challenge32])`. Service and purpose are texts, such as `sync.example` and `recover`. The service gives a fresh challenge and refuses another name or purpose. The app takes the name from its own connection, so a false service cannot pass on a real challenge.
+**[2]** A kit proof shows a service that a person has the code. It is `sign(codeProve,"kit",[P,service,purpose,challenge32])`. Service and purpose are texts. The service gives a fresh challenge and refuses another name or purpose. The app takes the name from its own connection.
 
 The signed identity record has label `person` and these positions:
 
@@ -129,7 +129,7 @@ A file that accepts a new record deletes earlier recovery boxes and device deliv
 
 **[2]** A device delivery matches its signed address and public key. The first record has no devices. A successor adds at most one device and then keeps the keys. Its receipt names the added device, and an issuer with the keys of the record at position 2. Otherwise the receipt is null. While the keys stay, the entries of existing devices stay.
 
-A record has at most 32 devices, a chain at most 4,096 records. Otherwise a removed member could leave unlimited data.
+A record has at most 32 devices, an identity or owner chain at most 4,096 records.
 
 A successor that removes a device or changes the code has two new keys, absent from every earlier record of the chain. A changed factor does too, but no reader can see that. A higher Argon2id cost alone keeps the keys.
 
@@ -177,7 +177,7 @@ An owner record is a signed block with label `owner` over
  openingPublic, owners, count, receiptHash]
 ```
 
-The first record signs itself and has null predecessor and receipt. Its hash is `V`. Its owner ID is `H("KPV2 person" + signingPublic)`, also for an organization. Otherwise a vault could claim another person's ID. Each successor has a fresh salt and the preceding entity's signature. Kind and owner ID stay fixed. An entity changes both of its keys or neither. New keys are absent from every earlier record.
+The first record signs itself and has null predecessor and receipt. Its hash is `V`. Its owner ID is `H("KPV2 person" + signingPublic)`, also for an organization. Each successor has a fresh salt and the preceding entity's signature. Kind and owner ID stay fixed. An entity changes both of its keys or neither. New keys are absent from every earlier record.
 
 Kind 0 is private. Its one owner is the entity, so `owners` is empty, and count and receipt are null. Its newest record has the same ID and public keys as the newest identity record.
 
@@ -194,7 +194,7 @@ The keyring matches the keys in the record.
 
 `C(votes)` lies beside the record. Each vote is a byte string `sign(ownerSigningSeed,"vote",[recordHash])`. A writer sorts votes by signing key. Only valid votes from different keys of the preceding roster count. The first record needs the vote of its one owner. A missing row counts as no votes. Without enough votes, a record is a proposal and never the newest.
 
-**Vote only for keys that you hold.** An owner who stays first opens its own key copy in the record and compares both public keys. Otherwise one owner could keep the new keys alone. An owner who leaves cannot test this. It votes only after every staying owner has voted. A missing vote can mean a false copy.
+**Vote only for keys that you hold.** An owner who stays first opens its own key copy in the record and compares both public keys. Otherwise one owner could keep the new keys alone. An owner who leaves votes only after every staying owner.
 
 Count is 1 through the number of owners. Each successor needs at least `max(oldCount,newCount)` different votes from the preceding roster. An addition requires one purpose 2 receipt, at most one per record. Otherwise the receipt is null.
 
@@ -227,7 +227,7 @@ Going back requires the entity signature. It can also renew the section. **[4]**
 
 **[3]** When going back, each row is a preceding row with a fresh copy. An omitted row removes a member.
 
-**[4]** The organization signs the list of its first section. Its rows are exactly the owners' records as managers, also after going back. Position 8 is null, because the owner record has the receipt. The service [decides](#ordering-service) which section is first. A renewal never lists a removed owner.
+**[4]** The organization signs the list of its first section. Its rows are exactly the owners' records as managers, also after going back. Position 8 is null. The service [decides](#ordering-service) which section is first. A renewal never lists a removed owner.
 
 **[3]** A member row is `[identityRecordHash, role, history, H(copy)]`. IDs and keys are unique across holders, including the owner. Role 1 is reader, 2 editor and 3 manager. The history flag is true for editors, managers and the owner.
 
@@ -264,7 +264,7 @@ A new list locks both edges again and keeps the objects. A pointer is `[address,
 
 A check is a save with `true` at position 7, otherwise null. It has the same list and tops as its predecessor. Its signer is an individual owner in the owner record of that save. It covers all earlier saves and itself.
 
-The signer opens its own copies, for an organization also the key copy. It opens each save after the retention point and compares it with its base. Every current value and file of the newest save must open. It opens each value and piece once. Many pointers to one large block can make a check slow. It first confirms [every loss](docs/ARCHITECTURE.md#owner-checks). **[4]** In the first section it starts at its own last check, or at the first save that names it.
+The signer opens its own copies, for an organization also the key copy. It opens each save after the retention point and compares it with its base. Every current value and file of the newest save must open. It first confirms [every loss](docs/ARCHITECTURE.md#owner-checks). **[4]** In the first section it starts at its own last check, or at the first save that names it.
 
 **Retention.** The retention point is the last check in the section, or the first save without a check. **[4]** In the first section, it is the lowest last check of all current owners. For an owner without a check, the first save that names the owner counts.
 
@@ -276,15 +276,15 @@ The signer opens its own copies, for an organization also the key copy. It opens
 - for each section, all blocks that a save from the retention point through the head reaches, with its locked copies. **[3]** A holder starts at the first of these saves whose list names it. Several keyrings keep what any of them needs;
 - **[2]** for each draft, all blocks from the save on which it started.
 
-**Each section apart.** If damage or newer content hides what a section needs, its blocks stay, and nobody can tell which these are. Damage in an older kept value does this too, because it can hide a file. So cleanup then deletes only blocks that open as content of an earlier save of another section. An address that is only named does not count. Locked copies do not count.
+**Each section apart.** If damage or newer content hides what a section needs, nobody can tell which blocks these are. Damage in an older kept value does this too, because it can hide a file. A check that confirms this loss does not release cleanup. While a section waits, cleanup deletes only blocks that open as content of an earlier save of another section. Addresses that are only named and locked copies do not count.
 
 ### Give up
 
 An owner can drop a part that never opens, after confirming [this loss](docs/ARCHITECTURE.md#owner-checks).
 
-**Part of a section.** This is a return whose source is the predecessor, which need not open. Each item takes its content from the newest kept save that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. Unnamed items, damaged history pages and earlier versions that do not open are left out, so cleanup can continue. If no kept save of home or a first section opens, its next save is empty.
+**Part of a section.** This is a return whose source is the predecessor, which need not open. Each item takes its content from the newest kept save that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. Unnamed items, damaged history pages and earlier versions that do not open are listed and left out, so cleanup can continue. If no kept save of home or a first section opens, its next save is empty.
 
-**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. In the same way, it can leave a shared section that still opens. Nobody is told and the member stays listed, so the app must tell the owner. **[2]** If another device still has the section, its next save writes the bookmark again.
+**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. In the same way, it can leave a shared section that still opens. The member stays listed, so the app must tell the owner. **[2]** If another device still has the section, its next save writes the bookmark again.
 
 ## Comparison with the save before
 
@@ -299,7 +299,7 @@ For the first save under a list with position 10, the **base** is the source. Fo
 
 **On opening,** a reader follows the bases from the head to the retention point and compares each save with its base. If one fails, neither it nor a save based on it is used. The reader shows its base, and the section cannot change until an owner goes back. If damage prevents a comparison, the reader says so and shows the head.
 
-**[2] A device that is behind** verifies all signatures and the order. If they are right, it takes the save. It then compares in the same way. This decides only what is shown and whether the section can change. **[3]** If the holder's copy of an earlier list was false, it starts at the list after it. **[2]** Then it lists each item ID of its own last save that is gone.
+**[2] A device that is behind** verifies all signatures and the order. Then it takes the save and compares in the same way. This decides only what is shown and whether the section can change. **[3]** If the holder's copy of an earlier list was false, it starts at the list after it. **[2]** Then it lists each item ID of its own last save that is gone.
 
 ### Joining a draft
 
@@ -313,7 +313,7 @@ A joined version keeps its ID and gets new object keys.
 
 ## Ordering service
 
-**[2]** The service holds no key. It checks signatures, rights and order, and accepts one successor of each save. After a lost reply, the same bytes are accepted again.
+**[2]** The service holds no key. It checks signatures, rights and order, and accepts one successor of each save, or the same bytes again.
 
 A save comes with block lists. Each part is a seal with label `blocks` by the signer of the save:
 
@@ -326,17 +326,17 @@ Parts count from 1. `added` names every block that this save needs and its prede
 - It accepts a save only with every part and needed block.
 - Only a check can drop blocks: those outside its keep set. It never drops a signed record or receipt.
 - A new identity record replaces the boxes and deliveries of the one before.
-- **The service counts needs for each section and identity.** It deletes a block only when none needs it. Otherwise one account could delete the blocks of another.
+- **The service counts needs for each section and identity.** It deletes a block only when none needs it.
 
 The first identity record and its boxes go with the first save of home, votes with the save that first names their record.
 
 **One order for records.** An identity or owner record counts only through the accepted save that first names it, in home or in an organization's first section. Otherwise a stolen old key could sign a rival. Thus a key change includes home, with a return if home does not open. The first accepted section of a vault is its home or first section. **[4]** The service refuses `true` at position 9 in any other. **[2]** It also refuses a save of another section that names an older owner record than this one.
 
-**An identity has one home.** After that home is accepted, the service refuses any other first record or home for this ID. Otherwise a thief with the first key could take its place.
+**An identity has one home.** After that home is accepted, the service refuses any other first record or home for this ID.
 
 **[3]** A new or changed row names the identity record that counts now: the one that the accepted home save names, or the first one sent with home. Without an accepted home, only a first record can be named. A row is changed if its identity record, role or history flag differs from the preceding list. A new locked copy alone is not a change. An unchanged row can name an earlier record.
 
-**Key or access change.** Change the file only after acceptance. For a key change, send home first. After a lost reply, the accepted identity record gives the new keys through its boxes.
+**Key or access change.** Change the file only after acceptance. For a key change, send home first.
 
 ## List tree
 
@@ -355,7 +355,7 @@ A node is a map:
 3. Leaf: 1–64 rows in increasing item ID order
 4. Branch: 16 edges for the next half-byte 0 through 15. At least one is nonempty
 
-The root has depth zero. All rows match the path. A count is the leaf length or sum of child counts, with deletions. The encoded node limit before padding is 11,264 bytes. A leaf above the count or byte limit splits on the next half-byte. A reader does not refuse a tree that could be smaller.
+The root has depth zero. All rows match the path. A count is the leaf length or sum of child counts, with deletions. The encoded node limit before padding is 11,264 bytes. A leaf above the count or byte limit splits on the next half-byte. A larger tree than necessary is valid.
 
 A current row is `[itemID, versions]`. Versions are 1–16 triples in increasing version ID order. A live triple is `[versionID, summaryPointer, detailsPointer]`. A deletion is `[versionID,null,null]`. More than one triple with any live value is a clash.
 
@@ -381,7 +381,7 @@ Summary and details are maps. A text can be empty. Plural texts are arrays. Fold
 | 16 | Project item ID | |
 | 17 | Texts: IDs of this item in other systems | |
 
-Keys 1 and 2 and summary 3 are necessary. Empty cells are reserved. Summary 9 matches details 3 in order, IDs, names and types. Summary 10 exists exactly when details 4 exists. IDs of fields and files are unique within their item. Former names are not empty. Details fit in one block.
+Keys 1 and 2 and summary 3 are necessary. Empty cells are reserved. Summary 9 matches details 3 in order, IDs, names and types. Summary 10 exists exactly when details 4 exists. IDs of fields and files are unique within their item. An array of former names is not empty, but a name in it can be. Details fit in one block.
 
 A field is a map:
 
@@ -404,7 +404,7 @@ Field values are text, except where bytes are named:
 - passkey: bytes `C([rpIDText, credentialID, userHandle, privateKey])`, with the key as PKCS #8 in DER
 - private key, certificate: PEM, or bytes in DER
 
-Another form is shown as it is, not as damage.
+Another form is no damage.
 
 A bookmark is an item of kind 13 in home. **[4]** An organization keeps its bookmarks in its first section. **[1]** Elsewhere this kind has no effect. Details 8 contains `{1:V,2:S,3:acceptedRevision,4:acceptedSaveHash}`. Its item ID is the first 16 bytes of `H("KPV2 bookmark" + S)`. There is no self-bookmark. The section has at least this revision, with this hash at it. One transaction writes a new section and its bookmark. Each check raises the bookmark. Check home last. **[2]** Raise it only after the service accepts that save. If two devices raise one bookmark, every current version with content counts, also beside a deletion.
 
@@ -414,7 +414,7 @@ At most 256 fields, files, sites, names or tags per array. Each name, title, ext
 
 ### Attachments
 
-Kind 4 holds `[fileID,size,piecePointers]`. Size is 0 through 2³⁰ bytes. Kind 5 holds raw pieces of 262,144 bytes, the last with the remainder. An empty file has none. Piece addresses are distinct. Otherwise a small record could fill a reader's memory.
+Kind 4 holds `[fileID,size,piecePointers]`. Size is 0 through 2³⁰ bytes. Kind 5 holds raw pieces of 262,144 bytes, the last with the remainder. An empty file has none. Piece addresses are distinct. Writers and readers take one piece at a time, never a whole file.
 
 ## History
 
@@ -431,14 +431,14 @@ The first page can be empty. Other pages have an empty array at key 2 and at lea
 
 ## SQLite file
 
-One closed `.vault` file holds one identity: a SQLite 3 database in rollback journal mode, without a side file. Application ID is `0x4B505632`, user version 2 and page size 4,096 bytes. The schema has only these statements, stored without the final semicolon.
+One closed `.vault` file holds one identity: a SQLite 3 database in rollback journal mode, without a side file. Application ID is `0x4B505632`, user version 2 and page size 4,096 bytes. With another application ID it is no vault but damaged, whatever its version. Import, backup, restore and the check of a vault test the whole database, an opening does not. The schema has only these statements, stored without the final semicolon.
 
 ```sql
 CREATE TABLE block (hash BLOB NOT NULL UNIQUE, data BLOB NOT NULL) STRICT;
 CREATE TABLE head (name BLOB NOT NULL PRIMARY KEY, value BLOB NOT NULL) STRICT;
 ```
 
-Each block row has `hash = H(data)`. All head names:
+All head names:
 
 - `"P"`: identity record hash
 - `"U"`: factor box. **[2]** Device delivery for a device copy
@@ -470,8 +470,8 @@ Each fault closes only what its row names.
 | A history page, a history row without a current item, or a version ID in two places | That item's history is damaged. Its current values open, but the item cannot change |
 | An item or file: its block, a limit or any rule in Items | That version is damaged. A new version or deletion can replace it |
 
-A wrong count in an edge damages the node that it points to. After damage to a node or current version in home, the list of sections can be incomplete.
+A wrong count in an edge damages the node that it points to. Damage to a list node, summary or bookmark in home can hide a bookmark. Only then an opening says that the list of sections can be incomplete. A check of the vault names every damaged place.
 
 ## Examples
 
-[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. Bytes start with `hex:`. A long value is given by its length and SHA-256. Results are `damaged`, `missing`, `not allowed`, `needs newer app`, `older than last seen` and `does not match last seen`. Other texts are warnings. [A script](model/make_examples.py) makes the files. [Another](model/open_examples.py) opens them with the reader only.
+[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. Bytes start with `hex:`. A long value is given by its length and SHA-256. [One script](model/make_examples.py) makes the files, [another](model/open_examples.py) opens them.

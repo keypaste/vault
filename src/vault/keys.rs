@@ -200,6 +200,28 @@ impl Vault {
         Ok(waiting)
     }
 
+    /// Makes each guess at the present factors slower. The keys stay, because nothing was exposed.
+    pub fn raise_cost(&mut self, factors: Factors<'_>, cost: Cost) -> Result<Done<()>> {
+        let stored = self.look(|view, _| view.head(HeadName::UnlockBox))?;
+        let stored = stored.ok_or(Error::Missing)?;
+        let present = UnlockBox::read(&stored)?;
+        let (old, challenge) = (present.cost(), *present.challenge());
+        let is_higher = cost.passes() >= old.passes() && cost.memory_kib() >= old.memory_kib();
+        ensure(is_higher, Error::InvalidInput, "a lower cost")?;
+        let ring = Keyring::decode(present.open(&factors)?.bytes())?;
+        self.session.identity.body.check_keyring(&ring)?;
+        let lock = NewLock {
+            factors,
+            cost,
+            challenge: factors.hardware.map(|_| challenge),
+        };
+        let unlock_box = lock.seal(&ring)?;
+        self.change(|change| {
+            let name = HeadName::UnlockBox;
+            change.writer.set_head(name, Some(stored), Some(unlock_box))
+        })
+    }
+
     /// Shows one service that the person has the code. The service gives a fresh challenge, and
     /// the app takes the name of the service from its own connection.
     pub fn prove_code(

@@ -312,3 +312,21 @@ fn a_first_look_after_a_key_change_notes_each_section_at_its_newest_save() {
     assert_eq!(second, mine.vault.remembered());
     assert!(unlock(&second).value.open_section(side.id()).is_ok());
 }
+
+#[test]
+fn a_higher_cost_keeps_the_keys_and_needs_the_present_factors() {
+    let mut mine = made();
+    let before = mine.vault.remembered();
+    let cost = Cost::new(4, 65_536).unwrap();
+    let wrong = mine.vault.raise_cost(factors("wrong"), cost).err();
+    assert_eq!(wrong, Some(Error::DidNotOpen));
+    let done = mine.vault.raise_cost(factors(PASSWORD), cost).unwrap();
+    assert_eq!(done.remember, before);
+    let stored = mine.vault.store.read(|view| view.head(HeadName::UnlockBox));
+    let stored = stored.unwrap().unwrap();
+    assert_eq!(UnlockBox::read(&stored).unwrap().cost(), cost);
+    let lower = Cost::new(3, 65_536).unwrap();
+    let lower = mine.vault.raise_cost(factors(PASSWORD), lower).err();
+    assert_eq!(lower, Some(Error::InvalidInput));
+    assert!(unlocked(&mine.path, by(PASSWORD)).is_ok());
+}
