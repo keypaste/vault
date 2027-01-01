@@ -1,5 +1,5 @@
 //! The SQLite file. It stores blocks and heads and understands neither.
-use crate::contract::{Error, Hash, HeadName, MAX_BLOCK, MAX_UNLOCK_BOX, Place, Result};
+use crate::contract::{Error, Hash, HeadName, MAX_BLOCK, MAX_UNLOCK_BOX, Place, Result, Source};
 use crate::crypto::sha256;
 use crate::platform::{self, Beside};
 use rusqlite::config::DbConfig;
@@ -221,6 +221,16 @@ impl<'a> View<'a> {
             .query_map([], |row| row.get(0).map(Hash))
             .map_err(in_file)?;
         rows.collect::<rusqlite::Result<_>>().map_err(in_file)
+    }
+}
+
+impl Source for View<'_> {
+    fn block(&self, address: Hash) -> Result<Vec<u8>> {
+        self.block(address)
+    }
+
+    fn head(&self, name: HeadName) -> Result<Option<Vec<u8>>> {
+        self.head(name)
     }
 }
 

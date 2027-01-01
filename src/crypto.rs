@@ -44,6 +44,13 @@ impl<const N: usize> Secret<N> {
     }
 }
 
+// The key of an object stays with each copy of the row that names it.
+impl<const N: usize> Clone for Secret<N> {
+    fn clone(&self) -> Self {
+        Self::fill(|secret| secret.copy_from_slice(self.0.as_slice()))
+    }
+}
+
 impl<const N: usize> Drop for Secret<N> {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -65,6 +72,26 @@ impl SecretBytes {
 }
 
 impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Secret text. A drop wipes it.
+pub struct SecretText(String);
+
+impl SecretText {
+    /// Takes text that no earlier reallocation has copied.
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretText {
     fn drop(&mut self) {
         self.0.zeroize();
     }

@@ -47,6 +47,27 @@ impl Error {
     }
 }
 
+/// Refuses what breaks a rule. Each rule has its own reason, which the tests compare.
+pub(crate) fn need(holds: bool, reason: &'static str) -> Result<()> {
+    ensure(holds, Error::Damaged(Place::Input), reason)
+}
+
+/// As `need`, for a rule with another result than damage.
+pub(crate) fn ensure(holds: bool, error: Error, reason: &'static str) -> Result<()> {
+    if holds {
+        return Ok(());
+    }
+    refusal(reason);
+    Err(error)
+}
+
+pub(crate) fn refusal(reason: &'static str) -> Error {
+    #[cfg(test)]
+    crate::testing::note(reason);
+    let _ = reason;
+    Error::Damaged(Place::Input)
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -77,10 +98,31 @@ impl std::error::Error for Error {}
 pub const MAX_BLOCK: usize = 2 << 20;
 pub const MAX_UNLOCK_BOX: usize = 65_536;
 pub const MAX_UNLOCK_HEADER: usize = 1_024;
+pub const MAX_IDENTITY_RECORDS: usize = 4_096;
+pub const MAX_DEVICES: usize = 32;
+pub const MAX_MEMBERS: usize = 256;
+pub const MAX_HISTORY_LIMIT: u64 = 1_000;
+pub const MAX_LISTED_BLOCKS: usize = 60_000;
+pub const MAX_NODE: usize = 11_264;
+pub const MAX_ROWS: usize = 64;
+pub const MAX_CURRENT_VERSIONS: usize = 16;
+pub const MAX_EARLIER: usize = 1_016;
+pub const MAX_ERASED: usize = 1_024;
+pub const MAX_LIST: usize = 256;
+pub const MAX_TEXT: usize = 4_096;
+pub const MAX_SUMMARY: usize = 262_144;
+pub const MAX_FILE: u64 = 1 << 30;
+pub const PIECE: usize = 262_144;
 
 /// A SHA-256 value. It is the address of a block.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Hash(pub [u8; 32]);
+
+impl Hash {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 /// The hash of the first owner record.
 pub type VaultId = Hash;
@@ -110,6 +152,35 @@ impl Id {
     pub fn bytes(&self) -> &[u8; 16] {
         &self.0
     }
+}
+
+/// A step of 8 bytes and 16 random bytes. A later version of an item has a greater ID.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct VersionId([u8; 24]);
+
+impl VersionId {
+    pub fn new(bytes: [u8; 24]) -> Result<Self> {
+        let id = Self(bytes);
+        if id.step() == 0 {
+            return Err(Error::InvalidInput);
+        }
+        Ok(id)
+    }
+
+    pub fn bytes(&self) -> &[u8; 24] {
+        &self.0
+    }
+
+    pub fn step(&self) -> u64 {
+        let [a, b, c, d, e, f, g, h, ..] = self.0;
+        u64::from_be_bytes([a, b, c, d, e, f, g, h])
+    }
+}
+
+/// Where stored blocks and heads come from. A block matches its address.
+pub trait Source {
+    fn block(&self, address: Hash) -> Result<Vec<u8>>;
+    fn head(&self, name: HeadName) -> Result<Option<Vec<u8>>>;
 }
 
 /// A named value in a vault file.

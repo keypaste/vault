@@ -141,7 +141,11 @@ fn a_seal_is_the_one_of_the_model_and_refuses_every_change() {
             55f24b2a3f7010782478695060fec2abe3cd58822fb7176c3c548f0f"
         )
     );
-    let (opened, signer) = open_seal(&seal, SignLabel::Save).unwrap();
+    let Seal {
+        data: opened,
+        signer,
+        ..
+    } = open_seal(&seal, SignLabel::Save).unwrap();
     assert_eq!(opened, data);
     assert_eq!(signer, crypto::signing_public(&numbers()));
     for at in 0..seal.len() {

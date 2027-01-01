@@ -1,5 +1,5 @@
 //! Bytes that every record shares: CBOR, padding, locks, wraps and signatures.
-use crate::contract::{Error, MAX_BLOCK, Place, Result};
+use crate::contract::{Error, Hash, MAX_BLOCK, Place, Result, ensure, need};
 use crate::crypto::{
     self, CIPHERTEXT, Key, NONCE, OPENING_PUBLIC, SIGNATURE, SecretBytes, TAG, sha256,
 };
@@ -107,6 +107,55 @@ pub fn decode<'a, T>(
 /// Reads a byte string of fixed length.
 pub fn fixed<const N: usize>(decoder: &mut Decoder<'_>) -> Result<[u8; N]> {
     decoder.bytes()?.try_into().map_err(|_| DAMAGED)
+}
+
+pub fn hash(decoder: &mut Decoder<'_>) -> Result<Hash> {
+    fixed(decoder).map(Hash)
+}
+
+pub fn flag(decoder: &mut Decoder<'_>) -> Result<bool> {
+    Ok(decoder.boolean()?)
+}
+
+/// Reads a value or null.
+pub fn optional<'a, T>(
+    decoder: &mut Decoder<'a>,
+    read: impl FnOnce(&mut Decoder<'a>) -> Result<T>,
+) -> Result<Option<T>> {
+    if decoder.is_null() {
+        decoder.null()?;
+        return Ok(None);
+    }
+    read(decoder).map(Some)
+}
+
+/// Reads an array of any length.
+pub fn list<'a, T>(
+    decoder: &mut Decoder<'a>,
+    mut read: impl FnMut(&mut Decoder<'a>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let count = decoder.array()?;
+    (0..count).map(|_| read(decoder)).collect()
+}
+
+pub fn write_optional(
+    encoder: &mut Encoder<'_>,
+    bytes: Option<&[u8]>,
+) -> keypaste_cbor::Result<()> {
+    match bytes {
+        Some(bytes) => encoder.bytes(bytes),
+        None => encoder.null(),
+    }
+}
+
+/// Writes an array with one value for each element.
+pub fn write_list<T>(
+    encoder: &mut Encoder<'_>,
+    values: &[T],
+    mut write: impl FnMut(&mut Encoder<'_>, &T) -> keypaste_cbor::Result<()>,
+) -> keypaste_cbor::Result<()> {
+    encoder.array(values.len())?;
+    values.iter().try_for_each(|value| write(encoder, value))
 }
 
 /// Requires an array of exactly this length.
@@ -224,22 +273,38 @@ pub fn sign(seed: &Key, label: SignLabel, data: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-/// Checks a seal. Returns the encoded value, not yet decoded, and the key that signed it.
-pub fn open_seal(seal: &[u8], label: SignLabel) -> Result<(&[u8], [u8; 32])> {
+/// A seal whose signature passed. Its data is not yet decoded.
+pub struct Seal<'a> {
+    pub data: &'a [u8],
+    pub signer: [u8; 32],
+    /// A later signature method has more parts. Only its first signature is checked.
+    pub newer: bool,
+}
+
+/// Checks a seal and refuses a later signature method.
+pub fn open_seal(seal: &[u8], label: SignLabel) -> Result<Seal<'_>> {
+    let seal = open_any_seal(seal, label)?;
+    ensure(!seal.newer, Error::NeedsNewerApp, "signature method")?;
+    Ok(seal)
+}
+
+pub fn open_any_seal(seal: &[u8], label: SignLabel) -> Result<Seal<'_>> {
     decode(seal, |seal| {
         let parts = seal.array()?;
         let data = seal.bytes()?;
-        let public = fixed(seal)?;
+        let signer = fixed(seal)?;
         let signature = fixed::<SIGNATURE>(seal)?;
-        if !crypto::verify(&public, &message(label, data)?, &signature) {
-            return Err(DAMAGED);
-        }
-        if parts == 3 {
-            return Ok((data, public));
-        }
         for _ in 3..parts {
             seal.skip()?;
         }
-        Err(Error::NeedsNewerApp)
+        need(
+            crypto::verify(&signer, &message(label, data)?, &signature),
+            "signature",
+        )?;
+        Ok(Seal {
+            data,
+            signer,
+            newer: parts > 3,
+        })
     })
 }
