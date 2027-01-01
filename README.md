@@ -1,6 +1,10 @@
 # Keypaste Vault
 
+Vault is a standalone Rust library. Choose the format you need. You can read, edit and back up a local vault without an app account, network client or server. The optional [sync examples](sync/README.md) use the same library.
+
 **[Explore the vault](docs/vault-guide.html)** · Open the guide in a browser from a local checkout. Follow a field from a project to a record, inspect its encoded bytes and see what changes after an edit or restore. The guide works offline.
+
+**[Compare saves from 1 to 10 million fields](docs/save-report.html)** · Open this offline report to inspect local saves, record width, history, optional sync, memory, CPU and writes. Download the complete metric summaries as CSV.
 
 **[Review the scoped CBOR candidate](docs/candidate-review.md)** · Read the [byte contract](docs/compact-login.md), open the [two test packages](vectors/compact/README.md) or run a [two-writer example](docs/scoped-workflow.md) that separates using a secret from revealing it.
 
@@ -8,6 +12,7 @@
 
 | Format | What opens together | Rust feature |
 | --- | --- | --- |
+| [Indexed group draft](docs/indexed.md) | A signed root, then only the requested path and record. [Incremental file saves](docs/log-store.md) preserve old versions. | `scoped` |
 | [Scoped CBOR candidate](docs/compact-login.md) | Current index pages of one group, then selected versions on demand. Eligible logins have shorter bodies. Each version keeps its signature. | `scoped` |
 | [Scoped 5 draft](docs/scoped5-format.md) | Encrypted current pages in one group, then individual CBOR records on demand. A page stores each writer key once. | `scoped` |
 | [CBOR record experiment](docs/cbor-records.md) | Paged index with compact CBOR record bodies in newly created experimental vaults | `scoped` |
@@ -15,11 +20,17 @@
 | [Scoped vault, version 3](docs/scoped-format.md) | A selected group’s encrypted index, then the requested record or file version | `scoped` |
 | [v1 snapshot](FORMAT.md) | One complete file, including retained history and attachments | Default |
 
-[Follow a read or save through the engine](docs/architecture.md) to see the Rust and native entry points, the two independent engines and the shared code below them.
+[Follow a read or save through the engine](docs/architecture.md) to see how the v1 and scoped implementations fit behind the public Rust API. The indexed draft currently uses Rust directly. Existing native bindings keep their previous formats.
+
+## Try an incremental save
+
+The [indexed example](examples/indexed_vector.rs) changes one record while preserving its unrelated neighbor. Follow the [independent read check](docs/indexed.md#independent-read-check) to run it offline with the dependencies installed. The profile is opt-in. It leaves existing v1, scoped and package files unchanged.
+
+A normal save checks the changed path. Unrelated damage can surface on a later read. Check the full contents before trusting a backup. See the [measurement method](tools/metrics/indexed/README.md) for the exact work included in each timer.
 
 ## Build this branch
 
-The `scoped` feature uses [Keypaste CBOR](https://github.com/keypaste/cbor#why-this-cbor). Cargo pins the codec to a reviewed commit and fetches it with the other locked dependencies. Run `cargo fetch --locked` once before using the offline commands below. The library also needs libsodium.
+The `scoped` feature uses [Keypaste CBOR](https://github.com/keypaste/cbor#why-this-cbor). This is a serialization library. Cargo pins the codec to a reviewed commit and fetches it with the other locked dependencies. Run `cargo fetch --locked` once before using the offline commands below. The library also needs libsodium.
 
 Use the [candidate](docs/compact-login.md#creating-a-test-vault) in a directly editable [single file](docs/package-format.md) or a directory. The [save and copy example](docs/package-format.md#measuring-and-reducing-growth) measures package growth with and without a retained merge base. The earlier [Scoped 5 comparison with JSON and KeePassXC](docs/scoped5-performance.md) reports that draft's file sizes, memory, CPU and timings.
 

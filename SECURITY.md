@@ -10,6 +10,12 @@
 - On-demand reads leave unrelated content unchecked. Run a full inspection when checking a backup or accepting a copy. Review the [host responsibilities](docs/scoped.md#boundaries) and [interrupted write procedure](docs/scoped.md#surviving-an-interruption).
 - [X-Wing](https://doc.libsodium.org/doc/public-key_cryptography/key_encapsulation) applies to the device transfer. The index, version and transfer signatures use [Ed25519](https://doc.libsodium.org/public-key_cryptography/public-key_signatures). This format makes no claim of end-to-end post-quantum protection.
 
+## Indexed groups and optional sync
+
+The [indexed draft](docs/indexed.md) authenticates the changed path on each save. Use the [log inspection and group checks](docs/log-store.md#using-the-file) together before trusting a backup. Old and abandoned writes can remain in the file. The [independent reader](docs/indexed.md#independent-read-check) covers a limited fixture. The older desktop conformance results do not establish portability for this draft.
+
+The [optional sync example](sync/README.md) relies on a host for identity, authorizations and independent rollback protection. A replacement writer needs a fresh sign-in and a separate [owner kit](sync/client/identity.md). The service cannot enforce a sign-in for offline copies held with their matching grants and keys. The examples use disposable identities and storage.
+
 ## v1 snapshots
 
 - The v1 password unlocks one complete snapshot, including history, deleted values retained there, attachments and opaque settings. Anyone with it can rewrite IDs or replay an older valid file. The [synthetic fixtures](vectors/README.md) use a public test password.

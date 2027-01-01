@@ -1,5 +1,7 @@
 # Measuring a durable field edit
 
+Open the [offline report](../../../docs/save-report.html) to compare all recorded operations or export the summaries as CSV. The local test uses only the Vault library. The optional network test adds a separate copy of the encrypted data, a client and a disposable server.
+
 Run from the Vault root on macOS or Linux with Python 3 and the [scoped build prerequisites](../../../README.md#build-this-branch). The driver creates synthetic data in a private temporary directory and removes it on exit. It accepts no vault or credential input. Choose a local temporary volume with room for the log, staging and a working copy.
 
 ```sh
@@ -32,7 +34,12 @@ sync_worker=sync/client/target/release/examples/scale
 python3 -I -B tools/metrics/indexed/run.py --portable --target-fields 1 --samples 101 --allocations --fields 1,1000,10000,100000,1000000 --sync-worker "$sync_worker" > ordered.jsonl
 python3 -I -B tools/metrics/indexed/run.py --portable --target-fields 1 --samples 101 --allocations --fields 1,1000,10000,100000,1000000,10000000 --interleave 1701 --sync-worker "$sync_worker" --sync-fields 10000000 > sizes.jsonl
 python3 -I -B tools/metrics/indexed/run.py --portable --target-fields 1 --samples 101 --allocations --fields 1000 --history 0,1,10,64,256,257 > history.jsonl
-python3 -I -B tools/metrics/indexed/report.py --size sizes.jsonl --sequence ordered.jsonl --history history.jsonl --csv > results.csv
+for width in 1 10 100 256
+do
+  python3 -I -B tools/metrics/indexed/run.py --portable --fields 1000 --target-fields "$width" --samples 101 --allocations > "width-$width.jsonl"
+done
+python3 -I -B tools/metrics/indexed/report.py --size sizes.jsonl --sequence ordered.jsonl --history history.jsonl \
+  --width width-1.jsonl --width width-10.jsonl --width width-100.jsonl --width width-256.jsonl --csv > results.csv
 ```
 
 `--interleave` creates all starting logs first. Each local round uses a reproducibly shuffled order. The seed fixes the order. Record IDs and encryption stay random. `difference` subtracts the one-field save in the same round. Each size uses one target in a fixed starting vault. Repeat entire runs to sample other paths. The ordered run shows how machine load can affect sequential tests. Use the interleaved cases for the local comparison.
@@ -44,6 +51,14 @@ The [controller](../../../sync/server/check/scale.mjs) uses the same one-CPU Pos
 - `sender` measures the local edit with the handles left open. `send` measures the additional sync. `paired` adds these times **within each trial**. `pull` measures the receiver applying the change and verifying publication. Receiver setup and the final value comparison are outside that timer.
 - `server` measures Node CPU during request handling, Node process memory, database round-trip time and cluster-wide write-ahead log growth. These overlap client time. HTTP bytes include headers. JSON bytes exclude headers. Both omit TLS framing. The database runs on memory-backed storage. These figures cannot establish durable cloud latency, total database CPU or internet performance.
 - `seed` records the encrypted capture, server relation size including indexes and setup time. Setup and full checks are separate from edit latency.
+
+## Recorded run
+
+The [report](../../../docs/save-report.html) contains the summaries of the runs above on an Apple M5 Pro running macOS 26.6 with Rust 1.99.1 and Node 24.21.0. The size runs used the implementation captured in `19b2b30`. The ordered run preceded the addition of separate publication and checkpoint timers in the network worker. The page shows those component times only where collected. The 10-million-field network result comes from the shuffled run's fixture. The other network results come from the ordered run. The network trials themselves were sequential.
+
+Later changes allowed a receiver to read unchanged history pages from its own saved copy and a sender to settle a lost rotation reply after a peer edit. The size and network tests start with no prior edits and use no rotation. The history and width runs include the history change. Short offline and loopback runs verified the later build. The full size series was not repeated on that build.
+
+The [aggregation script](report.py) checks completed streams, trial numbers, successful publication, final record and revision counts, and scan coverage. Use `--csv` for a table. To refresh a **copy** of the report, replace `--csv > results.csv` with `--html path/to/copy.html`. This replaces the numeric data only. Check the fixture sizes, hardware and measurement descriptions before sharing new results. No raw vault bytes or individual observations are embedded in the page.
 
 ## Reading the results
 
