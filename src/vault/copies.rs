@@ -89,24 +89,24 @@ impl Backup {
 
 /// Copies each good block and each head, checks the new database and opens it with `verify`.
 ///
-/// A copy that fails leaves no file.
-fn copy<T>(
+/// A copy that fails leaves no file. Only the call that makes the file can remove it.
+pub(super) fn copy<T>(
     source: &Store,
     destination: &Path,
     verify: impl FnOnce(&View<'_>) -> Result<T>,
 ) -> Result<(Vec<Hash>, T)> {
-    platform::require_new(destination)?;
+    let destination = platform::local_path(destination)?;
+    platform::create_new(&destination)?;
     let write = || {
-        let (store, missing) = Store::create(destination, |writer| {
+        let (store, missing) = Store::create(&destination, |writer| {
             source.read(|view| write_all(view, writer))
         })?;
         store.close()?;
-        let value = Store::open_import(destination)?.read(verify)?;
+        let value = Store::open_import(&destination)?.read(verify)?;
         Ok((missing, value))
     };
     write().inspect_err(|_| {
-        // The file is new, so this removes only what the copy wrote.
-        let _ = platform::remove_file(destination);
+        let _ = platform::remove_file(&destination);
     })
 }
 

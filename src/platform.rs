@@ -44,13 +44,21 @@ pub fn local_path(path: &Path) -> Result<PathBuf> {
     Ok(local)
 }
 
-/// Makes an empty file that only this user can read. Refuses a file that has content.
+/// Makes an empty file that only this user can read. Refuses any file that is there.
+pub fn create_new(path: &Path) -> Result<()> {
+    match system::new_file().open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Error::InvalidInput),
+        Err(error) => Err(failure(&error)),
+    }
+}
+
+/// As `create_new`, but accepts a file without content.
 ///
 /// With a journal beside it, the content can be a first save that stopped. SQLite decides then.
 pub fn create_empty(path: &Path) -> Result<()> {
-    match system::new_file().open(path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+    match create_new(path) {
+        Err(Error::InvalidInput) => {
             let length = fs::symlink_metadata(path)
                 .map_err(|error| failure(&error))?
                 .len();
@@ -61,7 +69,7 @@ pub fn create_empty(path: &Path) -> Result<()> {
                 Err(Error::InvalidInput)
             }
         }
-        Err(error) => Err(failure(&error)),
+        made => made,
     }
 }
 
@@ -79,15 +87,6 @@ pub fn has_side_file(path: &Path, allowed: Beside) -> bool {
     refused
         .iter()
         .any(|ending| fs::symlink_metadata(beside(path, ending)).is_ok())
-}
-
-/// Refuses any file that is there, also an empty one.
-pub fn require_new(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(failure(&error)),
-        Ok(_) => Err(Error::InvalidInput),
-    }
 }
 
 /// Removes a file that this process made, with the journal of a save that stopped.

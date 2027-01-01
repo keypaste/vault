@@ -170,3 +170,23 @@ fn every_command_works_on_a_vault_of_the_model() {
     let copy = folder.path("backup.vault");
     vault.back_up(&copy, by(PASSWORD)).unwrap();
 }
+
+#[test]
+fn two_copies_to_one_path_at_the_same_time_leave_the_good_one() {
+    let mine = made();
+    for round in 0..10 {
+        let path = mine.folder.path(&format!("{round}.vault"));
+        let start = std::sync::Barrier::new(2);
+        let copy = || {
+            let store = Store::open(&mine.path).unwrap();
+            start.wait();
+            super::super::copies::copy(&store, &path, |_| Ok(())).map(|_| ())
+        };
+        let found = std::thread::scope(|scope| {
+            [scope.spawn(copy), scope.spawn(copy)].map(|one| one.join().unwrap())
+        });
+        let good = found.iter().filter(|one| one.is_ok()).count();
+        assert_eq!(good, 1, "{found:?}");
+        Store::open_import(&path).unwrap();
+    }
+}
