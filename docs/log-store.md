@@ -45,7 +45,7 @@ If the selected slot points to a damaged or truncated manifest, both normal open
 
 The slots alone cannot establish the older commit's relationship to a damaged newer manifest. Authenticate any historical view with its saved checkpoint and factors in the scoped engine before copying verified contents to a fresh destination. These views depend on the same file and disk. Keep a separate verified backup.
 
-The [interruption tests](../crates/scoped/src/store/log/tests.rs) stop a child writer at publication boundaries and also exercise a partially overwritten slot. They check process interruption and framing. They cannot establish power-loss behavior on a particular filesystem or device.
+The [interruption tests](../crates/scoped/src/store/log/tests.rs) stop a child writer at publication boundaries and also exercise a partially overwritten slot. On Linux and macOS, one test limits file growth in a separate child process. The test checks refusal of a first save, a partial append followed by an I/O error, visibility of the old commit and retry of the same draft. It restores the normal limit before each retry. These checks cannot establish power-loss behavior on a particular filesystem or device.
 
 ## Bytes on disk
 

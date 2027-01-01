@@ -338,6 +338,76 @@ fn interrupted_pointer_write_keeps_a_complete_predecessor_and_never_reuses_the_s
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn refused_file_growth_keeps_the_prior_commit_and_a_retryable_draft() -> Result<()> {
+    const CHILD: &str = "VAULT_LOG_GROWTH_TEST";
+    const TEST: &str =
+        "store::log::tests::refused_file_growth_keeps_the_prior_commit_and_a_retryable_draft";
+    if std::env::var_os(CHILD).is_none() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return Ok(());
+    }
+
+    let mut normal = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: only this single-test child changes its own signal disposition and soft file limit.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut normal), 0);
+        assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+    }
+    let path = Fixture::new()?;
+    let store = LogStore::open(&path.0)?;
+    let mut prior = None;
+    for payload in [b"first packet".as_slice(), b"second packet"] {
+        let id = put(&store, payload)?;
+        let append = if prior.is_some() {
+            path.read().len().next_multiple_of(FIRST_BYTE as usize / 2)
+        } else {
+            FIRST_BYTE as usize
+        };
+        let constrained = libc::rlimit {
+            rlim_cur: (append + 4).try_into().unwrap(),
+            ..normal
+        };
+        assert!(constrained.rlim_cur < normal.rlim_cur);
+        // SAFETY: both limits are initialized and the hard limit stays unchanged.
+        let set_limit = |value: &libc::rlimit| unsafe {
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, value), 0);
+        };
+        set_limit(&constrained);
+        let result = store.compare_exchange(GROUP, prior.as_deref(), &id);
+        set_limit(&normal);
+        assert_eq!(result, Err(IO));
+        let reopened = LogStore::open(&path.0)?;
+        assert_eq!(reopened.confirmed_head(GROUP)?, prior);
+        assert_eq!(reopened.get(&id), Err(IO));
+        assert_eq!(store.get(&id)?, payload);
+        if let Some(old) = prior.as_deref() {
+            assert_eq!(reopened.get(old)?, b"first packet");
+            assert_eq!(&path.read()[append..], &payload[..4]);
+            reopened.inspect()?;
+        } else {
+            assert!(!path.0.exists());
+        }
+        store.compare_exchange(GROUP, prior.as_deref(), &id)?;
+        let saved = LogStore::open(&path.0)?;
+        assert_eq!(saved.confirmed_head(GROUP)?.as_ref(), Some(&id));
+        assert_eq!(saved.get(&id)?, payload);
+        saved.inspect()?;
+        prior = Some(id);
+    }
+    Ok(())
+}
+
 #[test]
 fn damaged_staging_never_advances_the_head() -> Result<()> {
     let path = Fixture::new()?;
