@@ -4,11 +4,11 @@ use crate::contract::{Error, Hash, MAX_RECORDS, Place, Result, ensure, need};
 use crate::record::{
     self, Device, IdentityRecord, KitProof, Party, Purpose, Receipt, Signed, Target, identity_id,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 impl Reader<'_> {
     /// Checks the whole chain of an identity record and returns the record.
-    pub fn identity(&self, address: Hash) -> Result<Rc<Signed<IdentityRecord>>> {
+    pub fn identity(&self, address: Hash) -> Result<Arc<Signed<IdentityRecord>>> {
         if self.proven.borrow().contains(&address) {
             return self.identity_record(address);
         }
@@ -25,7 +25,7 @@ impl Reader<'_> {
     }
 
     /// The addresses from a record back to the first one, without the rules between them.
-    pub(super) fn identity_chain(&self, newest: Hash) -> Result<Vec<Hash>> {
+    pub(crate) fn identity_chain(&self, newest: Hash) -> Result<Vec<Hash>> {
         let mut chain = vec![newest];
         let mut next = self.identity_record(newest)?.body.previous;
         while let Some(address) = next {

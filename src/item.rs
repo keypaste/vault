@@ -3,7 +3,7 @@ use crate::contract::{
     Error, Hash, Id, MAX_EARLIER, MAX_ERASED, MAX_FILE, MAX_LIST, MAX_SUMMARY, MAX_TEXT, PIECE,
     Place, Result, SectionId, VaultId, VersionId, ensure, need,
 };
-use crate::crypto::{SecretBytes, SecretText, sha256};
+use crate::crypto::{SecretBytes, SecretText, random, sha256};
 use crate::tree::{
     CurrentRow, HistoryRow, ObjectKind, OpenNode, Pointer, SealNode, Version, read_id,
     read_version_id,
@@ -656,6 +656,59 @@ pub struct Item {
 }
 
 impl Item {
+    /// An item with a new ID and no content. A save gives it its version.
+    pub fn new(kind: ItemKind) -> Result<Self> {
+        let item = Id::new(random())?;
+        let version = VersionId::new([1; 24])?;
+        Ok(Self {
+            summary: Summary {
+                item,
+                version,
+                kind,
+                title: None,
+                sites: Vec::new(),
+                usernames: Vec::new(),
+                tags: Vec::new(),
+                folder: None,
+                fields: Vec::new(),
+                has_files: false,
+                created: None,
+                changed: None,
+                expires: None,
+                trashed: None,
+                position: None,
+                project: None,
+                other_ids: Vec::new(),
+                other: Vec::new(),
+            },
+            details: Details {
+                item,
+                version,
+                fields: Vec::new(),
+                files: Vec::new(),
+                notes: None,
+                former_names: Vec::new(),
+                app: None,
+                imported: Vec::new(),
+                previous_folder: None,
+                other: Vec::new(),
+            },
+        })
+    }
+
+    /// Names a new version. The summary then shows exactly the fields and files of the details.
+    pub(crate) fn set_version(&mut self, item: Id, version: VersionId) {
+        (self.summary.item, self.summary.version) = (item, version);
+        (self.details.item, self.details.version) = (item, version);
+        let fields = self.details.fields.iter().map(|field| FieldName {
+            id: field.id,
+            name: field.name.clone(),
+            kind: field.kind,
+        });
+        self.summary.fields = fields.collect();
+        self.summary.has_files = !self.details.files.is_empty();
+    }
+
     /// Reads the two objects of the version that a row names.
     pub fn decode(summary: &[u8], details: &[u8], item: &Id, version: &VersionId) -> Result<Self> {
         let size = summary.len();
@@ -729,6 +782,23 @@ pub struct Bookmark {
     pub section: SectionId,
     pub revision: u64,
     pub save: Hash,
+}
+
+impl Bookmark {
+    /// The values of the item that holds it.
+    pub(crate) fn values(&self) -> Vec<(u64, Imported)> {
+        let bytes = |hash: &Hash| Imported::Bytes(SecretBytes::new(hash.0.to_vec()));
+        vec![
+            (1, bytes(&self.vault)),
+            (2, bytes(&self.section)),
+            (3, Imported::Number(self.revision)),
+            (4, bytes(&self.save)),
+        ]
+    }
+
+    pub(crate) fn item(section: &SectionId) -> Result<Id> {
+        Id::new(bookmark_id(section))
+    }
 }
 
 /// The item ID of the bookmark of a section.

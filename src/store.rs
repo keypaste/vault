@@ -451,6 +451,21 @@ impl Store {
         })
     }
 
+    /// Damages or removes one stored block and returns what it was.
+    #[cfg(test)]
+    pub fn spoil(&self, address: Hash, data: Option<&[u8]>) -> Option<Vec<u8>> {
+        let good = self.read(|view| view.block(address)).ok();
+        let sql = match data {
+            Some(_) => "INSERT OR REPLACE INTO block VALUES (?1, ?2)",
+            None => "DELETE FROM block WHERE hash = ?1 AND ?2 = x''",
+        };
+        let data = data.unwrap_or(b"");
+        self.connection
+            .execute(sql, rusqlite::params![address.0, data])
+            .unwrap();
+        good
+    }
+
     pub fn close(self) -> Result<()> {
         self.connection.close().map_err(|(_, error)| in_file(error))
     }

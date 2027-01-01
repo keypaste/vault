@@ -5,7 +5,7 @@ use crate::item::History;
 use crate::record::Keyring;
 use crate::tree::{CurrentRow, HistoryRow, Path, Pointer, Version, changes};
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub enum Comparison {
     Follows(Losses),
@@ -66,8 +66,8 @@ fn rule(holds: bool, reason: &'static str) -> Checked<()> {
 /// An error says that damage or newer content prevents the comparison.
 pub fn compare(
     reader: &Reader<'_>,
-    base: &Rc<Head>,
-    save: &Rc<Head>,
+    base: &Arc<Head>,
+    save: &Arc<Head>,
     is_return: bool,
     ring: &Keyring,
 ) -> Result<Comparison> {
@@ -258,7 +258,7 @@ fn compare_versions(
 
 /// The save to show, after the comparison of every save since the retention point.
 pub struct Followed {
-    pub shown: Rc<Head>,
+    pub shown: Arc<Head>,
     /// Damage or newer content prevented at least one comparison.
     pub not_compared: Option<Error>,
     /// What the shown save and each compared one below it took away, by revision, newest first.

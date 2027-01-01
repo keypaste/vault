@@ -4,8 +4,9 @@ use crate::crypto::sha256;
 use crate::record::{self, IdentityRecord, OwnerRecord, Party, Receipt, Signed, SigningPublic};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
+mod audit;
 mod compare;
 mod content;
 mod file;
@@ -16,10 +17,15 @@ mod section;
 #[cfg(test)]
 mod tests;
 
+pub use audit::{Audit, Fault, Undone, audit, faults, undone};
 pub use compare::{Comparison, Followed, GivenUp, Losses, compare, follow};
 pub use content::{Contents, open_keys};
-pub use file::{LastSeen, OpenFile, OpenSection, Remembered, SectionPoint, Unlock, Warning};
+pub(crate) use file::Bookmarks;
+pub use file::{
+    LastSeen, OpenFile, OpenSection, Remembered, SectionPoint, Session, Unlock, Unlocked, Warning,
+};
 pub use identity::accepts_kit_proof;
+pub(crate) use keep::Visit;
 pub use keep::{Heads, KeepSet, keep_set, removable};
 pub use owner::{Owner, organization_keyring};
 pub use section::{Access, Addition, Head, Line, Member};
@@ -37,13 +43,13 @@ pub struct Reader<'a> {
     accepted: Cache<Owner>,
 }
 
-type Cache<T> = RefCell<BTreeMap<Hash, Rc<T>>>;
+type Cache<T> = RefCell<BTreeMap<Hash, Arc<T>>>;
 
-fn cached<T>(cache: &Cache<T>, address: Hash, read: impl FnOnce() -> Result<T>) -> Result<Rc<T>> {
+fn cached<T>(cache: &Cache<T>, address: Hash, read: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
     if let Some(found) = cache.borrow().get(&address) {
         return Ok(found.clone());
     }
-    let found = Rc::new(read().map_err(|error| error.at(Place::Block(address)))?);
+    let found = Arc::new(read().map_err(|error| error.at(Place::Block(address)))?);
     cache.borrow_mut().insert(address, found.clone());
     Ok(found)
 }
@@ -61,19 +67,19 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(crate) fn identity_record(&self, address: Hash) -> Result<Rc<Signed<IdentityRecord>>> {
+    pub(crate) fn identity_record(&self, address: Hash) -> Result<Arc<Signed<IdentityRecord>>> {
         cached(&self.identities, address, || {
             record::open(&self.source.block(address)?)
         })
     }
 
-    pub(crate) fn owner_record(&self, address: Hash) -> Result<Rc<Signed<OwnerRecord>>> {
+    pub(crate) fn owner_record(&self, address: Hash) -> Result<Arc<Signed<OwnerRecord>>> {
         cached(&self.owners, address, || {
             record::open(&self.source.block(address)?)
         })
     }
 
-    pub(crate) fn receipt(&self, address: Hash) -> Result<Rc<Receipt>> {
+    pub(crate) fn receipt(&self, address: Hash) -> Result<Arc<Receipt>> {
         cached(&self.receipts, address, || {
             Receipt::open(&self.source.block(address)?)
         })

@@ -2,7 +2,7 @@
 use super::super::*;
 use crate::contract::{HeadName, Id, SectionId, VaultId, VersionId};
 use crate::crypto::{Cost, Key, random, sha256};
-use crate::item::{Details, HistoryPage, Item, ItemKind, Summary};
+use crate::item::{HistoryPage, Item, ItemKind};
 use crate::record::*;
 use crate::testing::Memory;
 use crate::tree::{Content, CurrentRow, Edge, HistoryRow, ObjectKind, Top, Version, seal_top};
@@ -494,40 +494,10 @@ impl World {
 }
 
 pub fn note(item: Id, version: VersionId, title: &str) -> Item {
-    Item {
-        summary: Summary {
-            item,
-            version,
-            kind: ItemKind::Note,
-            title: Some(title.to_owned()),
-            sites: Vec::new(),
-            usernames: Vec::new(),
-            tags: Vec::new(),
-            folder: None,
-            fields: Vec::new(),
-            has_files: false,
-            created: None,
-            changed: None,
-            expires: None,
-            trashed: None,
-            position: None,
-            project: None,
-            other_ids: Vec::new(),
-            other: Vec::new(),
-        },
-        details: Details {
-            item,
-            version,
-            fields: Vec::new(),
-            files: Vec::new(),
-            notes: None,
-            former_names: Vec::new(),
-            app: None,
-            imported: Vec::new(),
-            previous_folder: None,
-            other: Vec::new(),
-        },
-    }
+    let mut note = Item::new(ItemKind::Note).unwrap();
+    note.set_version(item, version);
+    note.summary.title = Some(title.to_owned());
+    note
 }
 
 pub const PASSWORD: Factors<'static> = Factors {

@@ -200,7 +200,7 @@ fn owner(
     signer: &Keyring,
     record: &OwnerRecord,
     voters: &[&Person],
-) -> (Hash, Result<Rc<Owner>>) {
+) -> (Hash, Result<Arc<Owner>>) {
     let address = world.add_voted(signer, record, voters);
     let found = Reader::new(&world.memory).owner(vault.unwrap_or(address), address);
     (address, found)
@@ -445,7 +445,7 @@ fn a_list_holds_only_its_own_additions_and_shares_its_members() {
     let list = |revision| &line.at(revision).unwrap().access;
     assert_eq!(list(3).additions.len(), 1);
     let party = |revision| &list(revision).member(&ana.ring.id).unwrap().party;
-    assert!(std::rc::Rc::ptr_eq(party(2), party(3)));
+    assert!(Arc::ptr_eq(party(2), party(3)));
 }
 
 #[test]

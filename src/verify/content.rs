@@ -8,7 +8,7 @@ use crate::tree::{
     self, Content, CurrentRow, Edge, HistoryRow, Listing, ObjectKind, Pointer, Top, Version,
     lookup, open_object, walk,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Opens the holder's own copy of the section keys.
 pub fn open_keys(reader: &Reader<'_>, head: &Head, ring: &Keyring) -> Result<SectionKeys> {
@@ -31,14 +31,14 @@ pub fn open_keys(reader: &Reader<'_>, head: &Head, ring: &Keyring) -> Result<Sec
 /// The lists of one save. Nothing else is open yet.
 pub struct Contents<'a> {
     reader: &'a Reader<'a>,
-    pub head: Rc<Head>,
+    pub head: Arc<Head>,
     pub(super) current: Option<Edge>,
     /// `None` if the holder has no history key.
     pub(super) past: Option<Option<Edge>>,
 }
 
 impl<'a> Contents<'a> {
-    pub fn open(reader: &'a Reader<'a>, head: &Rc<Head>, ring: &Keyring) -> Result<Self> {
+    pub fn open(reader: &'a Reader<'a>, head: &Arc<Head>, ring: &Keyring) -> Result<Self> {
         let keys = open_keys(reader, head, ring)?;
         let save = &head.save;
         let top = |top, key, address: Hash| {
@@ -57,7 +57,17 @@ impl<'a> Contents<'a> {
         })
     }
 
-    pub(super) fn object(&self, kind: ObjectKind, pointer: &Pointer) -> Result<SecretBytes> {
+    /// The roots of the current list and the history.
+    pub(crate) fn roots(&self) -> (Option<Edge>, Option<Edge>) {
+        (self.current.clone(), self.past.clone().flatten())
+    }
+
+    /// How many items the list says it has, with deletions.
+    pub(crate) fn count(&self) -> u64 {
+        self.current.as_ref().map_or(0, |root| root.count.into())
+    }
+
+    pub(crate) fn object(&self, kind: ObjectKind, pointer: &Pointer) -> Result<SecretBytes> {
         let block = self.reader.source.block(pointer.address)?;
         open_object(&self.head.save.section, kind, &pointer.key, &block)
             .map_err(|error| error.at(Place::Block(pointer.address)))
@@ -113,7 +123,7 @@ impl<'a> Contents<'a> {
             .map_err(|error| error.at(Place::Block(file.file.address)))
     }
 
-    pub(super) fn piece(&self, pointer: &Pointer, length: u64) -> Result<SecretBytes> {
+    pub(crate) fn piece(&self, pointer: &Pointer, length: u64) -> Result<SecretBytes> {
         let piece = self.object(ObjectKind::Piece, pointer)?;
         need(piece.bytes().len() as u64 == length, "piece")
             .map_err(|error| error.at(Place::Block(pointer.address)))?;

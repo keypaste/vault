@@ -8,7 +8,7 @@ use crate::record::{
     identity_id, open_key_copy, voters,
 };
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// An owner record whose whole chain passed.
 #[derive(Debug)]
@@ -24,7 +24,7 @@ pub struct Owner {
     pub count: usize,
     pub receipt: Option<Hash>,
     /// The first record through this one or a later one.
-    chain: Rc<[Hash]>,
+    chain: Arc<[Hash]>,
     /// The place of this record in the chain.
     at: usize,
 }
@@ -57,7 +57,7 @@ impl Owner {
 
 impl Reader<'_> {
     /// Checks the whole chain of an owner record of this vault.
-    pub fn owner(&self, vault: VaultId, address: Hash) -> Result<Rc<Owner>> {
+    pub fn owner(&self, vault: VaultId, address: Hash) -> Result<Arc<Owner>> {
         if let Some(owner) = self.accepted.borrow().get(&address).cloned() {
             need(owner.vault == vault, "owner of another vault")?;
             return Ok(owner);
@@ -69,13 +69,13 @@ impl Reader<'_> {
             next = self.owner_record(address)?.body.previous;
         }
         chain.reverse();
-        let chain: Rc<[Hash]> = chain.into();
-        let (mut past, mut before) = (Past::default(), None::<Rc<Owner>>);
+        let chain: Arc<[Hash]> = chain.into();
+        let (mut past, mut before) = (Past::default(), None::<Arc<Owner>>);
         for (at, address) in chain.iter().enumerate() {
             let next = self
                 .next_owner(vault, before.as_deref(), &chain, at, &mut past)
                 .map_err(|error| error.at(Place::Block(*address)))?;
-            let next = Rc::new(next);
+            let next = Arc::new(next);
             self.accepted.borrow_mut().insert(*address, next.clone());
             before = Some(next);
         }
@@ -86,7 +86,7 @@ impl Reader<'_> {
         &self,
         vault: VaultId,
         before: Option<&Owner>,
-        chain: &Rc<[Hash]>,
+        chain: &Arc<[Hash]>,
         at: usize,
         past: &mut Past,
     ) -> Result<Owner> {
@@ -188,7 +188,7 @@ impl Reader<'_> {
         &self,
         address: Hash,
         known: &dyn Fn(&IdentityId) -> Option<Hash>,
-    ) -> Result<Rc<Party>> {
+    ) -> Result<Arc<Party>> {
         let record = self.identity(address)?;
         if let Some(earlier) = known(&record.body.id) {
             let continues = self.identity_continues(address, earlier)?;
@@ -246,7 +246,7 @@ impl Reader<'_> {
     }
 
     /// Receipts of the owners that were added after one owner record, oldest first.
-    pub(super) fn owner_receipts(&self, newest: &Owner, after: Hash) -> Result<Vec<Rc<Receipt>>> {
+    pub(super) fn owner_receipts(&self, newest: &Owner, after: Hash) -> Result<Vec<Arc<Receipt>>> {
         let mut receipts = Vec::new();
         for address in newest.chain().take_while(|address| *address != after) {
             if let Some(receipt) = self.owner_record(address)?.body.receipt {

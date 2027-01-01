@@ -1,17 +1,17 @@
 //! The chain of a section: who signed each save, with what right and in what order.
-use super::{Owner, Reader, proven, unused};
+use super::{Owner, Reader, SectionPoint, proven, unused};
 use crate::contract::{Error, Hash, IdentityId, Place, Result, SectionId, VaultId, ensure, need};
 use crate::record::{
     self, AccessList, Party, Purpose, Receipt, Role, Save, Signed, SigningPublic, Target,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A member with the keys of the identity record that the row names.
 #[derive(Clone, Debug)]
 pub struct Member {
     /// All lists that name the same record share it.
-    pub party: Rc<Party>,
+    pub party: Arc<Party>,
     pub identity_record: Hash,
     pub role: Role,
     pub history: bool,
@@ -32,7 +32,7 @@ impl Member {
 pub struct Access {
     pub address: Hash,
     pub list: AccessList,
-    pub owner: Rc<Owner>,
+    pub owner: Arc<Owner>,
     pub members: Vec<Member>,
     /// In home: the newest identity record that a list names.
     pub identity: Option<Hash>,
@@ -58,12 +58,20 @@ impl Access {
         self.owner.entity.id == *id || self.member(id).is_some()
     }
 
+    /// Who signed with a key that may write here.
+    fn signer_id(&self, key: &SigningPublic) -> IdentityId {
+        let members = self.members.iter().map(|member| &*member.party);
+        let mut people = members.chain(&self.owner.owners);
+        let signer = people.find(|party| party.signing == *key);
+        signer.unwrap_or(&self.owner.entity).id
+    }
+
     fn is_manager(&self, id: &IdentityId) -> bool {
         self.member(id)
             .is_some_and(|member| member.role == Role::Manager)
     }
 
-    fn is_writer(&self, key: &SigningPublic) -> bool {
+    pub(crate) fn is_writer(&self, key: &SigningPublic) -> bool {
         let writes = |member: &Member| member.party.signing == *key && member.role >= Role::Editor;
         self.owner.has_signer(key) || self.members.iter().any(writes)
     }
@@ -75,11 +83,11 @@ pub struct Head {
     pub address: Hash,
     pub save: Save,
     pub signer: SigningPublic,
-    pub access: Rc<Access>,
+    pub access: Arc<Access>,
     /// The last check by any owner, or zero.
     pub last_check: u64,
     /// For each current owner, the last check by that owner and the first save that names it.
-    owners: Rc<BTreeMap<IdentityId, OwnerMarks>>,
+    owners: Arc<BTreeMap<IdentityId, OwnerMarks>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +97,18 @@ struct OwnerMarks {
 }
 
 impl Head {
+    pub fn signer_id(&self) -> IdentityId {
+        self.access.signer_id(&self.signer)
+    }
+
+    pub fn point(&self) -> SectionPoint {
+        SectionPoint {
+            section: self.save.section,
+            revision: self.save.revision,
+            save: self.address,
+        }
+    }
+
     /// The first revision that is kept. Earlier ones can go.
     pub fn retention_point(&self) -> u64 {
         if !self.access.list.is_first_section {
@@ -107,7 +127,7 @@ impl Head {
 pub struct Line {
     pub vault: VaultId,
     pub section: SectionId,
-    saves: Vec<Rc<Head>>,
+    saves: Vec<Arc<Head>>,
     /// The proof key of each accepted invitation. None works twice.
     used: BTreeSet<SigningPublic>,
 }
@@ -122,8 +142,8 @@ impl Line {
         }
     }
 
-    fn push(&mut self, head: Rc<Head>) {
-        let is_new = |last: &Rc<Head>| last.access.address != head.access.address;
+    fn push(&mut self, head: Arc<Head>) {
+        let is_new = |last: &Arc<Head>| last.access.address != head.access.address;
         if self.saves.last().is_none_or(is_new) {
             let additions = head.access.additions.iter();
             self.used.extend(additions.map(|added| added.proof_key));
@@ -141,21 +161,21 @@ impl Line {
             .flat_map(|head| &head.access.additions)
     }
 
-    pub fn head(&self) -> Result<&Rc<Head>> {
+    pub fn head(&self) -> Result<&Arc<Head>> {
         self.saves.last().ok_or(Error::Missing)
     }
 
-    pub fn saves(&self) -> &[Rc<Head>] {
+    pub fn saves(&self) -> &[Arc<Head>] {
         &self.saves
     }
 
-    pub fn at(&self, revision: u64) -> Option<&Rc<Head>> {
+    pub fn at(&self, revision: u64) -> Option<&Arc<Head>> {
         let index = usize::try_from(revision.checked_sub(1)?).ok()?;
         self.saves.get(index)
     }
 
     /// What a save is compared with: the save before it, or the one that it goes back to.
-    pub fn base(&self, save: &Head) -> Option<(&Rc<Head>, bool)> {
+    pub fn base(&self, save: &Head) -> Option<(&Arc<Head>, bool)> {
         let before = self.at(save.save.revision.checked_sub(1)?)?;
         if save.access.address == before.access.address {
             return Some((before, false));
@@ -258,12 +278,12 @@ impl Reader<'_> {
     }
 
     /// Checks signature, rights and order of the save after this line. No key is necessary.
-    fn next_save(&self, line: &Line, address: Hash) -> Result<Rc<Head>> {
+    fn next_save(&self, line: &Line, address: Hash) -> Result<Arc<Head>> {
         let place = Place::Block(address);
         let signed =
             record::open::<Save>(&self.source.block(address)?).map_err(|error| error.at(place))?;
         self.check_save(line, address, signed)
-            .map(Rc::new)
+            .map(Arc::new)
             .map_err(|error| error.at(place))
     }
 
@@ -288,7 +308,7 @@ impl Reader<'_> {
                 let is_first_list = before.is_some() || save.list == line.section;
                 need(is_first_list, "second first list")?;
                 let access = self.access(line, save.list, &signer);
-                Rc::new(access.map_err(|error| error.at(Place::Block(save.list)))?)
+                Arc::new(access.map_err(|error| error.at(Place::Block(save.list)))?)
             }
         };
         let owners = owner_marks(&access.owner, before, save.revision);
@@ -549,12 +569,12 @@ fn check_return(line: &Line, next: &Access, before: &Head, source: Hash) -> Resu
         "first section without an owner",
     )?;
     let first = before.retention_point();
-    let is_kept = |save: &Rc<Head>| save.address == source && save.save.revision >= first;
+    let is_kept = |save: &Arc<Head>| save.address == source && save.save.revision >= first;
     need(line.saves.iter().any(is_kept), "not a kept save")
 }
 
 /// A check changes nothing, and an individual owner of this save signs it.
-fn check_by_owner(head: &mut Head, before: Option<&Rc<Head>>) -> Result<()> {
+fn check_by_owner(head: &mut Head, before: Option<&Arc<Head>>) -> Result<()> {
     let owner = head
         .access
         .owner
@@ -569,7 +589,7 @@ fn check_by_owner(head: &mut Head, before: Option<&Rc<Head>>) -> Result<()> {
     need(same, "a check changes nothing")?;
     let id = owner.map(|owner| owner.id);
     head.last_check = head.save.revision;
-    let marks = Rc::make_mut(&mut head.owners);
+    let marks = Arc::make_mut(&mut head.owners);
     if let Some(marks) = id.and_then(|id| marks.get_mut(&id)) {
         marks.last_check = Some(head.last_check);
     }
@@ -578,9 +598,9 @@ fn check_by_owner(head: &mut Head, before: Option<&Rc<Head>>) -> Result<()> {
 
 fn owner_marks(
     owner: &Owner,
-    before: Option<&Rc<Head>>,
+    before: Option<&Arc<Head>>,
     revision: u64,
-) -> Rc<BTreeMap<IdentityId, OwnerMarks>> {
+) -> Arc<BTreeMap<IdentityId, OwnerMarks>> {
     if let Some(before) = before.filter(|before| before.access.owner.address == owner.address) {
         return before.owners.clone();
     }
@@ -590,7 +610,7 @@ fn owner_marks(
     };
     let marks = |id| before.and_then(|before| before.owners.get(id)).copied();
     let owners = owner.owners.iter();
-    Rc::new(
+    Arc::new(
         owners
             .map(|owner| (owner.id, marks(&owner.id).unwrap_or(new)))
             .collect(),

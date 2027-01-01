@@ -1,13 +1,15 @@
 //! What a file must keep, and what cleanup can remove.
 use super::{Access, Contents, Head, Line, Reader};
-use crate::contract::{Error, Hash, HeadName, Id, Place, Result, SectionId, VaultId, ensure};
+use crate::contract::{
+    Error, Hash, HeadName, Id, Place, Result, SectionId, VaultId, VersionId, ensure,
+};
 use crate::crypto::sha256;
 use crate::item::{FileName, History};
 use crate::record::{AccessList, Keyring, Target, open};
 use crate::tree::{CurrentRow, HistoryRow, ObjectKind, Pointer, Version, walk};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The heads of a file.
 pub type Heads = BTreeMap<HeadName, Vec<u8>>;
@@ -55,7 +57,7 @@ pub fn keep_set(reader: &Reader<'_>, heads: &Heads, rings: &[Keyring]) -> Result
                 let accepted = reader.save_chain(address(accepted)?)?;
                 let (line, rings) = reader.held_line(*section, save, rings)?;
                 // Joining needs the save on which the draft started.
-                let started = |head: &&Rc<Head>| accepted.contains(&head.address);
+                let started = |head: &&Arc<Head>| accepted.contains(&head.address);
                 let first = line.saves().iter().rev().find(started);
                 reader.line_blocks(&line, &rings, first.map_or(1, |head| head.save.revision))
             }),
@@ -228,7 +230,7 @@ impl Reader<'_> {
 
 /// Opens everything of some saves, each version and piece once.
 #[derive(Default)]
-struct Visit {
+pub(crate) struct Visit {
     /// Addresses that the content names, also of blocks that do not open.
     named: RefCell<BTreeSet<Hash>>,
     opened: RefCell<BTreeSet<Hash>>,
@@ -251,6 +253,35 @@ impl Visit {
 
     /// Requires every part, also each older value, because its damage can hide a file.
     fn everything(&mut self, contents: &Contents<'_>) -> Result<()> {
+        self.each(contents, &mut |_, _, _, error| Err(error))
+    }
+
+    /// As `everything`, but notes each value that does not open unless the newest save shows it.
+    pub(super) fn owned(
+        &mut self,
+        contents: &Contents<'_>,
+        is_newest: bool,
+        lost: &mut BTreeSet<(Id, VersionId)>,
+    ) -> Result<()> {
+        self.each(contents, &mut |item, version, is_current, error| {
+            let may_go = !(is_newest && is_current);
+            match error {
+                Error::NeedsNewerApp | Error::Storage => Err(error),
+                _ if may_go => {
+                    lost.insert((*item, version.id));
+                    Ok(())
+                }
+                _ => Err(error),
+            }
+        })
+    }
+
+    /// Opens each list, history and version. `fault` decides about a version that does not open.
+    pub(crate) fn each(
+        &mut self,
+        contents: &Contents<'_>,
+        fault: &mut dyn FnMut(&Id, &Version, bool, Error) -> Result<()>,
+    ) -> Result<()> {
         let open = |kind, pointer: &Pointer| self.open(contents, kind, pointer);
         let rows = walk::<CurrentRow>(&contents.current, &open).whole()?;
         let rows: BTreeMap<Id, CurrentRow> = rows.into_iter().map(|row| (row.item, row)).collect();
@@ -265,13 +296,13 @@ impl Visit {
                     .map(|version| (row.item, version)),
             );
         }
-        for (item, version) in &earlier {
-            self.version(contents, item, version)?;
-        }
-        for (item, row) in &rows {
-            for version in &row.versions {
-                self.version(contents, item, version)?;
-            }
+        let current = rows.iter();
+        let current =
+            current.flat_map(|(item, row)| row.versions.iter().map(move |one| (item, one)));
+        let all = earlier.iter().map(|(item, version)| (item, version, false));
+        for (item, version, is_current) in all.chain(current.map(|(a, b)| (a, b, true))) {
+            self.version(contents, item, version)
+                .or_else(|error| fault(item, version, is_current, error))?;
         }
         Ok(())
     }
@@ -297,7 +328,12 @@ impl Visit {
         }
     }
 
-    fn version(&mut self, contents: &Contents<'_>, item: &Id, version: &Version) -> Result<()> {
+    pub(crate) fn version(
+        &mut self,
+        contents: &Contents<'_>,
+        item: &Id,
+        version: &Version,
+    ) -> Result<()> {
         let Some(content) = &version.content else {
             return Ok(());
         };

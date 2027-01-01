@@ -111,12 +111,12 @@ impl File {
     }
 
     /// Opens the file and looks at it.
-    fn open<T>(&self, last_seen: LastSeen<'_>, look: impl FnOnce(&OpenFile<'_>) -> T) -> Result<T> {
+    fn open<T>(&self, last_seen: LastSeen<'_>, look: impl FnOnce(&Unlocked<'_>) -> T) -> Result<T> {
         let reader = Reader::new(&self.world.memory);
         OpenFile::open(&reader, last_seen, Unlock::Factors(PASSWORD)).map(|file| look(&file))
     }
 
-    fn first<T>(&self, look: impl FnOnce(&OpenFile<'_>) -> T) -> Result<T> {
+    fn first<T>(&self, look: impl FnOnce(&Unlocked<'_>) -> T) -> Result<T> {
         self.open(LastSeen::FirstUse, look)
     }
 

@@ -11,7 +11,8 @@ use crate::record::{
 use crate::tree::Version;
 use crate::wire::{Factors, LEAST_WRAP, UnlockBox, array, decode, encode, hash, list, write_list};
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// What opens the keyring.
 pub enum Unlock<'a> {
@@ -129,20 +130,85 @@ impl OpenSection<'_> {
     }
 }
 
-/// An unlocked file. Home is open, and every other section is still closed.
+/// What stays of an unlocked file between two reads, with its keyring.
+#[derive(Clone)]
+pub struct Session {
+    pub(crate) address: Hash,
+    pub identity: Arc<Signed<IdentityRecord>>,
+    pub keyring: Keyring,
+    pub(crate) owners: BTreeMap<VaultId, Hash>,
+    pub(crate) points: BTreeMap<SectionId, SectionPoint>,
+    pub(crate) bookmarks: Bookmarks,
+}
+
+impl Session {
+    /// The session of an identity whose first record is not stored yet.
+    pub(crate) fn first(ring: &Keyring, record: IdentityRecord, owner: Hash) -> Self {
+        Self {
+            address: owner,
+            keyring: ring.clone(),
+            owners: BTreeMap::from([(record.home.vault, owner)]),
+            points: BTreeMap::new(),
+            bookmarks: Bookmarks::default(),
+            identity: Arc::new(Signed {
+                signer: record.signing,
+                body: record,
+            }),
+        }
+    }
+
+    pub(crate) fn home(&self) -> Home {
+        self.identity.body.home
+    }
+
+    /// What the caller must keep outside the file.
+    pub(crate) fn remembered(&self) -> Remembered {
+        Remembered {
+            identity_record: self.address,
+            owners: self.owners.iter().map(|(a, b)| (*a, *b)).collect(),
+            sections: self.points.values().copied().collect(),
+        }
+    }
+
+    /// Notes what passed. What the earlier value knows better stays.
+    pub(crate) fn note(&mut self, point: SectionPoint) {
+        let seen = self.points.entry(point.section).or_insert(point);
+        // The earlier value can name a save that only a newer app understands.
+        if seen.revision < point.revision {
+            *seen = point;
+        }
+    }
+}
+
+/// An unlocked file in one state. Each section opens only on request.
 pub struct OpenFile<'a> {
     reader: &'a Reader<'a>,
-    address: Hash,
-    pub identity: Rc<Signed<IdentityRecord>>,
-    pub keyring: Keyring,
+    session: Arc<Session>,
+}
+
+/// What the first look at a file gives.
+pub struct Unlocked<'a> {
+    pub file: OpenFile<'a>,
     pub home: OpenSection<'a>,
     /// Why this way in is closed, if it is.
     pub unlock_box: Result<()>,
     pub recovery_box: Result<()>,
-    owners: BTreeMap<VaultId, Hash>,
-    points: BTreeMap<SectionId, SectionPoint>,
-    bookmarks: BTreeMap<SectionId, Vec<Bookmark>>,
-    given_up: BTreeSet<Id>,
+}
+
+impl Deref for OpenFile<'_> {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl<'a> Deref for Unlocked<'a> {
+    type Target = OpenFile<'a>;
+
+    fn deref(&self) -> &OpenFile<'a> {
+        &self.file
+    }
 }
 
 impl<'a> OpenFile<'a> {
@@ -150,7 +216,28 @@ impl<'a> OpenFile<'a> {
         reader: &'a Reader<'a>,
         last_seen: LastSeen<'_>,
         unlock: Unlock<'_>,
-    ) -> Result<Self> {
+    ) -> Result<Unlocked<'a>> {
+        Self::open_with(reader, last_seen, |identity| {
+            unlock_keyring(reader, identity, unlock)
+        })
+    }
+
+    /// As `open`, for a caller that has unlocked another copy of this file.
+    pub(crate) fn with_keyring(
+        reader: &'a Reader<'a>,
+        last_seen: &Remembered,
+        keyring: Keyring,
+    ) -> Result<Unlocked<'a>> {
+        Self::open_with(reader, LastSeen::Known(last_seen), |identity| {
+            identity.check_keyring(&keyring).map(|()| keyring)
+        })
+    }
+
+    fn open_with(
+        reader: &'a Reader<'a>,
+        last_seen: LastSeen<'_>,
+        keyring: impl FnOnce(&IdentityRecord) -> Result<Keyring>,
+    ) -> Result<Unlocked<'a>> {
         let address = head(reader, HeadName::Identity)?;
         let identity = reader
             .identity(address)
@@ -167,21 +254,23 @@ impl<'a> OpenFile<'a> {
                 )
             }
         };
-        let keyring = unlock_keyring(reader, &identity.body, unlock)?;
-        let mut file = Self {
+        let keyring = keyring(&identity.body)?;
+        let (unlock_box, recovery_box) = (
+            unlock_box(reader, &identity.body),
+            recovery_box(reader, &identity.body),
+        );
+        let mut file = Self::resume(
             reader,
-            address,
-            keyring,
-            home: OpenSection::refused(Error::Missing),
-            unlock_box: unlock_box(reader, &identity.body),
-            recovery_box: recovery_box(reader, &identity.body),
-            identity,
-            owners,
-            points,
-            bookmarks: BTreeMap::new(),
-            given_up: BTreeSet::new(),
-        };
-        let home = file.home_place();
+            Arc::new(Session {
+                address,
+                identity,
+                keyring,
+                owners,
+                points,
+                bookmarks: Bookmarks::default(),
+            }),
+        );
+        let home = file.home();
         let owner = file.owner(home.vault)?;
         let same_keys = owner.entity == file.identity.body.party();
         need(
@@ -189,24 +278,33 @@ impl<'a> OpenFile<'a> {
             "vault keys differ from identity keys",
         )
         .map_err(|error| error.at(Place::Block(owner.address)))?;
-        file.home = file.section(home.section);
-        if let Ok(contents) = &file.home.contents {
+        let mut home = file.section(home.section);
+        if let Ok(contents) = &home.contents {
             let found = Bookmarks::of(contents);
-            file.bookmarks = found.by_section;
-            file.given_up = found.deleted;
             if found.is_incomplete {
-                file.home.warnings.push(Warning::SectionsCanBeMissing);
+                home.warnings.push(Warning::SectionsCanBeMissing);
             }
+            Arc::make_mut(&mut file.session).bookmarks = found;
         }
-        Ok(file)
+        Ok(Unlocked {
+            file,
+            home,
+            unlock_box,
+            recovery_box,
+        })
     }
 
-    fn home_place(&self) -> Home {
-        self.identity.body.home
+    /// The same file again, in the state that the reader gives.
+    pub fn resume(reader: &'a Reader<'a>, session: Arc<Session>) -> Self {
+        Self { reader, session }
+    }
+
+    pub fn session(&self) -> Arc<Session> {
+        self.session.clone()
     }
 
     /// The newest owner record of a vault. It must continue the one that was seen last.
-    fn owner(&self, vault: VaultId) -> Result<Rc<Owner>> {
+    pub(crate) fn owner(&self, vault: VaultId) -> Result<Arc<Owner>> {
         let newest = head(self.reader, HeadName::Owner(vault))?;
         let owner = self
             .reader
@@ -227,13 +325,13 @@ impl<'a> OpenFile<'a> {
         let seen = self.points.keys().copied();
         let seen = seen.filter(|section| !self.is_given_up(section));
         let mut sections: BTreeSet<_> = seen.chain(stored).collect();
-        sections.extend(self.bookmarks.keys());
-        sections.remove(&self.home_place().section);
+        sections.extend(self.bookmarks.by_section.keys());
+        sections.remove(&self.home().section);
         sections
     }
 
     fn is_given_up(&self, section: &SectionId) -> bool {
-        Id::new(bookmark_id(section)).is_ok_and(|item| self.given_up.contains(&item))
+        Id::new(bookmark_id(section)).is_ok_and(|item| self.bookmarks.deleted.contains(&item))
     }
 
     /// Opens one section. No other section is read, except the first one of its organization.
@@ -253,14 +351,14 @@ impl<'a> OpenFile<'a> {
     }
 
     /// Checks the signed saves, and the points that are remembered or bookmarked.
-    fn signed_line(&self, section: SectionId) -> Result<(Line, Vec<Warning>)> {
+    pub(crate) fn signed_line(&self, section: SectionId) -> Result<(Line, Vec<Warning>)> {
         let newest = head(self.reader, HeadName::Section(section))?;
         self.line_to(section, newest)
             .map_err(|error| error.at(Place::Block(newest)))
     }
 
     fn line_to(&self, section: SectionId, newest: Hash) -> Result<(Line, Vec<Warning>)> {
-        let home = self.home_place();
+        let home = self.home();
         let is_home = home.section == section;
         let vault = if is_home {
             home.vault
@@ -296,7 +394,7 @@ impl<'a> OpenFile<'a> {
         if is_home {
             return Ok((line, warnings));
         }
-        let bookmarks = self.bookmarks.get(&section);
+        let bookmarks = self.bookmarks.by_section.get(&section);
         let own = known.access.names(&self.keyring.id);
         need(own || bookmarks.is_none(), "bookmark of another identity")?;
         let directory = if own {
@@ -323,7 +421,7 @@ impl<'a> OpenFile<'a> {
         losses: &mut Vec<(u64, Losses)>,
     ) -> Result<Contents<'a>> {
         let head = line.head()?;
-        let is_home = self.home_place().section == line.section;
+        let is_home = self.home().section == line.section;
         let is_alone = head.access.members.is_empty();
         need(!is_home || is_alone, "home has members")
             .map_err(|error| error.at(Place::Block(head.access.address)))?;
@@ -339,6 +437,11 @@ impl<'a> OpenFile<'a> {
             warnings.push(Warning::CannotBeCompared);
         }
         Ok(contents)
+    }
+
+    /// Opens the lists of a save that passed.
+    pub(crate) fn contents_of(&self, head: &Arc<Head>) -> Result<Contents<'a>> {
+        Contents::open(self.reader, head, &self.holder(head)?)
     }
 
     /// The keyring that opens a section. An individual owner also holds the organization's, which
@@ -359,10 +462,12 @@ impl<'a> OpenFile<'a> {
 
     /// What the first section of an organization says about another of its sections.
     fn organization_bookmarks(&self, vault: VaultId, section: SectionId) -> Vec<Bookmark> {
-        let first =
-            self.bookmarks.values().flatten().find(|bookmark| {
-                bookmark.vault == vault && self.is_first_section(bookmark.section)
-            });
+        let first = self
+            .bookmarks
+            .by_section
+            .values()
+            .flatten()
+            .find(|bookmark| bookmark.vault == vault && self.is_first_section(bookmark.section));
         let Some(contents) = first.and_then(|first| self.section(first.section).contents.ok())
         else {
             return Vec::new();
@@ -389,56 +494,46 @@ impl<'a> OpenFile<'a> {
     /// Only what passed replaces an earlier value. What is refused, damaged or missing keeps it,
     /// so the next opening finds the same fault. A section that home gave up is left out.
     pub fn remember(&self, heads: impl IntoIterator<Item = HeadName>) -> Result<Remembered> {
-        let (mut owners, mut points) = (self.owners.clone(), self.points.clone());
-        points.retain(|section, _| !self.is_given_up(section));
+        let mut session = Session::clone(&self.session);
+        session
+            .points
+            .retain(|section, _| !self.is_given_up(section));
         for name in heads {
             let passed = match name {
                 HeadName::Owner(vault) => self.owner(vault).map(|owner| {
-                    owners.insert(vault, owner.address);
+                    session.owners.insert(vault, owner.address);
                 }),
-                HeadName::Section(section) => self.accepted_point(section).map(|point| {
-                    let seen = points.entry(section).or_insert(point);
-                    // The earlier value can name a save that only a newer app understands.
-                    if seen.revision < point.revision {
-                        *seen = point;
-                    }
-                }),
+                HeadName::Section(section) => self
+                    .accepted_point(section)
+                    .map(|point| session.note(point)),
                 _ => Ok(()),
             };
             if passed == Err(Error::Storage) {
                 return Err(Error::Storage);
             }
         }
-        Ok(Remembered {
-            identity_record: self.address,
-            owners: owners.into_iter().collect(),
-            sections: points.into_values().collect(),
-        })
+        Ok(session.remembered())
     }
 
     fn accepted_point(&self, section: SectionId) -> Result<SectionPoint> {
         let (line, _) = self.signed_line(section)?;
-        let head = line.head()?;
-        Ok(SectionPoint {
-            section,
-            revision: head.save.revision,
-            save: head.address,
-        })
+        Ok(line.head()?.point())
     }
 }
 
 /// The bookmarks in home.
-#[derive(Default)]
-struct Bookmarks {
-    by_section: BTreeMap<SectionId, Vec<Bookmark>>,
+#[derive(Clone, Default)]
+pub(crate) struct Bookmarks {
+    pub by_section: BTreeMap<SectionId, Vec<Bookmark>>,
     /// Items whose current versions are all deletions.
-    deleted: BTreeSet<Id>,
-    is_incomplete: bool,
+    pub deleted: BTreeSet<Id>,
+    /// Damage in home can hide a bookmark.
+    pub is_incomplete: bool,
 }
 
 impl Bookmarks {
     /// Opens each summary, and the details of each bookmark.
-    fn of(home: &Contents<'_>) -> Self {
+    pub fn of(home: &Contents<'_>) -> Self {
         let rows = home.rows();
         let mut found = Self {
             is_incomplete: !rows.faults.is_empty(),
