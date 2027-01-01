@@ -1,4 +1,4 @@
-//! Run through sync/server/check/offline.mjs. Each phase starts a fresh Rust process.
+//! Needs a compatible service. Each phase starts a fresh Rust process.
 #![forbid(unsafe_code)]
 #[path = "offline/fixture.rs"]
 mod fixture;
@@ -301,6 +301,6 @@ fn main() -> Result<()> {
         Some("sibling") => sibling(&host.unlock()?),
         Some("rotate") => rotate(&host.unlock()?),
         Some("settle") => settle_rotation(&host.unlock()?),
-        _ => Err("run through sync/server/check/offline.mjs"),
+        _ => Err("needs a compatible service"),
     }
 }

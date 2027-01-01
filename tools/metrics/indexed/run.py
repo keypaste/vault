@@ -196,7 +196,7 @@ def run_case(args, fields):
                              after=after, phases=phases, checked=checked)
                         yield
             if args.sync_worker and fields in args.sync_fields:
-                controller = Path(__file__).resolve().parents[3] / "sync/server/check/scale.mjs"
+                controller = args.sync_controller
                 subprocess.run(["node", controller, args.sync_worker, str(fields), str(args.samples),
                                 str(fixture)], cwd=seed, check=True)
     for prior, phases in results.items():
@@ -222,8 +222,11 @@ def main():
     parser.add_argument("--interleave", type=int, metavar="SEED",
                         help="alternate local sizes in reproducibly shuffled rounds before sync")
     parser.add_argument("--sync-fields", type=numbers, help="optional subset of field counts for sync")
-    parser.add_argument("--sync-worker", type=Path, help="also measure signed sync against disposable PostgreSQL")
+    parser.add_argument("--sync-worker", type=Path, help="also measure signed sync with --sync-controller")
+    parser.add_argument("--sync-controller", type=Path, help="script that runs a compatible service")
     args = parser.parse_args()
+    if args.sync_worker and not args.sync_controller:
+        parser.error("--sync-worker needs --sync-controller")
     if not all(1 <= n <= 10_000_000 for n in args.fields) or len(set(args.fields)) != len(args.fields):
         parser.error("fields must be distinct counts between 1 and 10000000")
     if not 1 <= args.density <= 256 or (args.target_fields is not None and not 1 <= args.target_fields <= 256):

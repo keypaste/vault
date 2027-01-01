@@ -1,4 +1,4 @@
-//! Run only through sync/server/check/lifecycle.mjs. Each phase is a fresh synthetic client process.
+//! Needs a compatible service. Each phase is a fresh synthetic client process.
 #![forbid(unsafe_code)]
 #[path = "lifecycle/fixture.rs"]
 mod fixture;
@@ -210,7 +210,7 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("original") => original(&Host::start()?)?,
         Some("recover") => recover::replace(&Host::start()?)?,
-        _ => return Err("run through sync/server/check/lifecycle.mjs"),
+        _ => return Err("needs a compatible service"),
     }
     step("done")
 }

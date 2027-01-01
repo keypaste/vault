@@ -33,7 +33,7 @@ flowchart TD
 - Rust applications import [`vault`](../src/lib.rs). The default API exposes v1. The `scoped` feature adds the group API. Existing imports, including `vault::recovery` and `vault::scoped`, stay at this entry point.
 - The [native boundary](../bindings/c/src/lib.rs) checks buffers and maps errors. [Handle state](../bindings/c/src/state.rs) owns the open group. Building the native library requires only the scoped engine and shared primitives from this workspace.
 - The v1 and scoped crates use [shared primitives](../crates/base/src/lib.rs) for bounded serialization, transient buffers, password-based encryption, staging and platform operations. Each owns its file headers, validation and publication rules. Neither imports the other.
-- The [optional sync client](../sync/README.md) lives in its own Cargo workspace. It calls Vault and the shared primitives. Local engine users need no HTTP, account or database code. A service can implement the [request protocol](../sync/server/wire.md) without linking the engine.
+- The [optional sync client](../sync/README.md) lives in its own Cargo workspace. It calls Vault and the shared primitives. Local engine users need no HTTP, account or database code. A service can implement the request protocol without linking the engine.
 
 ## Where a format change belongs
 
