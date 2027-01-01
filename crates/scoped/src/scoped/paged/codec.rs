@@ -18,7 +18,9 @@ fn size(write: &impl Fn(&mut Encoder<'_>) -> Encoded<()>) -> Result<usize> {
     e.finish().map_err(|_| INVALID)
 }
 
-pub(in crate::scoped) fn encode(write: impl Fn(&mut Encoder<'_>) -> Encoded<()>) -> Result<Zeroizing<Vec<u8>>> {
+pub(in crate::scoped) fn encode(
+    write: impl Fn(&mut Encoder<'_>) -> Encoded<()>,
+) -> Result<Zeroizing<Vec<u8>>> {
     encode_sized(size(&write)?, write)
 }
 

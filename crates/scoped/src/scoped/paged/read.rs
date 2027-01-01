@@ -170,6 +170,16 @@ impl Entry {
         &self,
         key: &GroupKey,
         store: &dyn Store,
+        collect: impl FnMut(Ticket, u16),
+    ) -> Result<()> {
+        self.visit_prior_from(key, store, None, collect)
+    }
+
+    fn visit_prior_from(
+        &self,
+        key: &GroupKey,
+        store: &dyn Store,
+        accepted: Option<(&Entry, &dyn Store)>,
         mut collect: impl FnMut(Ticket, u16),
     ) -> Result<()> {
         if self.prior.count == 0 {
@@ -182,7 +192,18 @@ impl Entry {
         }
         let mut reader = BlockReader::new(key);
         for ordinal in 0..self.prior.blocks.len() {
-            let plain = reader.history(self, store, ordinal)?;
+            // An unchanged address at the same ordinal can be authenticated from the trusted base.
+            let source = match accepted {
+                Some((old, source))
+                    if old.current.id() == self.current.id()
+                        && old.prior.profile == self.prior.profile
+                        && old.prior.blocks.get(ordinal) == Some(&self.prior.blocks[ordinal]) =>
+                {
+                    source
+                }
+                _ => store,
+            };
+            let plain = reader.history(self, source, ordinal)?;
             let count = (self.prior.count - ordinal * BLOCK).min(BLOCK);
             codec::visit_history(
                 self.prior.profile,
@@ -223,12 +244,21 @@ impl Entry {
         key: &GroupKey,
         store: &dyn Store,
     ) -> Result<Cow<'a, Self>> {
+        self.expanded_from(key, store, None)
+    }
+
+    pub(in crate::scoped) fn expanded_from<'a>(
+        &'a self,
+        key: &GroupKey,
+        store: &dyn Store,
+        accepted: Option<(&Entry, &dyn Store)>,
+    ) -> Result<Cow<'a, Self>> {
         if self.prior.count == 0 {
             return Ok(Cow::Borrowed(self));
         }
         let mut history = Vec::with_capacity(self.past_len());
         let mut depths = Vec::with_capacity(self.slots());
-        self.visit_prior(key, store, |ticket, depth| {
+        self.visit_prior_from(key, store, accepted, |ticket, depth| {
             history.push(ticket);
             depths.push(depth);
         })?;

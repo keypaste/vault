@@ -92,7 +92,11 @@ impl IndexedGroup {
             &self.tree(&prior_view),
             root.tree,
             |prior, row| {
-                let current = row.expanded(&self.key, &view)?;
+                let current = row.expanded_from(
+                    &self.key,
+                    &view,
+                    prior.as_ref().map(|old| (old, &prior_view as &dyn Store)),
+                )?;
                 let previous = if let Some(prior) = prior {
                     let original = prior.expanded(&self.key, &prior_view)?;
                     let next = std::slice::from_ref(current.as_ref());

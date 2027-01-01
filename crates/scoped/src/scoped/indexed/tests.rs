@@ -570,3 +570,47 @@ fn unpublished_packets_do_not_mask_a_missing_saved_value() -> Result<()> {
     assert_eq!(group.check_all(&missing, |_| {})?.issues, 1);
     Ok(())
 }
+#[test]
+fn a_receiving_device_uses_its_accepted_complete_history_blocks() -> Result<()> {
+    let (key, writers, signer) = keys()?;
+    let remote = Memory::default();
+    let local = Memory::default();
+    let mut group = IndexedGroup::new(key.clone(), writers.clone());
+    let mut row = Record::new(Search::new("Changed after a complete history block"))?;
+    let field = row.add_field("n", b"first")?;
+    let id = row.id();
+    let first = group.put(&remote, &signer, &row)?;
+    for n in 1..=crate::scoped::paged::BLOCK {
+        let mut row = group.read(&remote, id)?;
+        row.set_value(field, &[n as u8])?;
+        group.put(&remote, &signer, &row)?;
+    }
+    let base = group.save(&remote, &signer)?;
+    group.copy_verified(&remote, &local)?;
+    let inherited = group.record(&remote, id)?.rows[0].prior.blocks[0].hex();
+    let mut row = group.read(&remote, id)?;
+    row.set_value(field, b"next")?;
+    group.put(&remote, &signer, &row)?;
+    let next = group.save(&remote, &signer)?;
+    remote.reads.borrow_mut().clear();
+    local.reads.borrow_mut().clear();
+    group.stage_to(&remote, &local, Some((&local, base)))?;
+    assert!(!remote.reads.borrow().contains(&inherited));
+    assert!(local.reads.borrow().contains(&inherited));
+    local.compare_exchange(
+        &group.scope().group.hex(),
+        Some(&base.address()),
+        &next.address(),
+    )?;
+    let installed = IndexedGroup::open(&local, key, writers, next)?;
+    assert_eq!(
+        installed.read_version(&local, id, first)?.value(field)?,
+        b"first"
+    );
+    assert_eq!(installed.read(&local, id)?.value(field)?, b"next");
+    let bytes = local.objects.borrow_mut().remove(&inherited).ok_or(IO)?;
+    assert!(group.check_change(&remote, Some((&local, base))).is_err());
+    local.put(&inherited, &bytes)?;
+    assert_eq!(installed.check_all(&local, |_| {})?.issues, 0);
+    Ok(())
+}
