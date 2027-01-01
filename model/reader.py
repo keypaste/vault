@@ -225,6 +225,13 @@ def box_header(raw):
     return header, passes, kib, salt, raw[8+n:]
 
 
+def recovery_box(get, card):
+    """Method, ciphertext and the least lock. Nobody can tell more without the code."""
+    raw = block(get, card[5])
+    need(raw[0] <= 1, NEWER)
+    need(len(raw) >= 1 + 1120 + 72, "recovery box")
+
+
 def password_box(raw, password=None, file=None, answer=None):
     header, passes, kib, salt, sealed = box_header(raw)
     factors = [None if password is None else unicodedata.normalize("NFC", password).encode(),
@@ -328,6 +335,7 @@ def replace_box(get, drafts, ring):
 
 def check_ring(card, ring):
     need(H(enc(ring)) == card[6], "keyring commitment")
+    need(len({enc(pair) for pair in [ring[1], *ring[2]]}) == 1 + len(ring[2]), "repeated pair")
     need(ring[0] == card[0], "keyring of another person")
     need(xw_pair(ring[1][0])[0] == card[3] and ed_pub(ring[1][1]) == card[2], "keyring keys")
     return ring
@@ -405,6 +413,7 @@ def owner(get, vault, digest):
     chain, pending, used, spent = set(), [], set(), set()
     while digest is not None:
         need(digest not in chain, "owner cycle")
+        need(len(chain) < MAX_RECORDS, "too many owner records")
         chain.add(digest)
         record, signer = signed(get, digest, b"owner", 9)
         pending.append((record, digest, signer))
@@ -1521,7 +1530,7 @@ def survey(get, heads, card, ring, owners=(), points=()):
 
     def warn(name, reason):
         opened.warnings.setdefault(name, []).append(reason)
-    for name, test in ((b"R", lambda: block(get, card[5])),
+    for name, test in ((b"R", lambda: recovery_box(get, card)),
                        (b"U", lambda: box_header(heads.get(b"U")))):
         try:
             test()
@@ -1601,12 +1610,30 @@ def survey(get, heads, card, ring, owners=(), points=()):
     return opened
 
 
+def other_kind(view, iid, version):
+    """True if the list shows that a damaged version is no bookmark."""
+    try:
+        raw = view.obj(2, version[1])
+        body = dec(raw)
+    except ValueError:
+        return False
+    return (type(body) is dict and (body.get(1), body.get(2)) == (iid, version[0])
+            and well_formed(raw, {k: v for k, v in body.items() if k not in (9, 10)}, {})
+            and all(SUMMARY[k](body[k]) for k in (9, 10) if k in body) and body[3] != 13)
+
+
 def bookmarks_of(view):
     """The bookmarks by section, the items that are only deletions, and if damage can hide one."""
-    marks, (items, faults) = {}, view.contents()
-    for state, summary, details in (v for row in items.values() for v in row):
-        if state == "live" and summary[3] == 13:
-            marks.setdefault(details[8][2], []).append(details[8])
-        faults += ["item"] if state == "damaged" else []
-    closed = {i for i, row in items.items() if all(v[0] == "deleted" for v in row)}
+    marks, closed, faults = {}, set(), []
+    for iid, row in radix.walk(view.current, 1, lambda p: view.obj(1, p),
+                               lambda *fault: faults.append(fault)):
+        if all(v[1] is None for v in row[2]):
+            closed.add(iid)
+        for v in (v for v in row[2] if v[1] is not None):
+            try:
+                summary, details = view.read(iid, v)
+                if summary[3] == 13:
+                    marks.setdefault(details[8][2], []).append(details[8])
+            except ValueError as error:
+                faults += [iid] if str(error) != NEWER and not other_kind(view, iid, v) else []
     return marks, closed, bool(faults)

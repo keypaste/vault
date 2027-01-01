@@ -110,7 +110,8 @@ impl std::error::Error for Error {}
 pub const MAX_BLOCK: usize = 2 << 20;
 pub const MAX_UNLOCK_BOX: usize = 65_536;
 pub const MAX_UNLOCK_HEADER: usize = 1_024;
-pub const MAX_IDENTITY_RECORDS: usize = 4_096;
+/// In the chain of an identity or owner.
+pub const MAX_RECORDS: usize = 4_096;
 pub const MAX_DEVICES: usize = 32;
 pub const MAX_MEMBERS: usize = 256;
 pub const MAX_HISTORY_LIMIT: u64 = 1_000;

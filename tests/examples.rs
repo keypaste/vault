@@ -121,29 +121,26 @@ fn live(contents: &Contents<'_>, item: &Id, version: &Version) -> Result<Value> 
     Ok(json!(["live", summary, details]))
 }
 
-fn versions(contents: &Contents<'_>, item: &Id, versions: &[Version], damaged: &mut bool) -> Value {
+fn versions(contents: &Contents<'_>, item: &Id, versions: &[Version]) -> Value {
     let one = |version: &Version| {
         if version.content.is_none() {
             return json!(["deleted", null, null]);
         }
         live(contents, item, version).unwrap_or_else(|error| match error {
             Error::NeedsNewerApp => json!(["newer", word(error), null]),
-            _ => {
-                *damaged = true;
-                json!(["damaged", word(error), null])
-            }
+            _ => json!(["damaged", word(error), null]),
         })
     };
     versions.iter().map(one).collect()
 }
 
-/// Everything in one section. `damaged` becomes true if a current version does not open.
-fn section(contents: &Contents<'_>, damaged: &mut bool) -> Value {
+/// Everything in one section.
+fn section(contents: &Contents<'_>) -> Value {
     let rows = contents.rows();
     let mut items = Map::new();
     for row in &rows.rows {
         let mut shown = Map::new();
-        let current = versions(contents, &row.item, &row.versions, damaged);
+        let current = versions(contents, &row.item, &row.versions);
         shown.insert("current".into(), current);
         match contents.history(&row.item) {
             Ok(history) => {
@@ -174,12 +171,11 @@ fn section(contents: &Contents<'_>, damaged: &mut bool) -> Value {
 struct Report(BTreeMap<&'static str, Map<String, Value>>);
 
 impl Report {
-    fn add(&mut self, id: Hash, open: &OpenSection<'_>, is_home: bool) {
+    fn add(&mut self, id: Hash, open: &OpenSection<'_>) {
         let name = hex(&id.0);
-        let mut damaged = false;
         match &open.contents {
             Ok(contents) => {
-                let shown = section(contents, &mut damaged);
+                let shown = section(contents);
                 self.0
                     .get_mut("sections")
                     .unwrap()
@@ -192,11 +188,7 @@ impl Report {
                     .insert(name.clone(), word(*error).into());
             }
         }
-        let mut warnings = open.warnings.clone();
-        // Opening reads only what names a section. Reading everything can find more damage.
-        if is_home && damaged && !warnings.contains(&Warning::SectionsCanBeMissing) {
-            warnings.push(Warning::SectionsCanBeMissing);
-        }
+        let warnings = &open.warnings;
         if !warnings.is_empty() {
             let warnings = warnings.iter().map(warning).collect();
             self.0.get_mut("warnings").unwrap().insert(name, warnings);
@@ -263,13 +255,13 @@ fn open(test: &Value) -> Result<Value> {
                 .into(),
         );
         let home = opened.identity.body.home.section;
-        report.add(home, &opened.home, true);
+        report.add(home, &opened.home);
         let stored = names.iter().filter_map(|name| match name {
             HeadName::Section(section) => Some(*section),
             _ => None,
         });
         for id in opened.sections(stored) {
-            report.add(id, &opened.section(id), false);
+            report.add(id, &opened.section(id));
         }
         for (name, state) in [
             ("unlock box", opened.unlock_box),

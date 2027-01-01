@@ -306,10 +306,12 @@ fn a_keyring_has_one_form_and_no_repeated_pair() {
             assert_eq!(found.encode().unwrap().bytes(), changed);
         }
     }
-    let mut repeated = ring.clone();
-    repeated.earlier[1] = repeated.earlier[0].clone();
-    let bytes = repeated.encode().unwrap();
-    refused("repeated pair", Keyring::decode(bytes.bytes()));
+    for repeated in [&ring.earlier[0], &ring.current] {
+        let mut changed = ring.clone();
+        changed.earlier[1] = repeated.clone();
+        let bytes = changed.encode().unwrap();
+        refused("repeated pair", Keyring::decode(bytes.bytes()));
+    }
     let party = ring.party();
     assert!(ring.pair(&party.signing, &party.opening).is_ok());
     refused("no matching keys", ring.pair(&party.signing, &[0; 1_216]));

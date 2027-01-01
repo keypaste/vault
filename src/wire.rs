@@ -16,6 +16,8 @@ const MARK: usize = 32;
 /// The least length of a lock.
 const LOCKED: usize = MARK + NONCE + TAG;
 const WRAP_METHOD: u8 = 1;
+/// The least length of a wrap.
+pub const LEAST_WRAP: usize = 1 + CIPHERTEXT + LOCKED;
 
 #[derive(Clone, Copy, Debug)]
 pub enum LockLabel {

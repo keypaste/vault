@@ -75,11 +75,11 @@ impl Keyring {
                 earlier: list(ring, KeyPair::read)?,
             })
         })?;
-        let mut rest = ring.earlier.as_slice();
-        while let Some((pair, older)) = rest.split_first() {
-            need(!older.iter().any(|other| pair.is(other)), "repeated pair")?;
-            rest = older;
-        }
+        let pairs = || std::iter::once(&ring.current).chain(&ring.earlier);
+        let once = (0..)
+            .zip(pairs())
+            .all(|(at, pair)| !pairs().skip(at).skip(1).any(|other| pair.is(other)));
+        need(once, "repeated pair")?;
         Ok(ring)
     }
 

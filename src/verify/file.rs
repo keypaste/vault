@@ -9,7 +9,7 @@ use crate::record::{
     Home, IdentityRecord, Keyring, RecoveryCode, Signed, open_delivery, open_recovery_box,
 };
 use crate::tree::Version;
-use crate::wire::{Factors, UnlockBox, array, decode, encode, hash, list, write_list};
+use crate::wire::{Factors, LEAST_WRAP, UnlockBox, array, decode, encode, hash, list, write_list};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -565,5 +565,7 @@ fn unlock_box(reader: &Reader<'_>, identity: &IdentityRecord) -> Result<()> {
 fn recovery_box(reader: &Reader<'_>, identity: &IdentityRecord) -> Result<()> {
     let sealed = reader.source.block(identity.recovery_box)?;
     let is_newer = sealed.first().is_some_and(|method| *method > 1);
-    ensure(!is_newer, Error::NeedsNewerApp, "wrap method")
+    ensure(!is_newer, Error::NeedsNewerApp, "wrap method")?;
+    need(sealed.len() >= LEAST_WRAP, "recovery box length")
+        .map_err(|error| error.at(Place::Block(identity.recovery_box)))
 }

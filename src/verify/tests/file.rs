@@ -243,6 +243,25 @@ fn each_way_in_needs_only_its_own_box() {
 }
 
 #[test]
+fn a_recovery_box_has_room_for_a_lock() {
+    let mut file = File::new();
+    let address = file.head(HeadName::Identity);
+    let record = Reader::new(&file.world.memory).identity(address).unwrap();
+    for (length, whole) in [(1_193, true), (1_192, false)] {
+        let recovery = file.world.memory.add(vec![1; length]);
+        let record = IdentityRecord {
+            recovery_box: recovery,
+            ..record.body.clone()
+        };
+        let record = file.world.add(&file.me.clone(), &record);
+        file.set(HeadName::Identity, record);
+        let damaged = Error::Damaged(Place::Block(recovery));
+        let expected = if whole { Ok(()) } else { Err(damaged) };
+        assert_eq!(file.first(|file| file.recovery_box), Ok(expected));
+    }
+}
+
+#[test]
 fn damage_in_one_section_closes_no_other() {
     let mut file = File::new();
     assert_eq!(file.side_result(), (None, Vec::new()));

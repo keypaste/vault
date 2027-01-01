@@ -4,7 +4,8 @@ use super::{
     unlock, unpad,
 };
 use crate::contract::{Error, Hash, MAX_UNLOCK_BOX, MAX_UNLOCK_HEADER, Result};
-use crate::crypto::{self, Cost, Key, SecretBytes, sha256};
+use crate::crypto::{self, Cost, Key, SecretBytes, SecretText, sha256};
+use unicode_normalization::UnicodeNormalization;
 
 const MAGIC: &[u8; 4] = b"KPB2";
 const ARGON2ID: u64 = 1;
@@ -12,7 +13,6 @@ const ARGON2ID: u64 = 1;
 /// What a person gives to unlock.
 #[derive(Clone, Copy, Default)]
 pub struct Factors<'a> {
-    /// The caller has normalized the text to NFC.
     pub password: Option<&'a str>,
     pub file: Option<&'a [u8]>,
     pub hardware: Option<&'a [u8; 20]>,
@@ -20,8 +20,9 @@ pub struct Factors<'a> {
 
 impl Factors<'_> {
     fn input(&self) -> Result<Hash> {
+        let password = self.password.map(normalized);
         let parts = [
-            self.password.map(str::as_bytes),
+            password.as_ref().map(|text| text.text().as_bytes()),
             self.file,
             self.hardware.map(<[u8; 20]>::as_slice),
         ];
@@ -41,6 +42,15 @@ impl Factors<'_> {
     fn key(&self, salt: &[u8; 16], cost: Cost) -> Result<Key> {
         crypto::argon2id(&self.input()?, salt, cost)
     }
+}
+
+/// The NFC form. Systems type the same letter in different forms.
+fn normalized(text: &str) -> SecretText {
+    let size = text.nfc().map(char::len_utf8).sum();
+    // With the exact size, no reallocation leaves a copy.
+    let mut normal = String::with_capacity(size);
+    normal.extend(text.nfc());
+    SecretText::new(normal)
 }
 
 /// An unlock box whose header is valid. Nothing is unlocked yet.

@@ -1,6 +1,6 @@
 //! The chain of an identity. It proves that the ID belongs to the keys.
 use super::{Past, Reader, proven, unused};
-use crate::contract::{Error, Hash, MAX_IDENTITY_RECORDS, Place, Result, ensure, need};
+use crate::contract::{Error, Hash, MAX_RECORDS, Place, Result, ensure, need};
 use crate::record::{
     self, Device, IdentityRecord, KitProof, Party, Purpose, Receipt, Signed, Target, identity_id,
 };
@@ -29,10 +29,7 @@ impl Reader<'_> {
         let mut chain = vec![newest];
         let mut next = self.identity_record(newest)?.body.previous;
         while let Some(address) = next {
-            need(
-                chain.len() < MAX_IDENTITY_RECORDS,
-                "too many identity records",
-            )?;
+            need(chain.len() < MAX_RECORDS, "too many identity records")?;
             chain.push(address);
             next = self.identity_record(address)?.body.previous;
         }

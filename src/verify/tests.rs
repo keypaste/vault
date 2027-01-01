@@ -1066,6 +1066,23 @@ fn an_identity_has_a_limited_number_of_records() {
 }
 
 #[test]
+fn an_owner_has_a_limited_number_of_records() {
+    let world = &mut World::default();
+    let me = ring();
+    let mut record = world.owner_record(&me, None);
+    let vault = world.add(&me, &record);
+    record.previous = Some(vault);
+    for _ in 1..4_096 {
+        record.previous = Some(world.add(&me, &record));
+    }
+    let last = record.previous.unwrap();
+    assert!(Reader::new(&world.memory).owner(vault, last).is_ok());
+    let more = world.add(&me, &record);
+    let result = Reader::new(&world.memory).owner(vault, more);
+    refused("too many owner records", result);
+}
+
+#[test]
 fn one_key_never_opens_two_rows() {
     let world = &mut World::default();
     let me = world.person();

@@ -184,11 +184,7 @@
     }
    },
    "faults": {},
-   "warnings": {
-    "e6b165155400e78a4178b410bbf8bdfd6f8294690133d56ef701d6512058c5d8": [
-     "list of sections can be incomplete"
-    ]
-   }
+   "warnings": {}
   }
  },
  {
@@ -293,11 +289,7 @@
     }
    },
    "faults": {},
-   "warnings": {
-    "e6b165155400e78a4178b410bbf8bdfd6f8294690133d56ef701d6512058c5d8": [
-     "list of sections can be incomplete"
-    ]
-   }
+   "warnings": {}
   }
  },
  {

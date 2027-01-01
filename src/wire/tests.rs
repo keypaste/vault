@@ -234,6 +234,18 @@ fn a_new_unlock_box_opens_and_keeps_its_challenge() {
 }
 
 #[test]
+fn a_password_opens_in_each_form_that_a_system_types() {
+    let typed = |text| Factors {
+        password: Some(text),
+        ..Factors::default()
+    };
+    let bytes = seal_unlock_box(b"keyring", &typed("caf\u{e9}"), cheap(), &random()).unwrap();
+    let found = UnlockBox::read(&bytes).unwrap();
+    assert!(found.open(&typed("cafe\u{301}")).is_ok());
+    assert!(found.open(&typed("cafe")).is_err());
+}
+
+#[test]
 fn a_factor_is_present_and_not_empty() {
     let empty = Factors {
         password: Some(""),

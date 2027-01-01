@@ -230,6 +230,10 @@ fn another_database_is_not_a_vault() {
     let damaged = Error::Damaged(Place::File);
     for (sql, expected) in [
         ("PRAGMA application_id = 1", damaged),
+        (
+            "PRAGMA application_id = 1; PRAGMA user_version = 3",
+            damaged,
+        ),
         ("PRAGMA user_version = 1", damaged),
         ("PRAGMA user_version = 3", Error::NeedsNewerApp),
         ("PRAGMA page_size = 8192; VACUUM", damaged),

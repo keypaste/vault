@@ -1,6 +1,8 @@
 //! The chain of a vault's owner.
 use super::{Past, Reader, cached, proven, unused};
-use crate::contract::{Error, Hash, HeadName, IdentityId, Place, Result, VaultId, ensure, need};
+use crate::contract::{
+    Error, Hash, HeadName, IdentityId, MAX_RECORDS, Place, Result, VaultId, ensure, need,
+};
 use crate::record::{
     Keyring, OwnerRecord, OwnerRow, Party, Purpose, Receipt, Role, Roster, SigningPublic, Target,
     identity_id, open_key_copy, voters,
@@ -62,6 +64,7 @@ impl Reader<'_> {
         }
         let (mut chain, mut next) = (Vec::new(), Some(address));
         while let Some(address) = next {
+            need(chain.len() < MAX_RECORDS, "too many owner records")?;
             chain.push(address);
             next = self.owner_record(address)?.body.previous;
         }
