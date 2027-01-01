@@ -152,7 +152,9 @@ impl<'a> OpenFile<'a> {
         unlock: Unlock<'_>,
     ) -> Result<Self> {
         let address = head(reader, HeadName::Identity)?;
-        let identity = reader.identity(address)?;
+        let identity = reader
+            .identity(address)
+            .map_err(|error| error.stored_at(Place::Block(address)))?;
         let (owners, points) = match last_seen {
             LastSeen::FirstUse => Default::default(),
             LastSeen::Known(known) => {

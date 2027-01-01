@@ -704,6 +704,10 @@ fn a_device_copy_needs_the_device_key_and_the_factors() {
         public: device.party().opening,
         delivery: file.world.memory.add(delivery.clone()),
     }];
+    let unproven = file.world.add(&me, &record);
+    file.set(HeadName::Identity, unproven);
+    let damaged = Error::Damaged(Place::Block(unproven));
+    assert_eq!(file.first(|_| ()), Err(damaged));
     record.device_receipt = Some(receipt);
     let record = file.world.add(&me, &record);
     file.set(HeadName::Identity, record);
