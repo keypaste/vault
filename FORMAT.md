@@ -102,7 +102,7 @@ R       = wrap(X-WingPublic(codeOpen),"recovery",P,pad(C(keyring)))
 delivery = wrap(devicePublic,"device",P,U)      [2]
 ```
 
-An absent factor is null. At least one is present and none is empty. The engine itself makes the UTF-8 NFC form of a password. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32. Another method needs a new first number in the header.
+An absent factor is null. At least one is present and none is empty. The engine itself makes the UTF-8 NFC form of a password. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32.
 
 Each salt and challenge is random, also without hardware. A new box can keep the challenge. Passes are 3–16. Memory is 65,536–1,048,576 KiB. The header is at most 1,024 bytes and `U` 65,536. The locks in `U` and `R` have at least 72 bytes: mark, nonce and tag.
 
@@ -179,7 +179,7 @@ An owner record is a signed block with label `owner` over
 
 The first record signs itself and has null predecessor and receipt. Its hash is `V`. Its owner ID is `H("KPV2 person" + signingPublic)`, also for an organization. Each successor has a fresh salt and the preceding entity's signature. Kind and owner ID stay fixed. An entity changes both of its keys or neither. New keys are absent from every earlier record.
 
-Kind 0 is private. Its one owner is the entity, so `owners` is empty, and count and receipt are null. Its newest record has the same ID and public keys as the newest identity record.
+Kind 0 is private. Its one owner is the entity, so `owners` is empty, and count and receipt are null. Its newest record has the same ID and public keys as the newest identity record. Otherwise home is refused.
 
 ### Organizations
 
@@ -219,7 +219,7 @@ An access list is a signed block with label `access` and these positions:
 The first signed list's hash is `S`. The owner signs this list.
 A later list with the same owner record has the entity signature. **[3]** An individual owner can also sign it. So can a manager of the preceding list who is still a manager, with its key in the new list. **[1]** A later owner record requires the new owner's signature on the list and the signed succession above.
 
-**Not renewed.** A section that names an earlier record than `"O"+V` is not renewed. So is a home that does not name the newest identity record, unless it is the first. It can be read, and only a renewal changes it. If the [remembered value](#sqlite-file) has the newest owner record, such a section is exactly at its remembered save. Otherwise it is refused.
+**Not renewed.** A section that names an earlier record than `"O"+V` is not renewed. So is a home that does not name the newest identity record, unless it is the first. It can be read, and only a renewal changes it. If the [remembered value](#sqlite-file) has the newest owner record, such a section is exactly at its remembered save. Otherwise it is refused. **[2]** A device takes it only at its bookmark.
 
 Going back requires the entity signature. It can also renew the section. **[4]** In the first section it keeps the same owner record. **[1]** Its source is any kept save from the [retention point](#owner-check) through the predecessor. The signer opens the source, except when [giving up](#give-up). Each current version of the source, also of several, is written again with the same content and a new version ID. Each bookmark keeps its value from the newest save that opens it. One that is not in the source starts again at step 1 without history.
 
@@ -284,7 +284,7 @@ An owner can drop a part that never opens, after confirming [this loss](docs/ARC
 
 **Part of a section.** This is a return whose source is the predecessor, which need not open. Follow the bases from the predecessor through the kept saves. Each item takes its content from the first that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. A save that a return undid gives only bookmarks. An item that an undamaged part of a later list does not have stays out. Unnamed items, damaged history pages and earlier versions that do not open are listed and left out. If no kept save of home or a first section opens, its next save is empty.
 
-**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. It can also leave a shared section that opens. The member stays listed. **[2]** If another device still has the section, its next save writes the bookmark again.
+**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This signed deletion explains the missing point. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. It can also leave a shared section that opens. The member stays listed. **[2]** If another device still has the section, its next save writes the bookmark again.
 
 ## Comparison with the save before
 
@@ -297,9 +297,9 @@ For the first save under a list with position 10, the **base** is the source. Fo
 5. After going back, each current version ID of the base goes to history. An item or version can be missing then. The reader lists it as given up. What stays follows all other rules. An item that the source does not have is new, unless damage in the source can hide it.
 6. If anything of an item changed, every earlier version after the history limit was current in the base.
 
-**On opening,** a reader follows the bases from the head to the retention point and compares each save with its base. If one fails, neither it nor a save based on it is used. The reader shows its base. Only going back can change the section. If damage prevents a comparison, the reader says so and shows the head.
+**On opening,** a reader follows the bases from the head to the retention point and compares each save with its base. If one fails, neither it nor a save based on it is used. The reader shows its base. If damage prevents a comparison, the reader says so and shows the head.
 
-**[2] A device that is behind** verifies all signatures and the order. Then it takes the save and compares in the same way. This decides only what is shown and whether the section can change. **[3]** If the holder's copy of an earlier list was false, it starts at the list after it. **[2]** Then it lists each item ID of its own last save that is gone.
+**[2] A device that is behind** verifies all signatures and the order. Then it takes the save. The comparison decides only what is shown and whether the section can change. **[3]** If the holder's copy of an earlier list was false, it starts at the list after it. **[2]** Then it lists each item ID of its own last save that is gone.
 
 ### Joining a draft
 
@@ -323,20 +323,20 @@ A save comes with block lists. Each part is a seal with label `blocks` by the si
 
 Parts count from 1. `added` names every block that this save needs and its predecessor did not, with signed records and receipts. In a first section these include the key copies. `dropped` names only blocks needed so far. No address is in both. The parts give first all of `added`, then `dropped`, each in increasing order. Each part except the last has 60,000 addresses.
 
-- It accepts a save only with every part and needed block. A section can start with a later save. Then the lists also name its whole chain and all that its kept saves need.
+- It accepts a save only with every part and needed block. A section can start with a later save, or skip to a later check. Then the lists name its whole chain and all that its kept saves need, instead of its earlier needs.
 - Only a check can drop blocks: those outside its keep set. It never drops a signed record or receipt.
 - A new identity record replaces the boxes and deliveries of the one before.
 - **The service counts needs for each section and identity.** It deletes a block only when none needs it.
 
 The first identity record and its boxes go with the first save of home, votes with the save that first names their record.
 
-**One order for records.** An identity or owner record counts only through the accepted save that first names it, in home or in an organization's first section. Otherwise a stolen old key could sign a rival. Thus a key change includes home, with a return if home does not open. The first accepted section of a vault is its home or first section. **[4]** The service refuses `true` at position 9 in any other. **[2]** It also refuses a save of another section that names an older owner record than this one.
+**One order for records.** An identity or owner record counts only through the accepted save that first names it, in home or in an organization's first section. Otherwise a stolen old key could sign a rival. Thus a key change includes home, with a return if home does not open. A vault starts with its home or first section. **[4]** The service refuses `true` at position 9 in any other. **[2]** It also refuses a save of another section that names an older owner record than this one.
 
 **An identity has one home.** After that home is accepted, the service refuses any other first record or home for this ID.
 
-**[3]** A new or changed row names the identity record that counts now: the one that the accepted home save names, or the first one sent with home. Without an accepted home, only a first record can be named. A row is changed if its identity record, role or history flag differs from the preceding list. A new locked copy alone is not a change. An unchanged row can name an earlier record.
+**[3]** A new or changed row names the identity record that counts now: the one that the accepted home save names, or the first one sent with home. Without an accepted home, only a first record can be named. A row is changed if its identity record, role or history flag differs from the preceding list. An unchanged row can name an earlier record.
 
-**Key or access change.** Change the file only after acceptance. For a key change, send home first. Then take every section together.
+**Key or access change.** Change the file only after acceptance. A key change in home raises each other section's bookmark to its accepted save. The request names these saves. The service refuses it if one is not the newest.
 
 ## List tree
 
@@ -414,7 +414,7 @@ At most 256 fields, files, sites, names or tags per array. Each name, title, ext
 
 ### Attachments
 
-Kind 4 holds `[fileID,size,piecePointers]`. Size is 0 through 2³⁰ bytes. Kind 5 holds raw pieces of 262,144 bytes, the last with the remainder. An empty file has none. Piece addresses are distinct. Writers and readers take one piece at a time, never a whole file.
+Kind 4 holds `[fileID,size,piecePointers]`. Size is 0 through 2³⁰ bytes. Kind 5 holds raw pieces of 262,144 bytes, the last with the remainder. An empty file has none. Piece addresses are distinct. Take one piece at a time.
 
 ## History
 
@@ -449,7 +449,7 @@ All head names:
 
 A backup contains the whole [keep set](#owner-check), and its head `"U"` starts with `"KPB2"`. **[2]** In a device file its hash matches an entry at position 8 of `"P"`'s record.
 
-**Remembered value.** The caller keeps `C([identityRecordHash, owners, sections])` outside the file. `owners` is an array of `[V,ownerRecordHash]`, `sections` of `[S,revision,saveHash]`, in increasing order. On opening, each remembered record is in the file's chain. Each remembered revision has the same hash. A new value takes over only what these checks and the signed chain accept. A part that is refused, missing or damaged keeps its old entry. Of two values, the later point of a section counts only if the chain has both. Only a section that home [gave up](#give-up) loses it.
+**Remembered value.** The caller keeps `C([identityRecordHash, owners, sections])` outside the file. `owners` is an array of `[V,ownerRecordHash]`, `sections` of `[S,revision,saveHash]`, in increasing order. On opening, each remembered record is in the file's chain. Each remembered revision has the same hash. A new value takes over only what these checks and the signed chain accept. A part that is refused, missing or damaged keeps its old entry. Of two values, the later point of a section counts only if the chain has both. Only a section that home [gave up](#give-up) loses it. **[2]** A person can lower a point to send later saves again as a draft.
 
 ## Invalid content
 
@@ -474,4 +474,4 @@ A wrong count in an edge damages the node that it points to. Damage to a list no
 
 ## Examples
 
-[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. Scripts [make](model/make_examples.py) and [open](model/open_examples.py) them.
+[`model/examples`](model/examples) has six vaults and thirteen damaged copies, with inputs and results in [`expected.json`](model/examples/expected.json).

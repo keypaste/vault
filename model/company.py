@@ -54,7 +54,8 @@ class Office:
         needed = R.records(self.get, head) | view.seen
         lists = W.block_lists(head.sid, head.digest, signing(signer or opener),
                               needed - service.needs.get(head.sid, set()), dropped)
-        service.send(head.roster[0], head.sid, head.digest, self.b.blocks, lists, card)
+        service.send(head.roster[0], head.sid, head.digest, self.b.blocks, lists, card,
+                     {s: h.digest for s, h in service.heads.items()})
         return head
 
     def check(self, head, opener, owner):

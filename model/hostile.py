@@ -806,19 +806,15 @@ def old_key_as_member():
     W.LEDGER.update(b.blocks)
     guard("rival-first-record", "identity record without its save", lambda: invite(thief))
 
-    # The thief brings a complete home of its own. Later it also tries to name it in a second save.
-    def rival_home(later):
+    # The thief brings a complete home of its own.
+    def rival_home():
         service, box = copied(office.service), R.profile(office.get, ben.card)[5]
         vault = W.owner(b, thief)
         home, code = change(b, vault, vault, thief), R.code_public(rnd(32))
         card = W.profile(b, thief, code, [], [vault, home.sid])
-        office.send(home, thief, service=service, card=None if later else card)
-        if later:
-            card = W.profile(b, thief, code, [], [vault, home.sid], card)
-            office.send(change(b, vault, vault, thief, [], home, receipt=card), thief, service=service)
+        office.send(home, thief, service=service, card=card)
         return service.cards[ben.ring[0]] == card and box not in service.blocks
-    for name, later in (("one-home", False), ("one-home-later", True)):
-        guard(name, "another home of this identity", lambda: rival_home(later))
+    guard("one-home", "another home of this identity", rival_home)
     W.CARDS[stolen[0], ed_pub(stolen[1][1])] = first
     # A first record with other keys than its home cannot become the accepted one.
     def false_first():

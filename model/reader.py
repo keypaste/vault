@@ -826,6 +826,20 @@ def take(get, live, digest, newest, ring=None, first=None):
     return heads[-1]
 
 
+def home_keys(get, head):
+    """New owner keys in home count only with the identity record that has them."""
+    for save in heads_of(get, head).values():
+        card = signed(get, save.person, b"person", 10)[0] if save.person else None
+        keys = [card[0], *card[2:4]] if card else owner(get, head.roster[0], head.roster[0])[0][3:6]
+        need(save.owner[3:6] == keys, "owner keys without an identity record")
+
+
+def last_of_old_keys(head, newest, marks):
+    """The key change put a bookmark at the last save of each section under the old keys."""
+    need(head.roster[1] == newest or [head.revision, head.digest] in [m[3:5] for m in marks],
+         "section not renewed")
+
+
 def receive(get, live, digest, newest, ring, dropped=None):
     """Return the head, the save to show and the faults. Only signatures and order refuse.
 
@@ -1557,6 +1571,7 @@ def survey(get, heads, card, ring, owners=(), points=()):
         unnamed = sid == home and head.person != heads[b"P"] and card[1] is not None
         found = [reason] if head.roster[1] != record or unnamed or reason == NEWER else []
         if sid == home:
+            home_keys(get, head)
             return head, found
         if sid in marks:
             may_bookmark(head, card[0])

@@ -35,9 +35,9 @@ class Device:
         needed = R.records(self.get, save) | reach(self.get, save, self.ring)
         return needed - set(self.service.blocks)
 
-    def send(self, lists=None):
+    def send(self, lists=None, card=None):
         answer = self.service.send(self.vault, self.head.sid, self.draft.digest,
-                                   dict(self.b.blocks), lists or self.lists())
+                                   dict(self.b.blocks), lists or self.lists(), card)
         self.head = self.draft
         return answer
 
@@ -81,11 +81,16 @@ def reach(get, head, ring):
     return view.seen
 
 
+def home_of(b, ring, vault, head):
+    """The first identity record, which makes this section its home."""
+    return W.profile(b, ring, R.code_public(rnd(32)), [], [vault, head.sid])
+
+
 def started(count=2):
     b, ring, vault = new_vault()
     head, service = change(b, vault, vault, ring), Service()
     first = Device(service, vault, head, ring, b.blocks)
-    assert first.send() == "accepted"
+    assert first.send(card=home_of(first.b, ring, vault, head)) == "accepted"
     return service, [first] + [Device(service, vault, head, ring, b.blocks)
                                for _ in range(count - 1)]
 
@@ -219,7 +224,7 @@ def far_behind():
         signing(a.ring), gone | {first},
         lambda get, done: R.trace(get, a.vault, done.sid, done.digest, R.FIRST)))
     guard("list-names-its-signer", "block list", lambda: missing(
-        rnd(32), R.View(a.get, a.head, a.ring).seen | reach(a.get, a.head, a.ring),
+        rnd(32), reach(a.get, a.head, a.ring) - set(a.head.body[4:6]),
         lambda get, done: R.View(get, done, a.ring).inspect()))
 
     def sent(added, dropped):
@@ -324,11 +329,13 @@ def late_start():
     head = one(b, checkpoint(b, head, ring), ring, iid, b"newest")
     kept = R.reachable(b.blocks.get, head, ring, R.keep_from(head)) | R.records(b.blocks.get, head)
     blocks = {a: b.blocks.get(a) for a in kept}  # The cleanup removed everything else.
+    card = home_of(made := W.Batch(), ring, vault, head)
+    blocks.update(made.blocks)
 
     def start(added):
         service = Service()
         lists = W.block_lists(head.sid, head.digest, signing(ring), added)
-        return service, service.send(vault, head.sid, head.digest, blocks, lists)
+        return service, service.send(vault, head.sid, head.digest, blocks, lists, card)
     service, answer = start(kept)
     assert answer == "accepted" and not R.follow(service.blocks.get, head, ring)[1]
     assert values(service.blocks.get, head, ring, iid) == [b"newest"]
@@ -337,6 +344,112 @@ def late_start():
     device.edit(iid, b"goes on")
     assert device.send() == "accepted"
     print("PASS a vault with a cleaned past starts with its newest save")
+
+
+def behind_a_check():
+    """A service that lost newer saves goes on from the check, because cleanup removed the rest."""
+    service, (a, late) = started()
+    iid = rnd(16)
+    a.edit(iid, b"0")
+    a.send()
+    old = copied(service)
+    for n in range(12):
+        a.edit(iid, b"%d" % n)
+        a.send()
+    gone = a.check()
+    a.send(a.lists(None, gone))
+    done, get = a.head, service.blocks.get
+    kept = R.reachable(get, done, a.ring, done.revision) | R.records(get, done)
+    blocks = {h: get(h) for h in kept}
+
+    def go_on(head):
+        trial, lists = copied(old), W.block_lists(head.sid, head.digest, signing(a.ring), kept)
+        return trial.send(a.vault, head.sid, head.digest, dict(a.b.blocks), lists) and trial
+    trial = go_on(done)
+    assert trial.needs[done.sid] == kept and not R.follow(blocks.get, done, a.ring)[1]
+    assert values(trial.blocks.get, done, a.ring, iid) == [b"11"]
+    refuses("out of date", go_on, R.older(a.get, done, done.revision - 1))
+    print("PASS a service behind a cleanup goes on from the check")
+
+
+def rules_of_the_service():
+    """What the service refuses without a key."""
+    b, ring, vault = new_vault()
+    home, side = change(b, vault, vault, ring), change(b, vault, vault, ring)
+    card = home_of(b, ring, vault, home)
+
+    def send(service, head, key=ring, lists=None, **more):
+        named = reach(b.blocks.get, head, key) | R.records(b.blocks.get, head)
+        named -= service.needs.get(head.sid, set())
+        lists = lists or W.block_lists(head.sid, head.digest, signing(key), named)
+        return service.send(vault, head.sid, head.digest, b.blocks, lists, **more)
+
+    def side_first():
+        """Then no key change in home would ever be accepted."""
+        service = Service()
+        send(service, side)
+        send(service, home, card=card)
+        new = W.new_ring(ring)
+        later = W.profile(b, new, R.code_public(rnd(32)), [], [vault, home.sid], card, signing(ring))
+        record = W.owner(b, new, False, vault, signing(ring))
+        try:
+            send(service, change(b, vault, record, new, [], home, receipt=later), new,
+                 others={side.sid: side.digest})
+        except R.Refused as error:
+            return str(error) == "owner record behind the first section"
+    guard("home-comes-first", "a vault starts with its home", side_first)
+
+    service = Service()
+    send(service, home, card=card)
+    send(service, side)
+
+    # A thief with the present keys signs other owner keys alone. Each honest device then stops.
+    new, get = W.new_ring(ring), b.blocks.get
+    record = W.owner(b, new, False, vault, signing(ring))
+    alone = change(b, vault, record, new, [], home)
+    guard("owner-keys-with-identity", "owner keys without an identity record", lambda: send(
+        copied(service), alone, new, others={side.sid: side.digest}) == "accepted")
+
+    # A save just before the key change would be refused by everyone after it.
+    later = W.profile(b, new, R.code_public(rnd(32)), [], [vault, home.sid], card, signing(ring))
+    moved, iid = change(b, vault, record, new, [], home, receipt=later), rnd(16)
+    last = one(b, side, ring, iid, b"just before")
+    marks = [[13, vault, side.sid, side.revision, side.digest]]
+
+    def left_behind():
+        trial = copied(service)
+        send(trial, last)
+        send(trial, moved, new, others={side.sid: side.digest})
+        try:
+            R.last_of_old_keys(trial.heads[side.sid], record, marks)
+        except R.Refused as error:
+            return str(error) == "section not renewed"
+    guard("key-change-knows-all", "another save of a section", left_behind)
+    R.last_of_old_keys(side, record, marks)
+    guard("nothing-after-the-bookmark", "section not renewed",
+          lambda: R.last_of_old_keys(last, record, marks) is None
+          and values(get, last, ring, iid) == [b"just before"])
+
+    check = checkpoint(b, side, ring)
+
+    def drops_own_top():
+        trial, top = copied(service), check.body[4]
+        send(trial, check, lists=W.block_lists(check.sid, check.digest, signing(ring),
+                                               {check.digest}, {top}))
+        return trial.blocks.get(top) is None
+    guard("check-keeps-its-tops", "drops what it needs", drops_own_top)
+
+    # One save has one form of its lists.
+    names = sorted(reach(get, last, ring) | {last.digest})
+    names = [h for h in names if h not in service.needs[side.sid]]
+
+    def split(*parts):
+        raw = [W.signed(signing(ring), b"blocks", [last.sid, last.digest, at, len(parts), *part])
+               for at, part in enumerate(parts, 1)]
+        return send(copied(service), last, lists=raw) == "accepted"
+    assert split([names, []])
+    guard("full-parts", "block list size", lambda: split([names[:1], []], [names[1:], []]))
+    print("PASS the service refuses a start without home, a late key change and other list forms")
 
 
 def rival_identity():
@@ -359,7 +472,7 @@ def rival_identity():
     for head, key in ((home, ring), (saved, mine)):
         lists = W.block_lists(home.sid, head.digest, signing(key),
                               reach(get, head, key) | R.records(get, head))
-        assert service.send(vault, home.sid, head.digest, b.blocks, lists, first) == "accepted"
+        assert service.send(vault, home.sid, head.digest, b.blocks, lists, first, {}) == "accepted"
         assert old_box in service.blocks or head is saved
     refuses("out of date", service.send, vault, home.sid, late.digest, b.blocks, [])
     newest = service.heads[home.sid]
@@ -486,5 +599,7 @@ def run():
     far_behind()
     broken_save_arrives()
     late_start()
+    behind_a_check()
+    rules_of_the_service()
     rival_identity()
     separate_moves()
