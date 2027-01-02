@@ -13,6 +13,7 @@ use crate::wire::Factors;
 use std::fs;
 use std::path::PathBuf;
 
+mod company;
 mod copies;
 mod damage;
 mod devices;
