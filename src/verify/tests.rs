@@ -458,9 +458,9 @@ fn a_row_never_has_the_keys_of_an_owner() {
 }
 
 fn added(line: &Line) -> Vec<(Hash, Hash)> {
-    line.additions()
-        .map(|added| (added.issuer, added.target))
-        .collect()
+    let changes = line.access_changes(0).into_iter();
+    let added = changes.filter(|one| one.before.is_none());
+    added.map(|one| (one.by, one.person)).collect()
 }
 
 // Otherwise a long section with many members fills the memory.

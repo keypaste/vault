@@ -1079,3 +1079,27 @@ fn an_owner_who_is_also_a_member_follows_the_list_of_the_first_section() {
     assert_eq!(ana.warnings(section), [Warning::NotRenewed]);
     assert_eq!(ana.reads(section, item), Ok("while away".into()));
 }
+
+#[test]
+fn a_change_of_members_shows_which_owner_made_it() {
+    let (mut service, [mut ana, mut ben, mut cleo], _, section, _) = three_owners(1);
+    let (rae, max) = (service.person(), service.person());
+    service.enroll(&mut ana, section, &rae, READER).unwrap();
+    service.enroll(&mut ana, section, &max, READER).unwrap();
+    service.bring(&mut ben);
+    service
+        .change_role(&mut ben, section, rae.id, MANAGER)
+        .unwrap();
+    service.bring(&mut cleo);
+    service
+        .change(&mut cleo, |v| v.remove_members(section, &[max.id]))
+        .unwrap();
+    service.bring(&mut ana);
+    let open = ana.open(section);
+    let access = ana.who_has_access(&open).unwrap();
+    let by: Vec<_> = access.changes.iter().map(|one| one.by).collect();
+    assert_eq!(by, [ana.id, ana.id, ben.id, cleo.id]);
+    let signers: Vec<_> = ana.kept_saves(section).unwrap();
+    assert_eq!(signers[0].signer, cleo.id);
+    assert_eq!(access.added_by(&ben.id), [rae.id]);
+}

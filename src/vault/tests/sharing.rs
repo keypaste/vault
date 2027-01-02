@@ -374,7 +374,15 @@ fn a_removal_takes_exactly_the_named_people_and_their_unsent_work() {
         access.members.iter().map(|one| one.id).collect::<Vec<_>>(),
         [rae.id]
     );
-    assert_eq!(access.additions.len(), 3);
+    let removed = access.changes.iter().filter(|one| one.after.is_none());
+    let mut removed: Vec<_> = removed.map(|one| (one.by, one.person)).collect();
+    removed.sort();
+    let mut expected = [(me, mia.id), (me, ed.id)];
+    expected.sort();
+    assert_eq!(
+        (removed.as_slice(), access.changes.len()),
+        (&expected[..], 5)
+    );
     service.bring(&mut rae);
     service.sync(&mut rae);
     service.edit(&mut rae, section, item, "after both left");
@@ -715,4 +723,45 @@ fn an_owner_goes_back_over_a_false_copy_and_removes_its_author_in_one_save() {
     ana.check(section).unwrap();
     service.sync(&mut ana);
     assert_eq!(ana.clean_up().unwrap().waiting, []);
+}
+
+#[test]
+fn an_owner_sees_every_change_of_rights_and_who_made_it() {
+    let (mut service, mut ana, section, _) = shared();
+    let (mut mia, rob, max) = (service.person(), service.person(), service.person());
+    service.enroll(&mut ana, section, &mia, MANAGER).unwrap();
+    service.enroll(&mut ana, section, &rob, READER).unwrap();
+    service.enroll(&mut ana, section, &max, MANAGER).unwrap();
+    ana.check(section).unwrap();
+    service.sync(&mut ana);
+    // A manager raises one person and removes another one. Nothing else changes.
+    service.bring(&mut mia);
+    service
+        .change_role(&mut mia, section, rob.id, MANAGER)
+        .unwrap();
+    service
+        .change(&mut mia, |v| v.remove_members(section, &[max.id]))
+        .unwrap();
+    service.bring(&mut ana);
+    let change = |revision, person: &Person, before, after| AccessChange {
+        revision,
+        by: mia.id,
+        person: person.id,
+        before,
+        after,
+    };
+    let last = service.head_of(section).save.revision;
+    let expected = [
+        change(last - 1, &rob, Some(READER), Some(MANAGER)),
+        change(last, &max, Some(MANAGER), None),
+    ];
+    let open = ana.open(section);
+    let access = ana.who_has_access(&open).unwrap();
+    assert_eq!(access.changes[3..], expected);
+    assert_eq!(access.added_by(&mia.id), [rob.id]);
+    let review = ana.review(section).unwrap();
+    assert_eq!(review.audit().access, expected);
+    ana.sign_check(review).unwrap();
+    service.sync(&mut ana);
+    assert!(ana.review(section).unwrap().audit().access.is_empty());
 }

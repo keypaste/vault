@@ -41,7 +41,8 @@ mod sync;
 mod tests;
 
 pub use crate::verify::{
-    Addition, Audit, GivenUp, LastSeen, Remembered, SectionPoint, Undone, Unlock, Warning,
+    AccessChange, Audit, GivenUp, LastSeen, Remembered, Rights, SectionPoint, Undone, Unlock,
+    Warning,
 };
 pub use copies::{Backup, NotCopied};
 pub use devices::{DevicePlace, NewDevice};
@@ -50,7 +51,7 @@ pub use invite::{Fetch, Invitation};
 pub use keys::{NewCode, NewLock, NewVault, change_locks};
 pub use owners::{OwnerChange, Proposal, ProposedOwners};
 pub use repair::{Cleaned, KeptSave, Loss, PartsLost, Review, SectionFaults};
-pub use share::{MemberAccess, Rights, WhoHasAccess};
+pub use share::{MemberAccess, WhoHasAccess};
 pub use sync::{
     Changes, DraftFate, Given, Pending, SectionChange, ServiceHeads, Taken, TakenSection, Upload,
 };

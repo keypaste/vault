@@ -20,7 +20,43 @@ pub struct Member {
     pub copy: Hash,
 }
 
+/// What a list lets one member do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rights {
+    pub role: Role,
+    /// Always true for an editor or a manager.
+    pub history: bool,
+}
+
+/// What one list changed for one person.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccessChange {
+    pub revision: u64,
+    /// Who signed it, or who invited a new person. An organization, if an owner used its keys.
+    pub by: IdentityId,
+    pub person: IdentityId,
+    /// `None` if the person was no member before.
+    pub before: Option<Rights>,
+    /// `None` after a removal.
+    pub after: Option<Rights>,
+}
+
+impl AccessChange {
+    /// True if the person can do something that was not possible before.
+    pub fn gives_more(&self) -> bool {
+        let rights = |one: Option<Rights>| one.map(|one| (one.role, one.history));
+        rights(self.after) > rights(self.before)
+    }
+}
+
 impl Member {
+    fn rights(&self) -> Rights {
+        Rights {
+            role: self.role,
+            history: self.history,
+        }
+    }
+
     fn has_same_rights(&self, other: &Self) -> bool {
         self.party == other.party
             && self.identity_record == other.identity_record
@@ -39,14 +75,14 @@ pub struct Access {
     /// In home: the newest identity record that a list names.
     pub identity: Option<Hash>,
     /// The people that this list added.
-    pub additions: Vec<Addition>,
+    pub(super) additions: Vec<Addition>,
 }
 
 /// An accepted invitation.
 #[derive(Clone, Copy, Debug)]
-pub struct Addition {
-    pub issuer: IdentityId,
-    pub target: IdentityId,
+pub(super) struct Addition {
+    issuer: IdentityId,
+    target: IdentityId,
     proof_key: SigningPublic,
 }
 
@@ -113,6 +149,25 @@ struct OwnerMarks {
 impl Head {
     pub fn signer_id(&self) -> IdentityId {
         self.access.signer_id(&self.signer)
+    }
+
+    fn changes_from(&self, before: &Self) -> Vec<AccessChange> {
+        let (old, new) = (&before.access, &self.access);
+        let people = old.members.iter().chain(&new.members);
+        let people: BTreeSet<_> = people.map(|member| member.party.id).collect();
+        let rights = |access: &Access, id: IdentityId| access.member(&id).map(Member::rights);
+        let change = |person: IdentityId| {
+            let mut added = new.additions.iter().filter(|one| one.target == person);
+            AccessChange {
+                revision: self.save.revision,
+                by: added.next().map_or(self.signer_id(), |one| one.issuer),
+                person,
+                before: rights(old, person),
+                after: rights(new, person),
+            }
+        };
+        let changes = people.into_iter().map(change);
+        changes.filter(|one| one.before != one.after).collect()
     }
 
     pub fn point(&self) -> SectionPoint {
@@ -183,14 +238,12 @@ impl Line {
         self.saves.push(head);
     }
 
-    /// Who added whom, oldest first.
-    pub fn additions(&self) -> impl Iterator<Item = &Addition> {
-        let lists = self
-            .saves
-            .chunk_by(|a, b| a.access.address == b.access.address);
-        lists
-            .filter_map(|saves| saves.first())
-            .flat_map(|head| &head.access.additions)
+    /// Every change of the members after this revision, oldest first.
+    pub fn access_changes(&self, after: u64) -> Vec<AccessChange> {
+        let saves = self.saves.iter().zip(self.saves.iter().skip(1));
+        let lists = saves.filter(|(old, new)| old.access.address != new.access.address);
+        let later = lists.filter(|(_, new)| new.save.revision > after);
+        later.flat_map(|(old, new)| new.changes_from(old)).collect()
     }
 
     pub fn head(&self) -> Result<&Arc<Head>> {

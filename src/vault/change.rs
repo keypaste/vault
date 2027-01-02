@@ -433,25 +433,28 @@ impl<'a> Change<'a> {
         let head = open.line.head()?;
         let (old, section, vault) = (&head.access, open.line.section, open.line.vault);
         let (owner, me) = (self.file().owner(vault)?, self.session.identity.body.id);
-        // An invitation names the person who signs the list.
-        let by_entity = owner.is_owned_by(&me) && next.receipt.is_none();
-        let needs_owner = next.source.is_some()
+        let is_owner = owner.is_owned_by(&me);
+        let by_entity = next.source.is_some()
             || next.history_limit.is_some()
+            || old.list.is_first_section
             || owner.address != old.owner.address;
-        ensure(
-            by_entity || !needs_owner,
-            Error::NotAllowed,
-            "only an owner",
-        )?;
+        let can_sign = is_owner && next.receipt.is_none();
+        ensure(can_sign || !by_entity, Error::NotAllowed, "only an owner")?;
         let grants = self.next_grants(head, &owner, &next)?;
         let stays_manager = || {
             let is_mine = |(id, grant): &(_, Grant)| *id == me && grant.role == Role::Manager;
             old.is_manager(&me) && grants.iter().any(is_mine)
         };
-        let may_change = owner.is_owned_by(&me) || stays_manager();
+        let may_change = is_owner || stays_manager();
         ensure(may_change, Error::NotAllowed, "not a manager")?;
         let entity = by_entity.then(|| self.entity_keyring(&owner)).transpose()?;
-        let signer = &entity.as_ref().unwrap_or(&self.session.keyring).current;
+        // Where the own keys are enough, the list shows which owner signed it.
+        let own = owner.owners.iter().find(|one| one.id == me);
+        let signer = match (&entity, own) {
+            (Some(entity), _) => &entity.current,
+            (None, Some(own)) => self.session.keyring.pair(&own.signing, &own.opening)?,
+            (None, None) => &self.session.keyring.current,
+        };
         let record = self.session.address;
         let is_unnamed = section == self.session.home().section
             && old.identity != Some(record)

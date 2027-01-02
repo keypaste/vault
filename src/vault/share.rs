@@ -5,11 +5,11 @@ use super::{Done, Section, Vault};
 use crate::contract::{Error, Hash, IdentityId, Result, SectionId, ensure};
 use crate::crypto::Key;
 use crate::record::{Purpose, Role, Target, Terms};
-use crate::verify::{Access, Addition};
+use crate::verify::{Access, AccessChange, Rights};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Who has access to a section, and who added whom since its first save.
+/// Who has access to a section, and who changed that since its first save.
 #[derive(Clone, Debug)]
 pub struct WhoHasAccess {
     /// The identity or organization that owns the section.
@@ -20,8 +20,8 @@ pub struct WhoHasAccess {
     /// How many of them must sign a change of the owners.
     pub count: usize,
     pub members: Vec<MemberAccess>,
-    /// Signed additions, oldest first. They stay when a person leaves.
-    pub additions: Vec<Addition>,
+    /// Every signed change, oldest first.
+    pub changes: Vec<AccessChange>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,7 +34,7 @@ pub struct MemberAccess {
 }
 
 impl WhoHasAccess {
-    fn new(access: &Access, additions: Vec<Addition>) -> Self {
+    fn new(access: &Access, changes: Vec<AccessChange>) -> Self {
         let members = access.members.iter().map(|member| MemberAccess {
             id: member.party.id,
             identity_record: member.identity_record,
@@ -48,18 +48,18 @@ impl WhoHasAccess {
             owners: owner.owners.iter().map(|owner| owner.id).collect(),
             count: owner.count,
             members: members.collect(),
-            additions,
+            changes,
         }
     }
 
-    /// The members that this person added, and those that they added in turn. Show them before
-    /// the person goes, because a removal takes only the members that it names.
+    /// The members that this person added or gave more rights, and those of them in turn. Show
+    /// them before the person goes, because a removal takes only the members that it names.
     pub fn added_by(&self, person: &IdentityId) -> Vec<IdentityId> {
         let mut found = BTreeSet::from([*person]);
         loop {
-            let more = self.additions.iter();
-            let more = more.filter(|one| found.contains(&one.issuer));
-            let more: Vec<_> = more.map(|one| one.target).collect();
+            let more = self.changes.iter().filter(|one| one.gives_more());
+            let more = more.filter(|one| found.contains(&one.by));
+            let more: Vec<_> = more.map(|one| one.person).collect();
             let before = found.len();
             found.extend(more);
             if found.len() == before {
@@ -71,14 +71,6 @@ impl WhoHasAccess {
             .filter(|id| id != person && found.contains(id))
             .collect()
     }
-}
-
-/// What an invitation gives one person.
-#[derive(Clone, Copy, Debug)]
-pub struct Rights {
-    pub role: Role,
-    /// Always true for an editor or a manager.
-    pub history: bool,
 }
 
 impl Rights {
@@ -93,8 +85,7 @@ impl Vault {
     pub fn who_has_access(&self, section: &Section) -> Result<WhoHasAccess> {
         let open = self.sections.get(&section.id()).ok_or(Error::Locked)?;
         let access = &open.accepted()?.access;
-        let additions = open.line.additions().copied().collect();
-        Ok(WhoHasAccess::new(access, additions))
+        Ok(WhoHasAccess::new(access, open.line.access_changes(0)))
     }
 
     /// Offers access to one person. Nothing is written. A manager or an owner can do this.

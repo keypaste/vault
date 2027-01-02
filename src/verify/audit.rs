@@ -1,6 +1,6 @@
 //! What an owner opens and confirms before signing a check.
 use super::keep::Visit;
-use super::{Comparison, Contents, GivenUp, Head, Line, Reader, compare};
+use super::{AccessChange, Comparison, Contents, GivenUp, Head, Line, Reader, compare};
 use crate::contract::{Error, Id, IdentityId, Place, Result, VersionId};
 use crate::record::Keyring;
 use crate::tree::{CurrentRow, Pointer, changes};
@@ -18,6 +18,8 @@ pub struct Audit {
     /// Revisions before a return that do not open or cannot be compared.
     pub damaged_saves: Vec<u64>,
     pub lost: BTreeSet<(Id, VersionId)>,
+    /// Who came, went or got other rights. A return does not undo this.
+    pub access: Vec<AccessChange>,
 }
 
 /// A save that a return left behind.
@@ -39,6 +41,7 @@ pub fn audit(reader: &Reader<'_>, line: &Line, ring: &Keyring) -> Result<Audit> 
     visit.owned(&newest, true, &mut found.lost)?;
     let (mut tip, mut is_before_return) = (head, false);
     let checked = head.last_check_of(&ring.id);
+    found.access = line.access_changes(checked);
     while tip.save.revision > checked && tip.access.names(&ring.id) {
         let base = line.base(tip);
         let mut open = || {

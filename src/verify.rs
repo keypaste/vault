@@ -31,7 +31,7 @@ pub use identity::accepts_kit_proof;
 pub(crate) use keep::Visit;
 pub use keep::{Heads, KeepSet, keep_set, removable};
 pub use owner::{Owner, check_own_copy, organization_keyring};
-pub use section::{Access, Addition, Head, Line, Member};
+pub use section::{Access, AccessChange, Head, Line, Member, Rights};
 
 /// Reads records of one unchanging state and remembers which ones passed.
 pub struct Reader<'a> {
