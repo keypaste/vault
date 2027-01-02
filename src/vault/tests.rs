@@ -17,6 +17,7 @@ mod copies;
 mod damage;
 mod devices;
 mod keys;
+mod random;
 mod repair;
 mod saves;
 mod service;
