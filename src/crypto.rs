@@ -1,309 +1,418 @@
-//! Version 1 uses the installed libsodium implementation for every cryptographic operation.
-use crate::{INVALID, LIMIT, Result, UNSUPPORTED};
-use std::{
-    ffi::{c_char, c_int, c_void},
-    ptr,
-};
-use zeroize::Zeroizing;
+//! The only calls to libsodium.
+#![allow(unsafe_code)]
+use crate::contract::{Error, Hash, Place, Result};
+use std::ffi::{c_char, c_int, c_ulonglong, c_void};
+use std::ptr;
+use std::sync::Once;
+use zeroize::Zeroize;
 
-const FAILURE: &str = "authentication_or_crypto_failed";
-const ARGON2ID13: c_int = 2;
-const OPS: u64 = 2;
-const MEMORY: usize = 64 * 1024 * 1024;
-const KEY: usize = 32;
-pub(crate) const HEADER: usize = 48;
-pub(crate) const TAG: usize = 16;
-pub(crate) const VAULT: &[u8; 8] = b"VLTEXP\x01\x01";
-pub(crate) const RECEIPT: &[u8; 8] = b"VLTREV\x01\x01";
+mod sodium;
+#[cfg(test)]
+mod tests;
 
-#[cfg_attr(target_env = "msvc", link(name = "libsodium"))]
-#[cfg_attr(not(target_env = "msvc"), link(name = "sodium"))]
-unsafe extern "C" {
-    fn sodium_init() -> c_int;
-    fn sodium_memzero(buf: *mut c_void, size: usize);
-    fn randombytes_buf(buf: *mut c_void, size: usize);
-    fn crypto_pwhash(
-        out: *mut u8,
-        length: u64,
-        password: *const c_char,
-        password_len: u64,
-        salt: *const u8,
-        ops: u64,
-        memory: usize,
-        algorithm: c_int,
-    ) -> c_int;
-    fn crypto_aead_xchacha20poly1305_ietf_encrypt(
-        cipher: *mut u8,
-        written: *mut u64,
-        body: *const u8,
-        len: u64,
-        aad: *const u8,
-        aad_len: u64,
-        secret: *const u8,
-        nonce: *const u8,
-        key: *const u8,
-    ) -> c_int;
-    fn crypto_aead_xchacha20poly1305_ietf_decrypt(
-        out: *mut u8,
-        written: *mut u64,
-        secret: *mut u8,
-        cipher: *const u8,
-        len: u64,
-        aad: *const u8,
-        aad_len: u64,
-        nonce: *const u8,
-        key: *const u8,
-    ) -> c_int;
-    fn crypto_hash_sha256(out: *mut u8, message: *const u8, len: u64) -> c_int;
-}
+pub const NONCE: usize = 24;
+pub const TAG: usize = 16;
+pub const OPENING_PUBLIC: usize = 1_216;
+pub const CIPHERTEXT: usize = 1_120;
+pub const SIGNATURE: usize = 64;
 
-pub(crate) fn init() -> Result<()> {
-    // SAFETY: sodium_init takes no pointers and accepts repeated calls.
-    if unsafe { sodium_init() } < 0 {
-        Err(FAILURE)
-    } else {
-        Ok(())
+/// A secret of fixed length. It stays at one address, and a drop wipes it.
+pub struct Secret<const N: usize>(Box<[u8; N]>);
+
+pub type Key = Secret<32>;
+
+impl<const N: usize> Secret<N> {
+    pub fn random() -> Self {
+        Self::fill(random_into)
     }
-}
 
-pub(crate) fn wipe(bytes: &mut [u8]) {
-    // SAFETY: this is the entire exclusive mutable slice.
-    unsafe { sodium_memzero(bytes.as_mut_ptr().cast(), bytes.len()) }
-}
-
-pub(crate) fn random(bytes: &mut [u8]) {
-    // SAFETY: the buffer is exclusively borrowed for the supplied byte count.
-    unsafe { randombytes_buf(bytes.as_mut_ptr().cast(), bytes.len()) }
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"0123456789abcdef";
-    let mut result = String::with_capacity(2 * bytes.len());
-    for &byte in bytes {
-        result.push(DIGITS[(byte >> 4) as usize] as char);
-        result.push(DIGITS[(byte & 15) as usize] as char);
-    }
-    result
-}
-
-pub(crate) fn identifier() -> String {
-    let mut id = [0; 16];
-    random(&mut id);
-    hex(&id)
-}
-
-pub(crate) fn fingerprint(bytes: &[u8]) -> Result<String> {
-    Ok(hex(&sha256(bytes)?))
-}
-
-pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
-    let mut digest = [0; 32];
-    // SAFETY: SHA-256 writes 32 bytes and reads only the provided slice.
-    if unsafe { crypto_hash_sha256(digest.as_mut_ptr(), bytes.as_ptr(), bytes.len() as u64) } != 0 {
-        return Err(FAILURE);
-    }
-    Ok(digest)
-}
-
-pub(crate) struct Reader {
-    header: [u8; HEADER],
-    key: Box<Zeroizing<[u8; KEY]>>,
-}
-
-impl Reader {
-    pub(crate) fn new(header: [u8; HEADER], prefix: &[u8; 8], password: &[u8]) -> Result<Self> {
-        if password.is_empty() {
-            return Err("empty_password");
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != N {
+            return Err(Error::Damaged(Place::Input));
         }
-        if !header.starts_with(prefix) {
-            return Err(UNSUPPORTED);
+        Ok(Self::fill(|secret| secret.copy_from_slice(bytes)))
+    }
+
+    pub fn bytes(&self) -> &[u8; N] {
+        &self.0
+    }
+
+    fn fill(write: impl FnOnce(&mut [u8])) -> Self {
+        let mut secret = Self(Box::new([0; N]));
+        write(secret.0.as_mut_slice());
+        secret
+    }
+}
+
+// The key of an object stays with each copy of the row that names it.
+impl<const N: usize> Clone for Secret<N> {
+    fn clone(&self) -> Self {
+        Self::fill(|secret| secret.copy_from_slice(self.0.as_slice()))
+    }
+}
+
+impl<const N: usize> Drop for Secret<N> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Secret bytes of any length. A drop wipes them.
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    /// Takes bytes that no earlier reallocation has copied.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Makes zero bytes and lets `write` change them.
+    pub fn filled(length: usize, write: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
+        let mut secret = Self(vec![0; length]);
+        write(&mut secret.0)?;
+        Ok(secret)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Gives up the protection, for bytes that hold no secret.
+    pub fn into_public(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Secret text. A drop wipes it.
+pub struct SecretText(String);
+
+impl SecretText {
+    /// Takes text that no earlier reallocation has copied.
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Argon2id cost inside the limits of the format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cost {
+    passes: u64,
+    memory_kib: usize,
+}
+
+impl Cost {
+    pub fn new(passes: u64, memory_kib: u64) -> Result<Self> {
+        if !(3..=16).contains(&passes) || !(65_536..=1_048_576).contains(&memory_kib) {
+            return Err(Error::InvalidInput);
         }
-        // Keep one allocation for the derived key as ownership moves through verification.
-        let mut key = Box::new(Zeroizing::new([0; KEY]));
-        // SAFETY: bytes 8..24 supply the salt, and the key and password lengths match their buffers.
-        let status = unsafe {
-            crypto_pwhash(
-                key.as_mut_ptr(),
-                KEY as u64,
-                password.as_ptr().cast(),
-                password.len() as u64,
-                header[8..24].as_ptr(),
-                OPS,
-                MEMORY,
-                ARGON2ID13,
+        let memory_kib = usize::try_from(memory_kib).map_err(|_| Error::TooLarge)?;
+        Ok(Self { passes, memory_kib })
+    }
+
+    pub fn passes(self) -> u64 {
+        self.passes
+    }
+
+    pub fn memory_kib(self) -> u64 {
+        self.memory_kib as u64
+    }
+}
+
+// Every other call needs this first. libsodium chooses its code for the processor here.
+fn start() {
+    static START: Once = Once::new();
+    // SAFETY: the function takes nothing and accepts repeated calls.
+    START.call_once(|| done(unsafe { sodium::sodium_init() }.min(0)));
+}
+
+// For calls that fail only when the library itself is broken. libsodium stops the process too
+// when it has no random numbers.
+#[allow(clippy::panic)]
+fn done(status: c_int) {
+    if status != 0 {
+        panic!("libsodium failed");
+    }
+}
+
+fn random_into(bytes: &mut [u8]) {
+    start();
+    // SAFETY: the slice is borrowed for exactly this length.
+    unsafe { sodium::randombytes_buf(bytes.as_mut_ptr().cast(), bytes.len()) }
+}
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    random_into(&mut bytes);
+    bytes
+}
+
+/// SHA-256 of the parts in order, without a joined copy.
+pub fn sha256(parts: &[&[u8]]) -> Hash {
+    start();
+    let mut state = sodium::Sha256::default();
+    let mut hash = [0; 32];
+    // SAFETY: the state has the size that the library reports, and each part gives its length.
+    unsafe {
+        done(sodium::crypto_hash_sha256_init(&mut state));
+        for part in parts {
+            done(sodium::crypto_hash_sha256_update(
+                &mut state,
+                part.as_ptr(),
+                part.len() as c_ulonglong,
+            ));
+        }
+        done(sodium::crypto_hash_sha256_final(
+            &mut state,
+            hash.as_mut_ptr(),
+        ));
+    }
+    Hash(hash)
+}
+
+/// HKDF-SHA-256 with empty salt and 32 output bytes.
+pub fn derive(key: &[u8], info: &[u8]) -> Key {
+    start();
+    let mut seed = Key::fill(|_| {});
+    Key::fill(|out| {
+        // SAFETY: both outputs have 32 bytes, and a null salt has length zero.
+        unsafe {
+            done(sodium::crypto_kdf_hkdf_sha256_extract(
+                seed.0.as_mut_ptr(),
+                ptr::null(),
+                0,
+                key.as_ptr(),
+                key.len(),
+            ));
+            done(sodium::crypto_kdf_hkdf_sha256_expand(
+                out.as_mut_ptr(),
+                out.len(),
+                info.as_ptr().cast::<c_char>(),
+                info.len(),
+                seed.0.as_ptr(),
+            ));
+        }
+    })
+}
+
+pub fn argon2id(input: &Hash, salt: &[u8; 16], cost: Cost) -> Result<Key> {
+    start();
+    let memory = cost.memory_kib.checked_mul(1024).ok_or(Error::TooLarge)?;
+    let mut status = 0;
+    let key = Key::fill(|out| {
+        // SAFETY: the lengths match the buffers, and the cost is inside the limits.
+        status = unsafe {
+            sodium::crypto_pwhash(
+                out.as_mut_ptr(),
+                out.len() as c_ulonglong,
+                input.0.as_ptr().cast::<c_char>(),
+                input.0.len() as c_ulonglong,
+                salt.as_ptr(),
+                cost.passes,
+                memory,
+                sodium::ARGON2ID13,
             )
         };
-        if status != 0 {
-            return Err(FAILURE);
-        }
-        Ok(Self { header, key })
-    }
-
-    pub(crate) fn open(self, cipher: &[u8]) -> Result<crate::buffer::Buffer> {
-        open_bytes(
-            &self.key,
-            self.header.last_chunk().ok_or(INVALID)?,
-            &self.header,
-            cipher,
-        )
+    });
+    // With a valid cost, only missing memory can stop it.
+    if status == 0 {
+        Ok(key)
+    } else {
+        Err(Error::TooLarge)
     }
 }
 
-pub(crate) struct Writer(Reader);
-
-impl Writer {
-    pub(crate) fn fresh(prefix: &[u8; 8], password: &[u8]) -> Result<Self> {
-        let mut header = [0; HEADER];
-        header[..8].copy_from_slice(prefix);
-        random(&mut header[8..]);
-        Ok(Self(Reader::new(header, prefix, password)?))
-    }
-
-    // Consuming the writer binds a fresh salt and nonce to a single encryption.
-    pub(crate) fn seal(self, body: &[u8]) -> Result<Sealed> {
-        if !(1..=LIMIT).contains(&body.len()) {
-            return Err(UNSUPPORTED);
-        }
-        let reader = self.0;
-        let mut bytes = vec![0; HEADER + body.len() + TAG];
-        bytes[..HEADER].copy_from_slice(&reader.header);
-        seal_into(
-            &reader.key,
-            reader.header.last_chunk().ok_or(INVALID)?,
-            &reader.header,
-            body,
-            &mut bytes[HEADER..],
-        )?;
-        Ok(Sealed { bytes, reader })
-    }
-}
-
-pub(crate) fn open_bytes(
-    key: &[u8; KEY],
-    nonce: &[u8; 24],
-    aad: &[u8],
-    cipher: &[u8],
-) -> Result<crate::buffer::Buffer> {
-    if !(TAG + 1..=TAG + LIMIT).contains(&cipher.len()) {
-        return Err(UNSUPPORTED);
-    }
-    let mut clear = crate::buffer::Buffer::new(cipher.len() - TAG)?;
-    open_into(key, nonce, aad, cipher, &mut clear)?;
-    Ok(clear)
-}
-
-pub(crate) fn open_into(
-    key: &[u8; KEY],
-    nonce: &[u8; 24],
-    aad: &[u8],
-    cipher: &[u8],
-    clear: &mut [u8],
-) -> Result<()> {
-    if !(1..=LIMIT).contains(&clear.len()) || cipher.len() != clear.len() + TAG {
-        return Err(UNSUPPORTED);
-    }
-    let mut written = 0;
-    // SAFETY: distinct buffers, exact plaintext capacity, exact AAD length, fixed nonce and key.
-    let status = unsafe {
-        crypto_aead_xchacha20poly1305_ietf_decrypt(
-            clear.as_mut_ptr(),
-            &mut written,
+/// XChaCha20-Poly1305. The tag follows the ciphertext.
+pub fn encrypt(key: &Key, nonce: &[u8; NONCE], context: &[u8], plain: &[u8]) -> Vec<u8> {
+    start();
+    let mut out = vec![0; plain.len().saturating_add(TAG)];
+    // SAFETY: the output has room for the plaintext and the tag.
+    done(unsafe {
+        sodium::crypto_aead_xchacha20poly1305_ietf_encrypt(
+            out.as_mut_ptr(),
             ptr::null_mut(),
-            cipher.as_ptr(),
-            cipher.len() as u64,
-            aad.as_ptr(),
-            aad.len() as u64,
-            nonce.as_ptr(),
-            key.as_ptr(),
-        )
-    };
-    if status != 0 || written != clear.len() as u64 {
-        return Err(FAILURE);
-    }
-    Ok(())
-}
-
-pub(crate) fn seal_into(
-    key: &[u8; KEY],
-    nonce: &[u8; 24],
-    aad: &[u8],
-    body: &[u8],
-    output: &mut [u8],
-) -> Result<()> {
-    if !(1..=LIMIT).contains(&body.len()) || output.len() != body.len() + TAG {
-        return Err(UNSUPPORTED);
-    }
-    let mut written = 0;
-    // SAFETY: the separate output slice has room for the message and tag.
-    let status = unsafe {
-        crypto_aead_xchacha20poly1305_ietf_encrypt(
-            output.as_mut_ptr(),
-            &mut written,
-            body.as_ptr(),
-            body.len() as u64,
-            aad.as_ptr(),
-            aad.len() as u64,
+            plain.as_ptr(),
+            plain.len() as c_ulonglong,
+            context.as_ptr(),
+            context.len() as c_ulonglong,
             ptr::null(),
             nonce.as_ptr(),
-            key.as_ptr(),
+            key.0.as_ptr(),
+        )
+    });
+    out
+}
+
+pub fn decrypt(
+    key: &Key,
+    nonce: &[u8; NONCE],
+    context: &[u8],
+    cipher: &[u8],
+) -> Result<SecretBytes> {
+    start();
+    let length = cipher
+        .len()
+        .checked_sub(TAG)
+        .ok_or(Error::Damaged(Place::Input))?;
+    let mut plain = SecretBytes(vec![0; length]);
+    // SAFETY: the output has room for the ciphertext without its tag.
+    let status = unsafe {
+        sodium::crypto_aead_xchacha20poly1305_ietf_decrypt(
+            plain.0.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            cipher.as_ptr(),
+            cipher.len() as c_ulonglong,
+            context.as_ptr(),
+            context.len() as c_ulonglong,
+            nonce.as_ptr(),
+            key.0.as_ptr(),
         )
     };
-    if status != 0 || written != (body.len() + TAG) as u64 {
-        return Err(FAILURE);
-    }
-    Ok(())
-}
-
-pub(crate) struct Sealed {
-    bytes: Vec<u8>,
-    reader: Reader,
-}
-
-impl Sealed {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(crate) fn verify(self, disk: &[u8], expected: &[u8]) -> Result<()> {
-        if disk != self.bytes {
-            return Err(INVALID);
-        }
-        drop(self.bytes);
-        let verified = self.reader.open(&disk[HEADER..])?;
-        if &*verified != expected {
-            return Err(INVALID);
-        }
-        Ok(())
+    if status == 0 {
+        Ok(plain)
+    } else {
+        Err(Error::Damaged(Place::Input))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn signing_pair(seed: &Key) -> ([u8; 32], Secret<64>) {
+    start();
+    let mut public = [0; 32];
+    let secret = Secret::fill(|secret| {
+        // SAFETY: the public key has 32 bytes, the secret key 64 and the seed 32.
+        done(unsafe {
+            sodium::crypto_sign_seed_keypair(
+                public.as_mut_ptr(),
+                secret.as_mut_ptr(),
+                seed.0.as_ptr(),
+            )
+        });
+    });
+    (public, secret)
+}
 
-    #[test]
-    fn fingerprints_keep_the_full_sha256_digest() -> Result<()> {
-        init()?;
-        assert_eq!(
-            fingerprint(b"abc")?,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        Ok(())
-    }
+pub fn signing_public(seed: &Key) -> [u8; 32] {
+    signing_pair(seed).0
+}
 
-    #[test]
-    fn publication_requires_exact_bytes_and_authenticated_read_back() -> Result<()> {
-        init()?;
-        let body = b"synthetic";
-        let write = || Writer::fresh(VAULT, b"synthetic password")?.seal(body);
-        let sealed = write()?;
-        let mut disk = sealed.bytes().to_vec();
-        disk[HEADER] ^= 1;
-        assert_eq!(sealed.verify(&disk, body), Err(INVALID));
-        let mut sealed = write()?;
-        let disk = sealed.bytes().to_vec();
-        sealed.reader.key[0] ^= 1;
-        assert_eq!(sealed.verify(&disk, body), Err(FAILURE));
-        Ok(())
+/// Returns the public key and the signature.
+pub fn sign(seed: &Key, message: &[u8]) -> ([u8; 32], [u8; SIGNATURE]) {
+    let (public, secret) = signing_pair(seed);
+    let mut signature = [0; SIGNATURE];
+    // SAFETY: the signature has 64 bytes, and the secret key has 64.
+    done(unsafe {
+        sodium::crypto_sign_detached(
+            signature.as_mut_ptr(),
+            ptr::null_mut(),
+            message.as_ptr(),
+            message.len() as c_ulonglong,
+            secret.0.as_ptr(),
+        )
+    });
+    (public, signature)
+}
+
+pub fn verify(public: &[u8; 32], message: &[u8], signature: &[u8; SIGNATURE]) -> bool {
+    start();
+    // SAFETY: the signature has 64 bytes, the public key 32, and the message gives its length.
+    let status = unsafe {
+        sodium::crypto_sign_verify_detached(
+            signature.as_ptr(),
+            message.as_ptr(),
+            message.len() as c_ulonglong,
+            public.as_ptr(),
+        )
+    };
+    status == 0
+}
+
+pub fn opening_public(seed: &Key) -> [u8; OPENING_PUBLIC] {
+    opening_pair(seed).0
+}
+
+fn opening_pair(seed: &Key) -> ([u8; OPENING_PUBLIC], Key) {
+    start();
+    let mut public = [0; OPENING_PUBLIC];
+    let secret = Key::fill(|secret| {
+        // SAFETY: the public key has 1,216 bytes, the secret key and the seed have 32.
+        done(unsafe {
+            sodium::crypto_kem_xwing_seed_keypair(
+                public.as_mut_ptr(),
+                secret.as_mut_ptr(),
+                seed.0.as_ptr(),
+            )
+        });
+    });
+    (public, secret)
+}
+
+/// X-Wing. Returns the ciphertext and the shared secret, or refuses an invalid public key.
+pub fn encapsulate(public: &[u8; OPENING_PUBLIC]) -> Result<([u8; CIPHERTEXT], Key)> {
+    start();
+    let mut ciphertext = [0; CIPHERTEXT];
+    let mut status = 0;
+    let shared = Key::fill(|shared| {
+        // SAFETY: the ciphertext has 1,120 bytes, the secret 32 and the public key 1,216.
+        status = unsafe {
+            sodium::crypto_kem_xwing_enc(
+                ciphertext.as_mut_ptr(),
+                shared.as_mut_ptr(),
+                public.as_ptr(),
+            )
+        };
+    });
+    if status == 0 {
+        Ok((ciphertext, shared))
+    } else {
+        Err(Error::Damaged(Place::Input))
     }
+}
+
+/// X-Wing. Returns the shared secret and the public key of the seed.
+///
+/// An altered ciphertext usually gives another shared secret, not an error.
+pub fn decapsulate(
+    seed: &Key,
+    ciphertext: &[u8; CIPHERTEXT],
+) -> Result<(Key, [u8; OPENING_PUBLIC])> {
+    let (public, secret) = opening_pair(seed);
+    let mut status = 0;
+    let shared = Key::fill(|shared| {
+        // SAFETY: the shared secret has 32 bytes, the ciphertext 1,120 and the secret key 32.
+        status = unsafe {
+            sodium::crypto_kem_xwing_dec(
+                shared.as_mut_ptr(),
+                ciphertext.as_ptr(),
+                secret.0.as_ptr(),
+            )
+        };
+    });
+    if status == 0 {
+        Ok((shared, public))
+    } else {
+        Err(Error::Damaged(Place::Input))
+    }
+}
+
+/// Compares in a time that does not depend on the values.
+pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    start();
+    // SAFETY: both arrays have 32 bytes.
+    unsafe { sodium::sodium_memcmp(a.as_ptr().cast::<c_void>(), b.as_ptr().cast(), 32) == 0 }
 }

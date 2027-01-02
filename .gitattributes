@@ -1,7 +1,1 @@
 *.vault binary
-/vectors/scoped/**/*.object binary
-/vectors/scoped/**/*.head binary
-/vectors/scoped/**/*.backup binary
-/vectors/scoped/**/*.bin binary
-/vectors/scoped/**/identity.json text eol=lf
-/vectors/scoped/*.md text eol=lf

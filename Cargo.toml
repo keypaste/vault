@@ -2,48 +2,38 @@
 name = "vault"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.99.1"
 license = "MIT"
-description = "Encrypted vault library for scoped groups and portable v1 snapshots"
+description = "Encrypted vault engine"
 repository = "https://github.com/keypaste/vault"
 publish = false
 
-[features]
-scoped = []
-scoped-experiment = ["scoped"]
-keepass-exchange = ["scoped", "dep:chrono", "dep:roxmltree", "dep:flate2"]
+[workspace]
 
 [dependencies]
-chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std"] }
-roxmltree = { version = "0.20.0", optional = true }
-base64 = "0.22.1"
-flate2 = { version = "1.1.11", optional = true, default-features = false, features = ["rust_backend"] }
-memmap2 = "0.9"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-zeroize = { version = "1.9", features = ["derive"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+keypaste-cbor = { git = "https://github.com/keypaste/cbor", rev = "970c41859d0686a539834000b640be204be01e55" }
+# "hooks" gives the limit on the steps of a statement.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "limits"] }
+unicode-normalization = "0.1.26"
+zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+# Reads the expected results of the example vaults. No release contains it.
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+arithmetic_side_effects = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [profile.release]
 codegen-units = 1
-
-[[bench]]
-name = "lookup"
-harness = false
-
-[[example]]
-name = "scoped_exchange"
-required-features = ["keepass-exchange"]
-
-[[example]]
-name = "scoped_conformance"
-required-features = ["scoped"]
-
-[workspace]
-members = ["bindings/c"]
-default-members = ["."]
-resolver = "3"

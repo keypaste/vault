@@ -1,0 +1,149 @@
+# Vault architecture
+
+**Version 1 · Not yet used for real data.** [Exact bytes](../FORMAT.md)
+
+A vault has one owner and one or more sections. The owner is an identity or an organization. An identity is a person, an app or a build runner, with its own keys, unlock box, recovery code and file. A section contains items.
+
+The engine has no network, clock, log, user interface or hardware access. [`vault`](../src/vault.rs) is its interface. All four stages are built.
+
+```text
+Identity keys → named copy in the section access list
+                         ├─ current key → current list → items → files
+                         └─ history key → earlier versions and files
+```
+
+Each section has its own random keys. The owner always has a copy of both. A reader opens current items and optionally history. An editor also saves. A manager also changes membership. Only an owner can go back or sign a check.
+
+## Commands
+
+A handle is temporary access to an open vault or section. A save point is a section ID, revision and save hash. Unlock and take changes need the last known points, or an explicit first use on this device.
+
+Every command can give locked, not allowed, missing, damaged, too large, busy, storage failure or needs newer app. **Damage in one place is reported and never blocks another.** Only the check and cleanup of that section wait, until an owner repairs or gives up the part. `P` means last known save needed, older than last seen or does not match last seen. `W` means out of date or maybe saved. `I` means invitation not proven or invitation expired or used.
+
+The state is **not checked by owner** until a check covers the save. In an organization's first section, every owner's check must cover it.
+
+| Command | Necessary input | Result | Other errors |
+|---|---|---|---|
+| Create | Factors, cost, storage, then the typed code | Recovery code, then vault and home | did not open, maybe saved |
+| Unlock | File, factors and optional device key, or recovery code, points, file or service order | Challenge on request, or handle, points | P, did not open |
+| Open section | Section ID, full unlock for owner keys | Section handle, point | did not open |
+| Lock | Handle | Keys cleared | |
+| List sections | Vault handle | Expected IDs, points, check states | P |
+| List items | Section | Names, usernames, sites, tags, kinds, dates, clashes. No secret | |
+| Read one value, read file | Item, version, field or file IDs | Value or bytes | clash |
+| Show history | Item | Versions, erased IDs | |
+| Save changes | Edits, reviewed versions, a source for each file | New versions | W, clash |
+| Move item | Source version, destination section in the same file | New item without folder or project, source deleted | W, clash |
+| Create section or organization | Vault, or first section | Section ID, first save | W |
+| Create invitation | Purpose, target's identity record or device keys, rights, time, expiry | Secret and package | I |
+| Accept invitation | Recipient keys, package, secret, time | Proof | I |
+| Confirm invitation | Package, proof, secret, time | Added member or device | W, I |
+| Show who has access and who changed it | Section | Grants and signed changes | |
+| Change role | Member, role, history flag, newer identity record | New list | W |
+| Remove accounts | Exact member IDs | New list and keys | W |
+| Check new keys | Owner, point, then the confirmed loss | Deleted and erased counts, changes of access, undone saves, parts given up, old values that do not open, then signed check or failing places | out of date |
+| Give up | Owner, section or damaged part, then the confirmed loss | What is lost, then a save without it | out of date |
+| Go back to an earlier version | Owner, kept save, members to remove | New save and keys, undone saves | W |
+| Propose owners | New roster, count, proof, newer identity records | Proposal without votes | W, I |
+| Vote | Proposal, own keys | Proposal with one more vote | W, more owners must sign |
+| Change owners | Proposal with votes | Signed rule, sections left to renew | W, more owners must sign |
+| Change password, factors, cost or code | Unlock of each identity, replacements, typed new code | New keys and boxes, identities and sections not done | W, did not open |
+| Check new code | Waiting key change, typed code | Yes or no. Nothing opens | did not open |
+| Prove the code | Code, service name, purpose, challenge | Kit proof | did not open |
+| Change history limit | Owner, section, 1 to 1,000, initially 10 | New list | W |
+| Confirm a shared section | Section, the person's consent | Bookmark | W |
+| Leave a shared section | Member, section | Removed from this file only. The app must tell the owner | W |
+| Clean up | File | Deleted block count, sections that wait | |
+| Remove device | Device public key, factors | New keys, sections to renew | W |
+| Renew | Section | New section keys | W |
+| Make a device file | Inviting record and device key, or code. Accepted saves | New file, points | P, did not open |
+| Give changes | Starting and accepted points | Signed chain and locked blocks | P, out of date |
+| Take changes | Records, blocks, points | Accepted points, revised and refused drafts, clashes, items gone | W, P, clash, I, more owners must sign |
+| Take without a bookmark | Owner, section not renewed, the person's consent | As take changes | W |
+| Make a draft again | Accepted saves, the person's consent | Sections, earlier points | P |
+| Settle a refused draft | Section, edits to keep | New versions, draft forgotten | W |
+| Compare with last seen save | Point | Match or extension | P |
+| Back up | New destination, unlock material | Verified portable file | did not open, maybe saved |
+| Mend | Opened backup | Count of damaged or missing blocks replaced | |
+| Restore | Backup, new destination, its factors or code, points | Separate file, older sections | did not open |
+| Check vault | Sections | Failing places, also of the database | |
+
+## Opening
+
+Verify the identity record and keyring. The factors need only the unlock box, the code only the recovery box. Report damage to the other. A device copy requires the device key and all selected factors. Give the same failure for any wrong combination.
+
+Refuse a file older than the [remembered value](../FORMAT.md#sqlite-file). Several processes join their values, because overwriting could lower a point.
+
+An opening compares every save since the last check. Thus the app checks and cleans up regularly.
+
+Home bookmarks identify the expected sections and minimum points. Show a missing one before a save, because the save writes it. [Invalid content](../FORMAT.md#invalid-content) says what opens beside a fault.
+
+**One rule for exposed keys.** Removal of a device, or a new password, factor or code, always replaces the identity's keys. In a private vault, one transaction changes the identity record, owner record, boxes and every section that opens. The command returns the others as not done. These can only be read until the owner goes back there. Keep earlier keys while a kept state or draft needs them.
+
+With shared sections, it changes each section that the identity owns or manages. The others wait for a manager or owner, who lists the newest identity record. Until then the old keys still work there. An owner of an organization first needs a new owner record.
+
+**Work identity.** The factors lock its box, never the private keys. If a key file is its only factor, never store that file in the private vault: the private code would then lead to the work box. A changed factor locks both identities' boxes again. Files with one challenge open with one hardware touch, but this shows that they belong together.
+
+**Recovery code.** A new code waits in memory until the person types it. The command tries it against the new box. If it fails, nothing is written. Give and take changes never accept or return a code.
+
+A draft is joined when its section has new keys.
+
+A device that syncs prepares a change of keys or access in memory, and writes it only after the service accepts it. The save of a key change [names the last save](../FORMAT.md#ordering-service) of each section under the old keys. The file does not say that it syncs: the app keeps this. Invite the first computer. Otherwise, after another device changes the keys, only the code opens them there.
+
+## Changes
+
+**Nothing disappears unseen.** Each holder [compares a save with the one before it](../FORMAT.md#comparison-with-the-save-before), also on opening.
+
+Move item creates a new item ID and new object keys. One transaction saves the destination and deletes the source. With a service, delete the source only after the destination save is accepted.
+
+**Offline edits.** [Join the draft](../FORMAT.md#joining-a-draft). Both values of a clash stay until someone chooses. The other one stays for one more change.
+
+**Refused and undone work.** Keep a refused draft on the device. It is the only draft of its section, so settle it before new edits. An editor can save values from it, or from undone saves, as its own edits.
+
+**Erasing a secret.** A deletion keeps earlier values up to the history limit. To erase the last one, save more deletions until they fill the limit, then check and clean up.
+
+Give changes never includes keys or a factor box outside its device delivery.
+
+## Access
+
+Use [one exchange](../FORMAT.md#invitations) for members, devices and owners. Keep the secret separate from the package.
+
+A list names [identity records](../FORMAT.md#identity-keys). A record after the first proves who chose the keys, not who holds them. Take it from the service, which [knows the accepted one](../FORMAT.md#ordering-service).
+
+A removal changes the list, both section keys and the save together. Show whom the removed person added or gave more rights, and let the owner name them too. An offline copy still opens what it held.
+
+### Organization
+
+The first section holds the directory. Only owners open it, each with its own keys. Each owner record holds [a copy of the organization's keys](../FORMAT.md#organizations) for every owner. Thus damage in the first section never stops a renewal. An owner votes only after its own copy opens and has all earlier keys. The app carries the proposal between owners. One owner still reads everything. If the count equals the number of owners, one lost owner freezes the roster permanently.
+
+**Removing an owner.** One transaction writes the owner record with new organization keys and the first section. Then each other section gets new keys. A removed owner who is also a member loses those rows. Then that person's code, keys and old copies open nothing saved afterwards.
+
+If this stops halfway, each other section is [not renewed](../FORMAT.md#section-access): readable, but holders who know the new record refuse a save there. Any remaining owner can renew them.
+
+**An owner who lost everything** recovers the identity with the own code and changes its keys. Then an owner record names the new identity record and new organization keys, and each section is renewed.
+
+The accepted first-section save decides which owner record counts. A dishonest service that helps a removed owner can still mislead a newcomer, who has no earlier save point. Whoever adds someone gives them the newest point.
+
+## Owner checks
+
+**One check covers everything before it, and itself.** An owner opens its copy and each save since the last check. It sees and confirms each loss, so cleanup continues. Only an older value that does not open still holds it back, until someone repairs it, the owner gives it up or it leaves the history. A check says nothing about a member's copy.
+
+**Going back** keeps today's members, except those removed, and today's bookmarks. An edit made on an undone save then appears as a clash. The next check lists each undone save with its signer and changed items.
+
+**Giving up** keeps [everything that opens](../FORMAT.md#give-up), but nothing that going back undid. First mend from a backup. Show everything that it drops. Nothing is written until the owner confirms this.
+
+## Local file
+
+Reject side files on import. Use defensive SQLite, trusted schema off, no extensions or memory mapping, and a 3 MiB row limit. Check schema, version, cost and size before decoding. Only import, backup, restore and check vault test the whole database.
+
+Use DELETE journaling, EXTRA synchronization, secure deletion and full filesystem sync. One immediate transaction compares heads, writes blocks, updates heads and verifies. If the commit is uncertain, return maybe saved.
+
+A backup is a new file with the factor box. Reopen it. Cleanup keeps the [keep set](../FORMAT.md#owner-check).
+
+**Restore** makes a separate file, which opens with the password or code of its time.
+
+## Limits
+
+Platform key erasure, conversion, physical cleanup, real hardware keys and power loss remain unverified. A false value with good signatures can pass. A thief with the current keys can change them before the owner does. A service sees identity IDs, roles, public keys, sizes, times and which blocks are new or dropped. It can show two devices different saves, until they compare points. With a thief's help, it can give a false identity record. Signatures do not resist a quantum computer, but [a later method](../FORMAT.md#a-later-signature-method) can follow. An editor can pause a section with one bad save until an owner goes back. Someone who can change the file can add a longer record, which gives needs newer app. On first use, nothing shows whether an old key changed a section that is not renewed. A manager can give a member a false copy. The member sees who signed it, and any manager or owner repairs it. A manager can remove everyone. Going back returns the values, but each person needs a new invitation. After going back, a new history limit or a renewal, nothing shows which owner signed the list. People in a section see each other's past keys and number of devices. If no owner's copy of the organization's keys opens in any file or backup, no section can be renewed.
+
+Run `python3 -B model/run.py` with SQLite 3.37+ and libsodium 1.0.22. Each paired test removes one protection and shows the harm.

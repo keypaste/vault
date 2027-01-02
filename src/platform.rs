@@ -1,47 +1,106 @@
-//! Filesystem operations whose guarantees depend on the host operating system.
-
-use crate::{IO, Result};
+//! Checks of a vault path that depend on the operating system.
+//!
+//! SQLite holds locks that a Unix process loses when it closes any handle of the same file.
+//! So no check here opens a file that exists on Unix.
+use crate::contract::{Error, Result};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-pub(crate) use unix::{close, lock_file, regular, replace, single_file};
+#[cfg_attr(unix, path = "platform/unix.rs")]
+#[cfg_attr(windows, path = "platform/windows.rs")]
+mod system;
 
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub(crate) use windows::{close, lock_file, publish_new, regular, replace, single_file};
+pub use system::single_file;
 
-// Anchor relative paths without resolving the final component through a symbolic link.
-pub(crate) fn local_path(path: &Path) -> Result<PathBuf> {
-    #[cfg(windows)]
-    windows::validate_path(path)?;
-    let name = path.file_name().ok_or(IO)?;
-    if !path
-        .as_os_str()
-        .as_encoded_bytes()
-        .ends_with(name.as_encoded_bytes())
-    {
-        return Err(IO);
+const JOURNAL: &str = "-journal";
+
+/// What may lie beside the file.
+#[derive(Clone, Copy)]
+pub enum Beside {
+    Nothing,
+    /// An interrupted save of this file leaves its rollback journal.
+    Journal,
+}
+
+fn failure(error: &io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::NotFound => Error::Missing,
+        _ => Error::Storage,
     }
-    let parent = path.parent().ok_or(IO)?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
+}
+
+/// Resolves the folder but never a link in the last position.
+pub fn local_path(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().ok_or(Error::InvalidInput)?;
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
     };
-    Ok(fs::canonicalize(parent).map_err(|_| IO)?.join(name))
+    let local = system::folder(folder)
+        .map_err(|error| failure(&error))?
+        .join(name);
+    system::name(&local)?;
+    Ok(local)
+}
+
+/// Makes an empty file that only this user can read. Refuses any file that is there.
+pub fn create_new(path: &Path) -> Result<()> {
+    match system::new_file().open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Error::InvalidInput),
+        Err(error) => Err(failure(&error)),
+    }
+}
+
+/// As `create_new`, but accepts a file without content.
+///
+/// With a journal beside it, the content can be a first save that stopped. SQLite decides then.
+pub fn create_empty(path: &Path) -> Result<()> {
+    match create_new(path) {
+        Err(Error::InvalidInput) => {
+            let length = fs::symlink_metadata(path)
+                .map_err(|error| failure(&error))?
+                .len();
+            let stopped = fs::symlink_metadata(beside(path, JOURNAL)).is_ok();
+            if length == 0 || stopped {
+                Ok(())
+            } else {
+                Err(Error::InvalidInput)
+            }
+        }
+        made => made,
+    }
+}
+
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(ending);
+    name.into()
+}
+
+pub fn has_side_file(path: &Path, allowed: Beside) -> bool {
+    let refused = match allowed {
+        Beside::Nothing => ["-wal", "-shm", JOURNAL].as_slice(),
+        Beside::Journal => &["-wal", "-shm"],
+    };
+    refused
+        .iter()
+        .any(|ending| fs::symlink_metadata(beside(path, ending)).is_ok())
+}
+
+/// Removes a file that this process made, with the journal of a save that stopped.
+pub fn remove_file(path: &Path) -> Result<()> {
+    remove_journal(path)?;
+    fs::remove_file(path).map_err(|error| failure(&error))
+}
+
+pub fn remove_journal(path: &Path) -> Result<()> {
+    match fs::remove_file(beside(path, JOURNAL)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failure(&error)),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn create_test_dir(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-    }
-    #[cfg(windows)]
-    fs::create_dir(path).unwrap();
-}
+mod tests;
