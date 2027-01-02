@@ -75,7 +75,7 @@ It reduces the hash `h` modulo the group order. The encoding of `[s]B − [h]A` 
 - The method starts with a key change. The old key signs the first record that names the new key. An Ed25519 seal alone then names another key and is refused.
 - Count the parts first. A reader that does not know the method checks the Ed25519 signature, does not compare the key and gives needs newer app.
 
-Wrap method 1 is X-Wing (ML-KEM-768 and X25519), `draft-connolly-cfrg-xwing-kem-10`, pinned here to `crypto_kem_xwing` in libsodium 1.0.22. Seeds are 32 bytes, public keys 1,216, ciphertexts 1,120 and shared secrets 32.
+Wrap method 1 is X-Wing (ML-KEM-768 and X25519), `draft-connolly-cfrg-xwing-kem-10`, pinned here to `crypto_kem_xwing` in libsodium 1.0.22. Public keys have 1,216 bytes, ciphertexts 1,120 and shared secrets 32.
 
 With seed bytes 0–31 and encapsulation input bytes 0–63, the SHA-256 of public key, ciphertext and shared secret:
 
@@ -133,9 +133,9 @@ A record has at most 32 devices, an identity or owner chain at most 4,096 record
 
 A successor that removes a device or changes the code has two new keys, absent from every earlier record of the chain. A changed factor does too, but no reader can see that. A higher Argon2id cost alone keeps the keys.
 
-Each record after the first is named at position 8 of a new access list in home. Both have the same home, ID and public keys. The record named before is in the chain. A return can name it too. A key change writes this list and the new owner record together. **[2]** [That save decides](#ordering-service) which record counts.
+Each record after the first is named at position 8 of a new access list in home. Both have the same home, ID and public keys. The record named before is in the chain. A return can name it too. A key change writes this list and the new owner record together.
 
-**[3] Named identities.** Member rows, owner rows and invitations name an identity record. Its chain proves that the ID belongs to the keys. While an ID stays listed, its next record is the same or a later one in that chain.
+**[3] Named identities.** Member rows, owner rows and invitations name an identity record. Its chain ties the ID to the keys, but does not prove that this person holds them. While an ID stays listed, its next record is the same or a later one in that chain.
 
 ## Invitations
 
@@ -190,13 +190,13 @@ keyCopy = wrap(owner's openingPublic,"organization",
                organizationID + owner's ID,pad(C(organizationKeyring)))
 ```
 
-The keyring matches the keys in the record.
+The keyring matches the keys in the record. If it lacks an earlier pair, an owner uses its own copy in an earlier record.
 
-`C(votes)` lies beside the record. Each vote is a byte string `sign(ownerSigningSeed,"vote",[recordHash])`. A writer sorts votes by signing key. Only valid votes from different keys of the preceding roster count. The first record needs the vote of its one owner. A missing row counts as no votes. Without enough votes, a record is a proposal and never the newest.
+`C(votes)` lies beside the record. Each vote is a byte string `sign(ownerSigningSeed,"vote",[recordHash])`. A writer sorts votes by signing key. Only valid votes from different keys of the preceding roster count. The first record needs the vote of its one owner. Without enough votes, a record is a proposal and never the newest. A device then asks the service for more, and stores votes only when they are enough.
 
-**Vote only for keys that you hold.** An owner who stays first opens its own key copy in the record and compares both public keys. Otherwise one owner could keep the new keys alone. An owner who leaves votes only after every staying owner.
+**Vote only for keys that you hold.** An owner who stays first opens its own key copy in the record. It must have the keys of each record in the chain, so that no owner keeps some alone. An owner who leaves votes only after every staying owner.
 
-Count is 1 through the number of owners. Each successor needs at least `max(oldCount,newCount)` different votes from the preceding roster. An addition requires one purpose 2 receipt, at most one per record. Otherwise the receipt is null.
+Count is 1 through the number of owners. Each successor needs at least `max(oldCount,newCount)` of these votes. An addition requires one purpose 2 receipt, at most one per record. Otherwise the receipt is null.
 
 A record that removes an owner, or replaces an owner's keys, has new organization keys.
 
@@ -219,17 +219,17 @@ An access list is a signed block with label `access` and these positions:
 The first signed list's hash is `S`. The owner signs this list.
 A later list with the same owner record has the entity signature. **[3]** An individual owner can also sign it. So can a manager of the preceding list who is still a manager, with its key in the new list. **[1]** A later owner record requires the new owner's signature on the list and the signed succession above.
 
-**Not renewed.** A section that names an earlier record than `"O"+V` is not renewed. So is a home that does not name the newest identity record, unless it is the first. It can be read, and only a renewal changes it. If the [remembered value](#sqlite-file) has the newest owner record, such a section is exactly at its remembered save. Otherwise it is refused. **[2]** A device takes it only at its bookmark.
+**Not renewed.** A section that names an earlier record than `"O"+V` is not renewed. So is a home that does not name the newest identity record, unless it is the first. It can be read, and only a renewal changes it. If the [remembered value](#sqlite-file) has the newest owner record, such a section is exactly at its remembered save. Otherwise it is refused. **[2]** A device takes it only at its bookmark. **[4]** If that one is false or gone, the owner must agree first.
 
-Going back requires the entity signature. It can also renew the section. **[4]** In the first section it keeps the same owner record. **[1]** Its source is any kept save from the [retention point](#owner-check) through the predecessor. The signer opens the source, except when [giving up](#give-up). Each current version of the source, also of several, is written again with the same content and a new version ID. Each bookmark keeps its value from the newest save that opens it. One that is not in the source starts again at step 1 without history.
+Going back requires the entity signature. It can also renew the section. **[4]** In the first section it keeps the same owner record. **[1]** Its source is any kept save from the [retention point](#owner-check) through the predecessor. The signer opens the source, except when [giving up](#give-up). Each current version of the source, also of several, is written again with the same content and a new version ID. Each bookmark keeps its value from the newest save that opens it. A false one gets the accepted save. One that is not in the source starts again at step 1 without history.
 
 **[3]** Every section except an organization's first section starts without member rows. There each new member requires one purpose 0 receipt with the same record, role and history. Its issuer signed this list personally, never with the organization's key. A list has at most one receipt. Otherwise position 8 is null. A role change or new keys need no receipt.
 
 **[3]** When going back, each row is a preceding row with a fresh copy. An omitted row removes a member.
 
-**[4]** The organization signs the list of its first section. Its rows are exactly the owners' records as managers, also after going back. Position 8 is null. The service [decides](#ordering-service) which section is first. A renewal never lists a removed owner.
+**[4]** The organization signs the list of its first section. Its rows are exactly the owners' records as managers, also after going back. Position 8 is null. A renewal never lists a removed owner.
 
-**[3]** A member row is `[identityRecordHash, role, history, H(copy)]`. IDs and keys are unique across holders, including the owner. Role 1 is reader, 2 editor and 3 manager. The history flag is true for editors, managers and the owner.
+**[3]** A member row is `[identityRecordHash, role, history, H(copy)]`. IDs and keys are unique across holders, including the owner. No row has a key of an individual owner with another ID. Role 1 is reader, 2 editor and 3 manager. The history flag is true for editors, managers and the owner.
 
 Each list uses independent fresh 32-byte current and history keys. All copies use the same keys. The history key is present exactly when the holder has history.
 
@@ -245,7 +245,7 @@ A copy is 1,257 bytes with history and 1,225 without it. **[3]** If it does not 
 The signed array with label `save` is
 `[S, revision, previousSaveHash, listHash, currentTopHash, historyTopHash, check]`.
 
-Revision 1 alone has a null predecessor. Its list hash equals `S`. Every later revision adds one to its predecessor in the same section. A save keeps that list or introduces its direct successor. The successor's positions 3 and 4 then equal the preceding save's list hash and save hash. A reader checks back to creation, also for used proof keys.
+Revision 1 alone has a null predecessor. Its list hash equals `S`. Every later revision adds one to its predecessor in the same section. A save keeps that list or introduces its direct successor. A reader checks back to creation, also for used proof keys.
 
 A save has one accepted successor. The file transaction or the [ordering service](#ordering-service) chooses it. Any other one is a draft.
 
@@ -262,9 +262,9 @@ A new list locks both edges again and keeps the objects. A pointer is `[address,
 
 ### Owner check
 
-A check is a save with `true` at position 7, otherwise null. It has the same list and tops as its predecessor. Its signer is an individual owner in the owner record of that save. It covers all earlier saves and itself.
+A check is a save with `true` at position 7, otherwise null. It has the same list and tops as its predecessor. Its signer is an individual owner in the owner record of that save.
 
-The signer opens its own copies, for an organization also the key copy. It opens each save after the retention point and compares it with its base. Every current value and file of the newest save must open. It first confirms [every loss](docs/ARCHITECTURE.md#owner-checks). **[4]** In the first section it starts at its own last check, or at the first save that names it.
+The signer opens its own copies, for an organization also the key copy with all earlier keys. It opens each save after the retention point and compares it with its base. Every current value and file of the newest save must open. It first confirms [every loss](docs/ARCHITECTURE.md#owner-checks). **[4]** In the first section it starts at its own last check, or at the first save that names it.
 
 **Retention.** The retention point is the last check in the section, or the first save without a check. **[4]** In the first section, it is the lowest last check of all current owners. For an owner without a check, the first save that names the owner counts.
 
@@ -276,7 +276,7 @@ The signer opens its own copies, for an organization also the key copy. It opens
 - for each section, all blocks that a save from the retention point through the head reaches, with its locked copies. **[3]** A holder starts at the first of these saves whose list names it. Several keyrings keep what any of them needs;
 - **[2]** for each draft, all blocks from the save on which it started.
 
-**Each section apart.** If damage, newer content or a missing or refused head hides what a section needs, nobody can tell which blocks these are. Damage in an older kept value does this too. A check that confirms this loss does not release cleanup. While a section waits, cleanup deletes only blocks that open as content of an earlier save of another section. Addresses that are only named and locked copies do not count.
+**Each section apart.** Damage, newer content, or a missing or refused head can hide what a section needs, also in an older kept value. Then the section waits, even after a check that confirms the loss. Meanwhile cleanup deletes only blocks that open as content of an earlier save of another section.
 
 ### Give up
 
@@ -284,7 +284,7 @@ An owner can drop a part that never opens, after confirming [this loss](docs/ARC
 
 **Part of a section.** This is a return whose source is the predecessor, which need not open. Follow the bases from the predecessor through the kept saves. Each item takes its content from the first that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. A save that a return undid gives only bookmarks. An item that an undamaged part of a later list does not have stays out. Unnamed items, damaged history pages and earlier versions that do not open are listed and left out. If no kept save of home or a first section opens, its next save is empty.
 
-**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This signed deletion explains the missing point. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. It can also leave a shared section that opens. The member stays listed. **[2]** If another device still has the section, its next save writes the bookmark again.
+**A whole section.** If the section is refused or none of its kept saves opens, one transaction deletes its bookmark and its `head` rows. This signed deletion explains the missing point, and going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file, also to leave a shared section that opens, and stays listed. **[2]** If another device still has the section, its next save writes the bookmark again.
 
 ## Comparison with the save before
 
@@ -328,13 +328,13 @@ Parts count from 1. `added` names every block that this save needs and its prede
 - A new identity record replaces the boxes and deliveries of the one before.
 - **The service counts needs for each section and identity.** It deletes a block only when none needs it.
 
-The first identity record and its boxes go with the first save of home, votes with the save that first names their record.
+The first identity record and its boxes go with the first save of home, votes with the save that first names their record. An owner also gets each section that is not renewed.
 
 **One order for records.** An identity or owner record counts only through the accepted save that first names it, in home or in an organization's first section. Otherwise a stolen old key could sign a rival. Thus a key change includes home, with a return if home does not open. A vault starts with its home or first section. **[4]** The service refuses `true` at position 9 in any other. **[2]** It also refuses a save of another section that names an older owner record than this one.
 
 **An identity has one home.** After that home is accepted, the service refuses any other first record or home for this ID.
 
-**[3]** A new or changed row names the identity record that counts now: the one that the accepted home save names, or the first one sent with home. Without an accepted home, only a first record can be named. A row is changed if its identity record, role or history flag differs from the preceding list. An unchanged row can name an earlier record.
+**[3]** A new or changed row names the identity record that counts now: the one that the accepted home save names, or the first one sent with home. Without an accepted home, only a first record can be named. A row is changed if its identity record, role or history flag differs from the preceding list.
 
 **Key or access change.** Change the file only after acceptance. The save that names a new owner record also raises each other section's bookmark to its accepted save. The request names these saves. The service refuses it if one is older.
 
@@ -359,7 +359,7 @@ The root has depth zero. All rows match the path. A count is the leaf length or 
 
 A current row is `[itemID, versions]`. Versions are 1–16 triples in increasing version ID order. A live triple is `[versionID, summaryPointer, detailsPointer]`. A deletion is `[versionID,null,null]`. More than one triple with any live value is a clash.
 
-A version ID is `u64(step) + random16`. The first step is 1. Each change uses one more than the largest step of that item in the base, counting current, earlier and erased IDs.
+A version ID is `u64(step) + random16`. Each change uses one more than the largest step of that item in the base, counting current, earlier and erased IDs.
 
 ## Items
 
@@ -406,7 +406,7 @@ Field values are text, except where bytes are named:
 
 Another form is no damage.
 
-A bookmark is an item of kind 13 in home. **[4]** An organization keeps its bookmarks in its first section. **[1]** Elsewhere this kind has no effect. Details 8 contains `{1:V,2:S,3:acceptedRevision,4:acceptedSaveHash}`. Its item ID is the first 16 bytes of `H("KPV2 bookmark" + S)`. There is no self-bookmark. The section has at least this revision, with this hash at it. One transaction writes a new section and its bookmark. Each check raises the bookmark. Check home last. **[2]** Raise it only after the service accepts that save. If two devices raise one bookmark, every current version with content counts, also beside a deletion.
+A bookmark is an item of kind 13 in home. **[4]** An organization keeps its bookmarks in its first section. **[1]** Elsewhere this kind has no effect. Details 8 contains `{1:V,2:S,3:acceptedRevision,4:acceptedSaveHash}`. Its item ID is the first 16 bytes of `H("KPV2 bookmark" + S)`. There is no self-bookmark. The section has at least this revision, with this hash at it. Otherwise it is refused. **[4]** In a first section, any owner can write a false one. That only warns, and an owner's next save in the named section corrects it. **[1]** One transaction writes a new section and its bookmark. Each check raises the bookmark. Check home last. **[2]** Raise it only after the service accepts that save. If two devices raise one bookmark, every current version with content counts, also beside a deletion.
 
 A section without a readable bookmark opens as **not confirmed by home**. Its next save writes the bookmark. A home bookmark names only a section with a copy for that identity, or of an organization that it owns.
 
@@ -460,17 +460,15 @@ Each fault closes only what its row names.
 | SQLite schema, head name, identity record or the private vault's owner record | The file is refused |
 | Unlock box or recovery box | That way in is closed, the other one opens. A key change replaces the box |
 | **[4]** The owner record of another vault | The sections of that vault are refused |
-| A signed record of a section, its remembered or bookmark point, or a missing head | The section is refused or missing. A received save is refused and the accepted one stays |
-| No readable bookmark for a section | Not confirmed by home |
+| A signed record of a section, its remembered or home bookmark point, or a missing head | The section is refused or missing. A received save is refused and the accepted one stays |
 | A list top | The section does not open. An owner can go back |
 | **[3]** The locked copy of one holder | The section does not open for that holder |
 | **[4]** One owner's key copy | That owner cannot renew. Another owner writes a new owner record |
-| The [comparison](#comparison-with-the-save-before) | No value of that save is used. An owner can go back |
 | A list node | Its prefix is shown as damaged. Items there cannot change |
 | A history page, a history row without a current item, or a version ID in two places | That item's history is damaged. Its current values open, but the item cannot change |
 | An item or file: its block, a limit or any rule in Items | That version is damaged. A new version or deletion can replace it |
 
-A wrong count in an edge damages the node that it points to. Damage to a list node, summary or bookmark in home can hide a bookmark. Only then an opening says that the list of sections can be incomplete.
+A wrong count in an edge damages the node that it points to. Damage to a list node, summary or bookmark in home can hide a bookmark. Only then an opening says that sections can be missing.
 
 ## Examples
 
