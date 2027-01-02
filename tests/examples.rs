@@ -16,7 +16,9 @@ use vault::item::{Item, ItemKind};
 use vault::record::RecoveryCode;
 use vault::store::Store;
 use vault::tree::Version;
-use vault::vault::{Edit, NewLock, NewVault};
+use vault::vault::{
+    Changes, DevicePlace, DraftFate, Edit, NewDevice, NewLock, NewVault, ServiceHeads, Vault,
+};
 use vault::verify::{
     Contents, LastSeen, OpenFile, OpenSection, Reader, Remembered, Unlock, Warning,
 };
@@ -377,7 +379,9 @@ fn make_vaults(folder: &Path) -> Vec<Value> {
         .unwrap();
     vault.clean_up().unwrap();
     let known = vault.remembered();
+    std::fs::copy(&path, folder.join("devices.vault")).unwrap();
     vault.lock().unwrap();
+    let synced = sync(&folder.join("devices.vault"), lock(Some(key_file)).factors);
 
     let password = "example password \u{e9}";
     let value = |known: &Remembered| any_value(&mut Decoder::new(&known.encode().unwrap()));
@@ -385,9 +389,58 @@ fn make_vaults(folder: &Path) -> Vec<Value> {
     vec![
         json!({"file": "engine.vault", "open": open, "remembered": value(&known),
             "code": printed.text()}),
+        json!({"file": "devices.vault", "open": open, "remembered": value(&synced),
+            "code": printed.text()}),
         json!({"file": "backup.vault", "open": {"password": password},
             "remembered": value(&before), "code": code}),
     ]
+}
+
+/// Adds a device, has one draft accepted and another one joined with a new list. One more draft
+/// stays.
+fn sync(path: &Path, factors: Factors<'_>) -> Remembered {
+    let unlock = Unlock::Factors(factors);
+    let done = Vault::unlock(path, LastSeen::FirstUse, unlock);
+    let mut vault = done.unwrap().value;
+    let mut device = NewDevice::prepare();
+    let invitation = vault.invite_device(device.target(), 1, 9).unwrap();
+    let block = |block| vault.block(block);
+    let (package, secret) = (&invitation.package, &invitation.secret);
+    let proof = device.accept(package, secret, 2, &block).unwrap();
+    let place = DevicePlace::Elsewhere;
+    let _ = vault.add_device(&invitation, &proof, 3, place).unwrap();
+    let home = vault.home();
+    let section = vault.open_section(home).unwrap().value.0;
+    let heads = |vault: &Vault| -> ServiceHeads {
+        let all = vault.sections().unwrap().into_iter();
+        all.map(|one| (one.section, one.state.unwrap().point.save))
+            .collect()
+    };
+    let draft = |vault: &mut Vault, text| {
+        let _ = vault.save(&section, vec![Edit::add(note(text))]).unwrap();
+    };
+    draft(&mut vault, "accepted");
+    let given = vault.give(&heads(&vault)).unwrap().remove(0);
+    let _ = vault.accepted(&given.uploads.unwrap()[0]).unwrap();
+    draft(&mut vault, "joined");
+    let service = heads(&vault);
+    let pending = vault.prepare(&service, |vault| vault.change_history_limit(&section, 4));
+    let pending = pending.unwrap();
+    let service = ServiceHeads::from([(home, pending.upload.save)]);
+    let changes = Changes {
+        heads: &service,
+        block: &|_| Err(vault::contract::Error::Missing),
+    };
+    let taken = vault.finish(&pending, &changes).unwrap().value;
+    let change = taken.sections[0].change.as_ref().unwrap();
+    assert_eq!(change.draft, DraftFate::Joined);
+    let given = vault.give(&heads(&vault)).unwrap().remove(0);
+    let _ = vault.accepted(&given.uploads.unwrap()[0]).unwrap();
+    draft(&mut vault, "unsent");
+    vault.clean_up().unwrap();
+    let known = vault.remembered();
+    vault.lock().unwrap();
+    known
 }
 
 #[test]
