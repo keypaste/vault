@@ -1243,3 +1243,37 @@ fn a_false_bookmark_in_a_change_of_owners_stops_no_renewal() {
     assert!(cleo.warnings(section).is_empty());
     assert_eq!(cleo.reads(section, item), Ok("missed by the others".into()));
 }
+
+#[test]
+fn an_invitation_with_wrong_rights_or_records_is_never_made() {
+    let (service, [mut ana, ben, _], first, section, _) = three_owners(1);
+    let record = service.record_of(&ben.id);
+    let block = |block| service.block(block);
+    let (directory, open) = (ana.open(first), ana.open(section));
+    let writes_blind = Rights {
+        history: false,
+        ..EDITOR
+    };
+    let invite = |rights, block: Fetch<'_>| {
+        let made = ana.invite_member(&open, record, rights, (1, 9), block);
+        made.map(|_| ())
+    };
+    refused("a writer needs the history", invite(writes_blind, &block));
+    let other = |_| service.block(service.record_of(&ana.id));
+    refused("another block", invite(EDITOR, &other));
+    let elsewhere = ana.invite_owner(&open, record, (1, 9), &block);
+    refused("not an owner", elsewhere.map(|_| ()));
+
+    // An owner cannot become an owner again.
+    let again = ana.invite_owner(&directory, record, (1, 9), &block);
+    let again = again.unwrap();
+    let proof = ben.accept_invitation(&again.package, &again.secret, 2, &block);
+    let next = OwnerChange {
+        add: Some((&again, &proof.unwrap(), 3)),
+        ..OwnerChange::default()
+    };
+    refused("already an owner", ana.propose_owners(first, &next, &block));
+    let heads = service.heads_of(&ana.id);
+    let nobody = ana.prepare(&heads, |v| v.remove_members(section, &[]));
+    refused("no member", no_change(nobody));
+}
