@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub struct Service {
     pub blocks: Memory,
     pub heads: ServiceHeads,
+    /// Every block that the service ever had, as a thief could have copied it.
+    pub copies: Memory,
     lines: BTreeMap<SectionId, Line>,
     pub needs: BTreeMap<SectionId, BTreeSet<Hash>>,
     /// The section that was accepted first. It orders the owner records.
@@ -34,6 +36,10 @@ impl Service {
                 assert_eq!(blocks.add(block), *address);
             }
         }
+        for (record, votes) in &upload.votes {
+            let name = HeadName::Votes(*record);
+            blocks.heads.insert(name, votes.clone());
+        }
         let reader = Reader::new(&blocks);
         let line = match live {
             Some(live) => {
@@ -49,6 +55,7 @@ impl Service {
         };
         let head = line.head()?;
         self.one_order(&line)?;
+        self.known_records(&reader, live, head)?;
         self.other_sections(&line, upload)?;
         let (added, dropped) = read_lists(upload, &head.signer)?;
         let needed = self.needs.get(&section).cloned().unwrap_or_default();
@@ -124,6 +131,8 @@ impl Service {
         self.heads.insert(section, upload.save);
         self.lines.insert(section, line);
         blocks.reads.take();
+        self.copies.blocks.extend(blocks.blocks.clone());
+        self.copies.heads.extend(blocks.heads.clone());
         self.blocks = blocks;
         // One section or identity never decides for another one.
         for block in unused {
@@ -137,6 +146,13 @@ impl Service {
 
     /// An owner record counts only through the first section.
     fn one_order(&self, line: &Line) -> Result<()> {
+        let access = &line.head()?.access;
+        let first = self.first.get(&line.vault).unwrap_or(&line.section);
+        let is_first = access.owner.is_organization && *first == line.section;
+        need(
+            access.list.is_first_section == is_first,
+            "second first section",
+        )?;
         let Some(first) = self
             .first
             .get(&line.vault)
@@ -151,6 +167,58 @@ impl Service {
             Error::OutOfDate,
             "owner record behind the first section",
         )
+    }
+
+    /// A new or changed row names the identity record that an accepted home names. A stolen old
+    /// key could sign another one. A new locked copy changes nothing.
+    fn known_records(&self, reader: &Reader<'_>, live: Option<&Line>, head: &Head) -> Result<()> {
+        let rows = |head: &Head| -> BTreeSet<_> {
+            let access = &head.access;
+            let members = access.members.iter();
+            let members = members.map(|one| {
+                let rights = Some((one.role, one.history));
+                (one.party.id, one.identity_record, rights)
+            });
+            let owners = access.owner.owners.iter().zip(&access.owner.rows);
+            let owners = owners.map(|(owner, row)| (owner.id, row.identity_record, None));
+            let owners = owners.filter(|_| access.list.is_first_section);
+            members.chain(owners).collect()
+        };
+        let known = live.map(|line| line.head().map(|head| rows(head)));
+        let known = known.transpose()?.unwrap_or_default();
+        for (id, record, _) in rows(head).difference(&known) {
+            let counts = match self.records.get(id) {
+                Some(counts) => counts == record,
+                None => reader.identity(*record)?.body.previous.is_none(),
+            };
+            need(counts, "identity record without its save")?;
+        }
+        Ok(())
+    }
+
+    /// The accepted record of an identity, which another person needs to add it.
+    pub fn record_of(&self, id: &IdentityId) -> Hash {
+        self.records[id]
+    }
+
+    /// The accepted saves of the sections that this identity can open.
+    pub fn heads_of(&self, id: &IdentityId) -> ServiceHeads {
+        let can_open = |line: &Line| {
+            let access = &line.head().unwrap().access;
+            access.names(id) || access.party_of(id).is_some()
+        };
+        let all = self.lines.iter().filter(|(_, line)| can_open(line));
+        all.map(|(section, _)| (*section, self.heads[section]))
+            .collect()
+    }
+
+    pub fn head_of(&self, section: SectionId) -> Arc<Head> {
+        self.lines[&section].head().unwrap().clone()
+    }
+
+    pub fn votes(&self, record: Hash) -> Result<Vec<u8>> {
+        let votes = self.blocks.heads.get(&HeadName::Votes(record));
+        votes.cloned().ok_or(Error::Missing)
     }
 
     /// New owner keys come with the saves of the other sections that their bookmarks name.
@@ -209,7 +277,7 @@ impl Service {
     pub fn send_all(&mut self, vault: &mut Vault) -> Result<()> {
         // An accepted check, section or move brings new saves.
         loop {
-            let all = vault.give(&self.heads)?;
+            let all = vault.give(&self.heads_of(&vault.identity()))?;
             if all.is_empty() {
                 return Ok(());
             }
@@ -225,8 +293,9 @@ impl Service {
     pub fn finish<T>(&mut self, vault: &mut Vault, pending: &Pending<T>) -> Result<Taken> {
         self.send(&pending.upload, &|block| pending.block(vault, block))?;
         let changes = Changes {
-            heads: &self.heads,
+            heads: &self.heads_of(&vault.identity()),
             block: &|block| self.block(block),
+            votes: &|record| self.votes(record),
         };
         Ok(vault.finish(pending, &changes)?.value)
     }
@@ -237,8 +306,9 @@ impl Service {
 
     pub fn give_with(&self, vault: &mut Vault, unlock: Option<Unlock<'_>>) -> Result<Taken> {
         let changes = Changes {
-            heads: &self.heads,
+            heads: &self.heads_of(&vault.identity()),
             block: &|block| self.block(block),
+            votes: &|record| self.votes(record),
         };
         Ok(vault.take(&changes, unlock)?.value)
     }

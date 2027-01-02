@@ -1,14 +1,12 @@
 //! The devices of an identity: invite, accept, add and remove.
 use super::change::{Change, NextList};
+use super::invite::{self, Fetch, Invitation, Records};
 use super::{Done, NewCode, NewLock, Vault};
-use crate::contract::{Error, Hash, HeadName, Result, SectionId, Source, ensure};
-use crate::crypto::{self, Key, opening_public, sha256, signing_public};
+use crate::contract::{Error, Hash, HeadName, Result, SectionId, ensure};
+use crate::crypto::{Key, opening_public, sha256, signing_public};
 use crate::record::{
-    Answer, Confirmation, Device, IdentityRecord, Offer, OpeningPublic, Purpose, Target, Terms,
-    open_answer_challenge, open_double, open_offer_challenge, seal, seal_answer_challenge,
-    seal_delivery, seal_double, seal_offer_challenge, seal_receipt,
+    Device, IdentityRecord, KeyPair, OpeningPublic, Purpose, Target, Terms, seal_delivery,
 };
-use crate::verify::Reader;
 
 /// Where the device is that gets a copy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,16 +16,9 @@ pub enum DevicePlace {
     Elsewhere,
 }
 
-/// An offer for one new device. Give the secret and the package to it in two separate ways.
-pub struct Invitation {
-    pub secret: Key,
-    pub package: Vec<u8>,
-}
-
 /// A device that does not belong to an identity yet.
 pub struct NewDevice {
-    signing: Key,
-    opening: Key,
+    keys: KeyPair,
     /// The record of the identity that invited this device, after it accepted.
     identity_record: Option<Hash>,
 }
@@ -42,8 +33,7 @@ impl NewDevice {
     /// Makes the keys. Nothing is written.
     pub fn prepare() -> Self {
         Self {
-            signing: Key::random(),
-            opening: Key::random(),
+            keys: KeyPair::random(),
             identity_record: None,
         }
     }
@@ -51,14 +41,14 @@ impl NewDevice {
     /// The keys that the other device invites.
     pub fn target(&self) -> Target {
         Target::Device {
-            signing: signing_public(&self.signing),
-            opening: Box::new(opening_public(&self.opening)),
+            signing: signing_public(&self.keys.signing),
+            opening: Box::new(opening_public(&self.keys.opening)),
         }
     }
 
     /// The key that opens this device's copy. Keep it where only this device can read it.
     pub fn key(&self) -> &Key {
-        &self.opening
+        &self.keys.opening
     }
 
     /// Answers an invitation. `block` gives the records of the identity from the service.
@@ -67,65 +57,18 @@ impl NewDevice {
         package: &[u8],
         secret: &Key,
         time: u64,
-        block: &dyn Fn(Hash) -> Result<Vec<u8>>,
+        block: Fetch<'_>,
     ) -> Result<Vec<u8>> {
-        let offer = open_double::<Offer>(package)?;
-        proven(offer.proof_key == signing_public(secret), "proof secret")?;
-        let terms = &offer.part.terms;
-        let is_for_me = terms.purpose == Purpose::Device && terms.target == self.target();
-        proven(is_for_me, "invitation of another device")?;
-        in_time(time, terms)?;
-        let records = Records(block);
-        let issuer = Reader::new(&records).identity(terms.issuer)?;
-        proven(issuer.body.signing == offer.signer, "offer signer")?;
-        let home = (issuer.body.home.vault, issuer.body.home.section);
-        proven(
-            (terms.vault, terms.section) == home,
-            "device invitation scope",
-        )?;
-        let challenge = open_offer_challenge(&self.opening, &offer.part)?;
-        proven(sha256(&[&challenge]) == offer.part.check, "offer answer")?;
-        let (named, mine) = (sha256(&[package]), crypto::random());
-        let answer = Answer {
-            offer: named,
-            challenge,
-            check: sha256(&[&mine]),
-            wrapped: seal_answer_challenge(&issuer.body.opening, &named, &mine)?,
-        };
+        let (target, records) = (self.target(), Records(block));
+        let (terms, proof) = invite::answer(&self.keys, &target, package, secret, time, &records)?;
         self.identity_record = Some(terms.issuer);
-        seal_double(&self.signing, secret, &answer)
+        Ok(proof)
     }
 
     /// The record of the identity that invited this device, for [`Vault::download`].
     pub fn identity_record(&self) -> Result<Hash> {
         self.identity_record.ok_or(Error::InvitationNotProven)
     }
-}
-
-/// Signed records from elsewhere. Each one is checked against its address.
-struct Records<'a>(&'a dyn Fn(Hash) -> Result<Vec<u8>>);
-
-impl Source for Records<'_> {
-    fn block(&self, address: Hash) -> Result<Vec<u8>> {
-        let block = (self.0)(address)?;
-        let is_it = sha256(&[&block]) == address;
-        let damaged = Error::Damaged(crate::contract::Place::Block(address));
-        ensure(is_it, damaged, "another block")?;
-        Ok(block)
-    }
-
-    fn head(&self, _: HeadName) -> Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-}
-
-fn proven(holds: bool, reason: &'static str) -> Result<()> {
-    ensure(holds, Error::InvitationNotProven, reason)
-}
-
-fn in_time(time: u64, terms: &Terms) -> Result<()> {
-    let is_open = time < terms.expiry;
-    ensure(is_open, Error::InvitationExpiredOrUsed, "after expiry")
 }
 
 impl Vault {
@@ -154,17 +97,8 @@ impl Vault {
             history: false,
             expiry,
         };
-        in_time(time, &terms)?;
-        let (secret, challenge) = (Key::random(), crypto::random());
-        let wrapped = seal_offer_challenge(&opening, &terms, &challenge)?;
-        let offer = Offer {
-            terms,
-            check: sha256(&[&challenge]),
-            wrapped,
-        };
         let signer = &self.session.keyring.current.signing;
-        let package = seal_double(signer, &secret, &offer)?;
-        Ok(Invitation { secret, package })
+        Invitation::make(signer, &opening, terms, time)
     }
 
     /// Adds the device that answered. It can then open the copy with the same factors as here.
@@ -177,31 +111,17 @@ impl Vault {
         time: u64,
         place: DevicePlace,
     ) -> Result<Done<()>> {
-        let package = &invitation.package;
-        let offer = open_double::<Offer>(package)?;
-        let answer = open_double::<Answer>(proof)?;
-        let terms = offer.part.terms;
-        let signer = &self.session.keyring.current;
-        let is_mine = terms.purpose == Purpose::Device
-            && terms.issuer == self.session.address
-            && offer.signer == self.session.identity.body.signing;
-        proven(is_mine, "device inviter")?;
-        proven(
-            answer.proof_key == signing_public(&invitation.secret),
-            "proof secret",
-        )?;
-        in_time(time, &terms)?;
-        let confirmation = Confirmation {
-            offer: sha256(&[package]),
-            answer: sha256(&[proof]),
-            challenge: open_answer_challenge(&signer.opening, &answer.part)?,
-            time,
-        };
-        let confirmation = seal(&signer.signing, &confirmation)?;
-        let receipt = seal_receipt(package, proof, &confirmation)?;
+        let issuer = &self.session.keyring.current;
+        let (terms, receipt) = invitation.confirm(issuer, Purpose::Device, proof, time)?;
         let Target::Device { opening, .. } = terms.target else {
             return Err(Error::InvitationNotProven);
         };
+        let is_new = !self.devices().contains(&*opening);
+        ensure(
+            is_new,
+            Error::InvitationExpiredOrUsed,
+            "device invitation used",
+        )?;
         let factor_box = self.factor_box.clone();
         // Only the factors open the box that the new device gets.
         let factor_box = factor_box.ok_or(Error::NotAllowed)?;

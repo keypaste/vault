@@ -43,11 +43,16 @@ impl Owner {
         self.chain().any(|address| address == earlier)
     }
 
-    fn party(&self, id: &IdentityId) -> Option<(&Party, &OwnerRow)> {
+    /// An owner of an organization with its row.
+    pub(crate) fn party(&self, id: &IdentityId) -> Option<(&Party, &OwnerRow)> {
         self.owners
             .iter()
             .zip(&self.rows)
             .find(|(party, _)| party.id == *id)
+    }
+
+    pub(crate) fn is_owned_by(&self, id: &IdentityId) -> bool {
+        self.owners.iter().any(|owner| owner.id == *id)
     }
 
     pub(super) fn has_signer(&self, key: &SigningPublic) -> bool {
@@ -58,6 +63,15 @@ impl Owner {
 impl Reader<'_> {
     /// Checks the whole chain of an owner record of this vault.
     pub fn owner(&self, vault: VaultId, address: Hash) -> Result<Arc<Owner>> {
+        self.owner_chain(vault, address, true)
+    }
+
+    /// As `owner`, for a record that can still lack votes. Nothing counts through it.
+    pub(crate) fn proposed_owner(&self, vault: VaultId, address: Hash) -> Result<Arc<Owner>> {
+        self.owner_chain(vault, address, false)
+    }
+
+    fn owner_chain(&self, vault: VaultId, address: Hash, needs_votes: bool) -> Result<Arc<Owner>> {
         if let Some(owner) = self.accepted.borrow().get(&address).cloned() {
             need(owner.vault == vault, "owner of another vault")?;
             return Ok(owner);
@@ -76,7 +90,11 @@ impl Reader<'_> {
                 .next_owner(vault, before.as_deref(), &chain, at, &mut past)
                 .map_err(|error| error.at(Place::Block(*address)))?;
             let next = Arc::new(next);
-            self.accepted.borrow_mut().insert(*address, next.clone());
+            let is_last = at.saturating_add(1) == chain.len();
+            if needs_votes || !is_last {
+                self.check_votes(before.as_deref(), &next)?;
+                self.accepted.borrow_mut().insert(*address, next.clone());
+            }
             before = Some(next);
         }
         before.ok_or(Error::Missing)
@@ -130,8 +148,6 @@ impl Reader<'_> {
             let before_owners = before.map_or(&owners, |before| &before.owners);
             let gone = before_owners.iter().any(|owner| !owners.contains(owner));
             need(!gone || !keeps_keys, "removed owner keeps the keys")?;
-            let necessary = before.map_or(count, |before| before.count.max(count));
-            self.check_votes(address, before_owners, necessary)?;
             self.check_new_owner(vault, record, before, &owners, past)?;
         } else {
             need(record.receipt.is_none(), "unexpected owner proof")?;
@@ -197,9 +213,14 @@ impl Reader<'_> {
         cached(&self.parties, address, || Ok(record.body.party()))
     }
 
-    fn check_votes(&self, address: Hash, voting: &[Party], necessary: usize) -> Result<()> {
-        let votes = self.source.head(HeadName::Votes(address))?;
-        let voters = voters(&votes.unwrap_or_default(), &address);
+    fn check_votes(&self, before: Option<&Owner>, next: &Owner) -> Result<()> {
+        if !next.is_organization {
+            return Ok(());
+        }
+        let voting = before.map_or(&next.owners, |before| &before.owners);
+        let necessary = before.map_or(next.count, |before| before.count.max(next.count));
+        let votes = self.source.head(HeadName::Votes(next.address))?;
+        let voters = voters(&votes.unwrap_or_default(), &next.address);
         let valid = voting
             .iter()
             .filter(|owner| voters.contains(&owner.signing));

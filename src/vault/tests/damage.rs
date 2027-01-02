@@ -86,7 +86,7 @@ fn damage_in_one_section_lets_the_others_change() {
     let kept = mine.vault.kept_saves(side.id()).unwrap();
     assert_eq!(kept[0].fault, Some(damaged(newest.save.current_top)));
     assert!(kept[1].fault.is_none() && kept[1].point.revision == before.revision);
-    mine.vault.go_back(&kept[1]).unwrap();
+    mine.vault.go_back(&kept[1], &[]).unwrap();
     assert!(mine.vault.open_section(side.id()).is_ok());
 }
 

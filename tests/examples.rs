@@ -101,6 +101,7 @@ fn warning(warning: &Warning) -> &'static str {
         Warning::NeedsNewerApp => "needs newer app",
         Warning::NotRenewed => "not renewed",
         Warning::NotConfirmedByHome => "not confirmed by home",
+        Warning::EarlierKeysListed => "earlier keys listed",
         Warning::DoesNotFollowTheSaveBefore => "does not follow the save before",
         Warning::CannotBeCompared => "cannot be compared with the save before",
         Warning::SectionsCanBeMissing => "list of sections can be incomplete",
@@ -360,7 +361,7 @@ fn make_vaults(folder: &Path) -> Vec<Value> {
     let moved = moved.unwrap().value;
     let _ = vault.change_history_limit(&side, 3).unwrap();
     let kept = vault.kept_saves(side.id()).unwrap();
-    let _ = vault.go_back(&kept[3]).unwrap();
+    let _ = vault.go_back(&kept[3], &[]).unwrap();
     let review = vault.review(side.id()).unwrap();
     let _ = vault.sign_check(review).unwrap();
     vault
@@ -431,6 +432,7 @@ fn sync(path: &Path, factors: Factors<'_>) -> Remembered {
     let changes = Changes {
         heads: &service,
         block: &|_| Err(vault::contract::Error::Missing),
+        votes: &|_| Err(Error::Missing),
     };
     let taken = vault.finish(&pending, &changes).unwrap().value;
     let change = taken.sections[0].change.as_ref().unwrap();

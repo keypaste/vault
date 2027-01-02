@@ -66,7 +66,7 @@ fn an_owner_goes_back_over_a_save_that_lost_everything() {
 
     let kept = mine.vault.kept_saves(id).unwrap();
     let source = kept.iter().find(|one| one.point.revision == good).unwrap();
-    let undone = mine.vault.go_back(source).unwrap().value;
+    let undone = mine.vault.go_back(source, &[]).unwrap().value;
     let me = mine.vault.identity();
     let all = Undone {
         revision: good + 1,
@@ -82,7 +82,7 @@ fn an_owner_goes_back_over_a_save_that_lost_everything() {
     assert_eq!(mine.vault.secret(&home, item), Ok("good".into()));
     // The check covers itself, so nothing before it is kept.
     assert_eq!(mine.vault.kept_saves(id).unwrap().len(), 1);
-    let gone = mine.vault.go_back(source).err();
+    let gone = mine.vault.go_back(source, &[]).err();
     assert_eq!(gone, Some(Error::OutOfDate));
 }
 
@@ -95,7 +95,7 @@ fn a_return_keeps_bookmarks_and_lists_what_it_undoes() {
     let later = mine.vault.add(&mine.home, "later");
     let kept = mine.vault.kept_saves(id).unwrap();
     let source = kept.iter().find(|one| one.point.revision == 2).unwrap();
-    let undone = mine.vault.go_back(source).unwrap().value;
+    let undone = mine.vault.go_back(source, &[]).unwrap().value;
     let items: Vec<_> = undone
         .iter()
         .flat_map(|one| one.items.clone().unwrap())
@@ -128,7 +128,7 @@ fn a_check_is_signed_only_for_the_save_that_was_reviewed() {
     assert_eq!(late, Some(Error::OutOfDate));
     assert_eq!(mine.vault.check(id).unwrap(), Audit::default());
     let state = mine.vault.sections().unwrap().remove(0).state.unwrap();
-    assert!(state.is_checked() && state.saves_since_check() == 0);
+    assert!(state.is_checked && state.saves_since_check() == 0);
 
     // A check of a section raises its bookmark.
     let side = mine.vault.side();
@@ -246,7 +246,7 @@ fn a_section_that_never_opens_is_given_up_with_a_signed_deletion() {
     // Going back before the deletion keeps it.
     let kept = mine.vault.kept_saves(mine.home.id()).unwrap();
     let source = kept.iter().find(|one| one.point.revision == revision);
-    mine.vault.go_back(source.unwrap()).unwrap();
+    mine.vault.go_back(source.unwrap(), &[]).unwrap();
     assert_eq!(sections(&known), expected);
     // Without the deletion, a missing section is a loss.
     mine.vault
@@ -292,7 +292,7 @@ fn giving_up_parts_keeps_everything_that_a_kept_save_opens() {
     }
     assert!(mine.vault.review(id).is_err());
     let newest = mine.vault.kept_saves(id).unwrap().remove(0);
-    assert!(mine.vault.go_back(&newest).is_err());
+    assert!(mine.vault.go_back(&newest, &[]).is_err());
 
     let loss = mine.vault.loss(id).unwrap().unwrap();
     let expected = PartsLost {
@@ -417,7 +417,7 @@ fn a_save_of_a_newer_app_stays_and_its_section_is_read_only() {
     assert_eq!(mine.vault.set(&side, item, "x").err(), newer);
     assert_eq!(mine.vault.review(id).err(), newer);
     let kept = mine.vault.kept_saves(id).unwrap().remove(0);
-    assert_eq!(mine.vault.go_back(&kept).err(), newer);
+    assert_eq!(mine.vault.go_back(&kept, &[]).err(), newer);
     assert_eq!(mine.vault.loss(id).err(), newer);
     assert_eq!(mine.vault.clean_up().unwrap().waiting, [id]);
     mine.vault.set(&mine.home, other, "still changes").unwrap();
@@ -483,7 +483,7 @@ fn undone(vault: &mut Vault, save: impl FnOnce(&mut Vault)) {
     save(vault);
     let kept = vault.kept_saves(home).unwrap();
     let source = kept.iter().find(|one| one.point.revision == good).unwrap();
-    vault.go_back(source).unwrap();
+    vault.go_back(source, &[]).unwrap();
 }
 
 #[test]

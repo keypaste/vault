@@ -173,7 +173,7 @@ fn every_command_works_on_a_vault_of_the_model() {
             .is_empty()
     );
     let back = vault.kept_saves(home.id()).unwrap().remove(1);
-    vault.go_back(&back).unwrap();
+    vault.go_back(&back, &[]).unwrap();
     let home = vault.open(home.id());
     assert_eq!(vault.secret(&home, item), Ok("newer".into()));
     assert_eq!(vault.items(&home).unwrap().items.len(), count + 1);

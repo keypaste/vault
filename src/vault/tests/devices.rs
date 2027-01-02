@@ -65,7 +65,7 @@ fn an_invitation_works_once_for_one_device_in_time() {
     refused("proof secret", accept(&mut device, &other, 2));
     refused("after expiry", accept(&mut device, secret, 9));
     refused(
-        "invitation of another device",
+        "invitation of another target",
         accept(&mut NewDevice::prepare(), secret, 2),
     );
     assert!(device.identity_record().is_err());
@@ -85,7 +85,7 @@ fn an_invitation_works_once_for_one_device_in_time() {
     let again = vault.prepare(&ServiceHeads::new(), |vault| {
         vault.add_device(&invitation, &proof, 3, place)
     });
-    refused("device inviter", again);
+    refused("device invitation used", again);
 }
 
 #[test]
@@ -151,6 +151,7 @@ fn a_lost_device_comes_back_with_the_code() {
     let changes = Changes {
         heads: &service.heads,
         block: &|block| service.block(block),
+        votes: &|_| Err(Error::Missing),
     };
     let path = a.file.path("new.vault");
     let wrong = NewVault::prepare().code().print();

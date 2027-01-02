@@ -32,6 +32,7 @@ pub fn joined(service: &Service, device: &NewDevice, password: &str, code: &str)
     let changes = Changes {
         heads: &service.heads,
         block: &|block| service.block(block),
+        votes: &|_| Err(Error::Missing),
     };
     let key = device.key().clone();
     let unlock = Unlock::Device(&key, factors(password));
@@ -389,6 +390,7 @@ fn a_bookmark_waits_until_its_save_is_accepted() {
     let changes = Changes {
         heads: &heads,
         block: &|block| service.block(block),
+        votes: &|_| Err(Error::Missing),
     };
     b.vault.take(&changes, None).unwrap();
     b.vault.check(side).unwrap();
@@ -515,7 +517,8 @@ fn a_rival_identity_record_of_a_stolen_key_does_not_count() {
                 &thief,
                 &Changes {
                     heads: &ServiceHeads::new(),
-                    block: &|_| Err(Error::Missing)
+                    block: &|_| Err(Error::Missing),
+                    votes: &|_| Err(Error::Missing),
                 }
             )
             .is_err()
@@ -566,7 +569,7 @@ fn a_broken_accepted_save_is_taken_and_an_owner_goes_back() {
         let source = saves.iter().find(|one| one.point.save == good).unwrap();
         let pending = b
             .vault
-            .prepare(&service.heads, |vault| vault.go_back(source))
+            .prepare(&service.heads, |vault| vault.go_back(source, &[]))
             .unwrap();
         assert_eq!(pending.value.len(), 1);
         service.finish(&mut b.vault, &pending).unwrap();
@@ -677,7 +680,11 @@ pub fn offer<'a>(
     heads: &'a ServiceHeads,
     block: &'a dyn Fn(Hash) -> Result<Vec<u8>>,
 ) -> Changes<'a> {
-    Changes { heads, block }
+    Changes {
+        heads,
+        block,
+        votes: &|_| Err(Error::Missing),
+    }
 }
 
 #[test]

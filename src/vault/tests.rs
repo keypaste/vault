@@ -22,6 +22,7 @@ mod random;
 mod repair;
 mod saves;
 mod service;
+mod sharing;
 mod size;
 mod sync;
 

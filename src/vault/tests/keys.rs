@@ -267,7 +267,7 @@ fn a_section_that_is_not_done_is_read_only_until_the_owner_goes_back() {
     .unwrap()
     .value;
     let newest = vault.kept_saves(id).unwrap().remove(0);
-    vault.go_back(&newest).unwrap();
+    vault.go_back(&newest, &[]).unwrap();
     assert_eq!(vault.warnings(id), Vec::new());
     let side = vault.open(id);
     vault.set(&side, item, "again").unwrap();

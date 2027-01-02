@@ -1,14 +1,14 @@
 //! The ordinary changes of a section: save, move, create, leave and the history limit.
 use super::change::{Change, ItemChange, NextList, Order};
 use super::sync::Move;
-use super::{Done, Open, Section, Vault};
+use super::{Done, Open, Section, ServiceHeads, Vault};
 use crate::contract::{
     Error, HeadName, Id, IdentityId, MAX_HISTORY_LIMIT, PIECE, Result, SectionId, VersionId, ensure,
 };
 use crate::crypto::{self, SecretBytes};
 use crate::item::{Bookmark, FileName, Item, ItemKind};
 use crate::tree::Pointer;
-use crate::verify::{Contents, Warning};
+use crate::verify::{Bookmarks, Contents, Warning};
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read};
 use std::sync::Arc;
@@ -144,15 +144,8 @@ impl Vault {
         self.change(|change| {
             let home = change.session.home();
             change.seen(home.section)?.may_change()?;
-            let owner = change.file().owner(home.vault)?.address;
-            let section = change.first_list(home.vault, owner)?;
-            if change.order == Order::File {
-                change.write_bookmark(section)?;
-            } else {
-                let mut open = Open::clone(&*change.seen(section)?);
-                open.warnings.push(Warning::NotConfirmedByHome);
-                change.note(section, Some(open));
-            }
+            let section = change.first_list(home.vault, false)?;
+            change.confirm_new(section)?;
             Ok(section)
         })
     }
@@ -248,9 +241,10 @@ impl Change<'_> {
         let by_kind = content.is_some_and(|content| content.summary.kind == ItemKind::Bookmark);
         let is_one = |section| Bookmark::item(section) == Ok(item);
         let known = &self.session.bookmarks.by_section;
-        let in_home = section == self.session.home().section
-            && known.keys().chain(self.session.points.keys()).any(is_one);
-        ensure(!by_kind && !in_home, Error::NotAllowed, "bookmark")
+        let is_directory =
+            section == self.session.home().section || self.file().is_first_section(section);
+        let is_known = is_directory && known.keys().chain(self.session.points.keys()).any(is_one);
+        ensure(!by_kind && !is_known, Error::NotAllowed, "bookmark")
     }
 
     /// Stores new files and requires that each named one opens here.
@@ -296,17 +290,71 @@ impl Change<'_> {
         if section == self.session.home().section {
             return Ok(());
         }
-        let is_missing = self.seen(section)?.has(Warning::NotConfirmedByHome);
-        if !is_missing && !is_check {
-            return Ok(());
+        let open = self.seen(section)?;
+        for directory in self.directories(&open)? {
+            let is_listed = self.is_listed(directory, section);
+            if is_listed == Ok(true) && !is_check {
+                continue;
+            }
+            if self.write_bookmark(section, directory) == Err(Error::Storage) {
+                return Err(Error::Storage);
+            }
         }
-        match self.write_bookmark(section) {
-            Err(Error::Storage) => Err(Error::Storage),
-            _ => Ok(()),
+        Ok(())
+    }
+
+    /// Writes the bookmark of a section that this change made. With a service, it waits until the
+    /// service accepts the section.
+    pub fn confirm_new(&mut self, section: SectionId) -> Result<()> {
+        let mut open = Open::clone(&*self.seen(section)?);
+        if self.order == Order::File {
+            for directory in self.directories(&open)? {
+                self.write_bookmark(section, directory)?;
+            }
+        } else {
+            open.warnings.push(Warning::NotConfirmedByHome);
+            self.note(section, Some(open));
+        }
+        Ok(())
+    }
+
+    /// The sections that list this one: home if it has an own copy, and for an owner the first
+    /// section of the organization.
+    fn directories(&self, open: &Open) -> Result<Vec<SectionId>> {
+        let (home, me) = (self.session.home(), self.session.identity.body.id);
+        let access = &open.line.head()?.access;
+        let mut found = Vec::new();
+        if access.names(&me) {
+            found.push(home.section);
+        }
+        if access.owner.is_organization
+            && access.owner.is_owned_by(&me)
+            && !access.list.is_first_section
+        {
+            found.extend(self.file().first_section(open.line.vault));
+        }
+        Ok(found)
+    }
+
+    fn is_listed(&mut self, directory: SectionId, section: SectionId) -> Result<bool> {
+        if directory == self.session.home().section {
+            return Ok(self.session.bookmarks.by_section.contains_key(&section));
+        }
+        let open = self.seen_or_loaded(directory)?;
+        let row = self.contents(open.line.head()?)?;
+        let row = row.row(&Bookmark::item(&section)?)?;
+        Ok(row.is_some_and(|row| !row.is_deleted()))
+    }
+
+    /// As `seen`, for a section that this vault has not opened yet.
+    fn seen_or_loaded(&mut self, section: SectionId) -> Result<Arc<Open>> {
+        match self.seen(section) {
+            Err(Error::Locked) => self.reload(section),
+            found => found,
         }
     }
 
-    pub fn write_bookmark(&mut self, section: SectionId) -> Result<()> {
+    pub fn write_bookmark(&mut self, section: SectionId, directory: SectionId) -> Result<()> {
         let home = self.session.home().section;
         let open = self.seen(section)?;
         let point = open.accepted()?.point();
@@ -317,22 +365,76 @@ impl Change<'_> {
             save: point.save,
         };
         let item = Bookmark::item(&section)?;
-        let before = self.seen(home)?;
+        let before = self.seen_or_loaded(directory)?;
         before.may_change()?;
         let contents = self.contents(before.line.head()?)?;
         let change = self.bookmark_change(&contents, &bookmark)?;
-        self.save_items(home, vec![change])?;
-        let bookmarks = &mut self.session.bookmarks;
-        bookmarks.by_section.insert(section, vec![bookmark]);
-        bookmarks.deleted.remove(&item);
+        self.save_items(directory, vec![change])?;
+        if directory == home {
+            let bookmarks = &mut self.session.bookmarks;
+            bookmarks.by_section.insert(section, vec![bookmark]);
+            bookmarks.deleted.remove(&item);
+        }
         let mut open = Open::clone(&*self.seen(section)?);
-        open.warnings
-            .retain(|warning| *warning != Warning::NotConfirmedByHome);
+        // An own copy counts through home, whatever the first section says.
+        let has_own = open.line.head()?.access.names(&self.session.keyring.id);
+        if directory == home || !has_own {
+            open.warnings
+                .retain(|warning| *warning != Warning::NotConfirmedByHome);
+        }
         self.note(section, Some(open));
         Ok(())
     }
 
-    /// The change of home that gives a section this bookmark.
+    /// The accepted save of each section in the file.
+    pub fn accepted_saves(&self) -> Result<ServiceHeads> {
+        let names = self.section_names()?.into_iter();
+        let saves = names.map(|section| {
+            let save = super::section_head(&**self.writer, section)?;
+            Ok((section, save.ok_or(Error::Missing)?))
+        });
+        saves.collect()
+    }
+
+    /// The changes of a list of sections that raise each bookmark of its vault to these saves. So
+    /// every device can tell them from later ones under replaced keys.
+    pub fn bookmarks_at(
+        &self,
+        contents: &Contents<'_>,
+        saves: &ServiceHeads,
+    ) -> Result<Vec<ItemChange<'static>>> {
+        let directory = contents.head.save.section;
+        let listed = Bookmarks::of(contents).by_section;
+        let mut changes = Vec::new();
+        for (section, newest) in saves.iter().filter(|(one, _)| **one != directory) {
+            let stored = super::section_head(&**self.writer, *section)?;
+            if stored.is_none() && self.file().is_given_up(section) {
+                continue;
+            }
+            if stored.is_some()
+                && self.reader.vault_of(*section)? != contents.head.access.owner.vault
+            {
+                continue;
+            }
+            ensure(
+                stored == Some(*newest),
+                Error::OutOfDate,
+                "take this section first",
+            )?;
+            let bookmark = Bookmark {
+                vault: contents.head.access.owner.vault,
+                section: *section,
+                revision: self.reader.save_chain(*newest)?.len() as u64,
+                save: *newest,
+            };
+            if listed.get(section).is_none_or(|known| *known != [bookmark]) {
+                changes.push(self.bookmark_change(contents, &bookmark)?);
+            }
+        }
+        Ok(changes)
+    }
+
+    /// The change of a list of sections that gives a section this bookmark.
     pub fn bookmark_change(
         &self,
         contents: &Contents<'_>,
@@ -355,7 +457,25 @@ impl Change<'_> {
         })
     }
 
-    /// Deletes the bookmark and the heads of a section. The deletion is signed, so nobody takes
+    /// As `drop_section`, and takes the section off the list of its organization.
+    pub fn give_up_section(&mut self, section: SectionId) -> Result<()> {
+        let vault = self.reader.vault_of(section);
+        let owner = vault.and_then(|vault| self.file().owner(vault));
+        let me = self.session.keyring.id;
+        let owner = owner.ok().filter(|owner| owner.party(&me).is_some());
+        if let Some(first) = owner.and_then(|owner| self.file().first_section(owner.vault)) {
+            self.seen_or_loaded(first)?;
+            let deletion = ItemChange {
+                item: Bookmark::item(&section)?,
+                reviewed: None,
+                content: None,
+            };
+            self.save_items(first, vec![deletion])?;
+        }
+        self.drop_section(section)
+    }
+
+    /// Deletes the bookmark in home and the heads of a section. The deletion is signed, so nobody takes
     /// the section for a lost one.
     pub fn drop_section(&mut self, section: SectionId) -> Result<()> {
         let home = self.session.home().section;

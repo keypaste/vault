@@ -38,7 +38,8 @@ pub fn audit(reader: &Reader<'_>, line: &Line, ring: &Keyring) -> Result<Audit> 
     let newest = Contents::open(reader, head, ring)?;
     visit.owned(&newest, true, &mut found.lost)?;
     let (mut tip, mut is_before_return) = (head, false);
-    while tip.save.revision > head.last_check && tip.access.names(&ring.id) {
+    let checked = head.last_check_of(&ring.id);
+    while tip.save.revision > checked && tip.access.names(&ring.id) {
         let base = line.base(tip);
         let mut open = || {
             if tip.address != head.address {

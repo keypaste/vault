@@ -661,6 +661,7 @@ fn with_other_keys(mine: &mut Mine) -> Upload {
             dropped: Vec::new(),
         };
         Ok(Upload {
+            votes: Vec::new(),
             section: home,
             save: address,
             lists: vec![seal(&new.signing, &lists)?],
@@ -698,6 +699,7 @@ fn a_long_block_list_has_full_parts_and_only_one_form() {
     let signer = &a.vault.session.keyring.current.signing;
     let names = |count: usize| -> BTreeSet<_> { (0..count).map(|_| Hash(random())).collect() };
     let upload = |lists| Upload {
+        votes: Vec::new(),
         section: a.home.id(),
         save: head.address,
         lists,

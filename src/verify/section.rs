@@ -60,6 +60,18 @@ impl Access {
         self.owner.entity.id == *id || self.member(id).is_some()
     }
 
+    /// The keys with which this identity acts here. As an owner it can do more than as a member.
+    pub(crate) fn party_of(&self, id: &IdentityId) -> Option<&Party> {
+        let owner = self.owner.owners.iter().find(|owner| owner.id == *id);
+        owner.or_else(|| self.member(id).map(|member| &*member.party))
+    }
+
+    /// True if this identity may save, whatever keys the list names for it.
+    pub(crate) fn can_write(&self, id: &IdentityId) -> bool {
+        let edits = |member: &Member| member.role >= Role::Editor;
+        self.owner.is_owned_by(id) || self.member(id).is_some_and(edits)
+    }
+
     /// Who signed with a key that may write here.
     fn signer_id(&self, key: &SigningPublic) -> IdentityId {
         let members = self.members.iter().map(|member| &*member.party);
@@ -68,7 +80,7 @@ impl Access {
         signer.unwrap_or(&self.owner.entity).id
     }
 
-    fn is_manager(&self, id: &IdentityId) -> bool {
+    pub(crate) fn is_manager(&self, id: &IdentityId) -> bool {
         self.member(id)
             .is_some_and(|member| member.role == Role::Manager)
     }
@@ -109,6 +121,24 @@ impl Head {
             revision: self.save.revision,
             save: self.address,
         }
+    }
+
+    /// The revision of the last save that every necessary owner has checked, or zero.
+    pub fn last_full_check(&self) -> u64 {
+        if !self.access.list.is_first_section {
+            return self.last_check;
+        }
+        let checks = self.owners.values().map(|owner| owner.last_check);
+        checks.min().flatten().unwrap_or(0)
+    }
+
+    /// The revision after which this owner has not checked anything, or zero.
+    pub(crate) fn last_check_of(&self, id: &IdentityId) -> u64 {
+        if !self.access.list.is_first_section {
+            return self.last_check;
+        }
+        let marks = self.owners.get(id);
+        marks.and_then(|owner| owner.last_check).unwrap_or(0)
     }
 
     /// The first revision that is kept. Earlier ones can go.
@@ -190,6 +220,16 @@ impl Line {
             line.push(save.clone());
         }
         line
+    }
+
+    /// True if each necessary owner has checked every change.
+    pub(crate) fn is_checked(&self) -> bool {
+        let Ok(head) = self.head() else {
+            return false;
+        };
+        let (last, saves) = (head.last_full_check(), self.saves.iter());
+        let mut later = saves.skip_while(|save| save.save.revision <= last);
+        last > 0 && later.all(|save| save.save.is_check)
     }
 
     /// True if the section was at this point.
@@ -434,7 +474,7 @@ impl Reader<'_> {
     }
 
     /// Everyone who was an owner from an earlier record on and is none now.
-    fn removed_owners(&self, now: &Owner, from: Hash) -> Result<BTreeSet<IdentityId>> {
+    pub(crate) fn removed_owners(&self, now: &Owner, from: Hash) -> Result<BTreeSet<IdentityId>> {
         let mut gone = BTreeSet::new();
         for address in now.chain() {
             let earlier = self.owner(now.vault, address)?;

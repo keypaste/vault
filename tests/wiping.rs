@@ -162,6 +162,7 @@ fn use_a_vault() {
     let changes = Changes {
         heads: &service,
         block: &|_| Err(Error::Missing),
+        votes: &|_| Err(Error::Missing),
     };
     let taken = vault.finish(&pending, &changes).unwrap().value;
     let change = taken.sections[0].change.as_ref().unwrap();

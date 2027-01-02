@@ -1,9 +1,8 @@
 //! The ways into a file: the first vault, new factors, a new code and new keys.
 use super::change::{Change, NextList, Order};
-use super::{AcceptedBy, Done, Open, ServiceHeads, Vault, WaysIn, stored_hash};
+use super::{AcceptedBy, Done, Open, ServiceHeads, Vault, WaysIn};
 use crate::contract::{Error, Hash, HeadName, IdentityId, Result, SectionId, ensure};
 use crate::crypto::{self, Cost, SecretText};
-use crate::item::Bookmark;
 use crate::record::{
     CodeKeys, Device, Home, IdentityRecord, KeyPair, Keyring, KitProof, OpeningPublic, OwnerRecord,
     RecoveryCode, identity_id, open_recovery_box, seal, seal_recovery_box,
@@ -132,7 +131,7 @@ impl NewVault {
             let (before, body) = (BTreeMap::new(), record.clone());
             let session = Session::first(&self.ring, body, vault);
             let mut change = Change::new(writer, &reader, session, &before, Order::File);
-            record.home.section = change.first_list(vault, vault)?;
+            record.home.section = change.first_list(vault, false)?;
             let record = writer.add_block(&seal(signer, &record)?)?;
             reader.identity(record)?;
             writer.set_head(HeadName::Identity, None, Some(record.0.to_vec()))?;
@@ -167,7 +166,9 @@ impl Vault {
     /// new code, give also what the person typed.
     ///
     /// The sections in the result are not done. They can only be read until the owner goes back
-    /// there. Older copies of the file still open with the old factors and code.
+    /// there. Older copies of the file still open with the old factors and code. A section of an
+    /// organization first needs [`Vault::propose_owners`], and one that this identity does not
+    /// manage needs its manager or owner.
     ///
     /// With a service, use it in [`Vault::prepare`]. It then changes only home. After
     /// [`Vault::finish`], do the same with [`Vault::renew`] for each section in the result.
@@ -399,28 +400,7 @@ impl Change<'_> {
         let contents = self.contents(open.line.head()?)?;
         // What an unsent save of home says is not there yet.
         self.session.bookmarks = Bookmarks::of(&contents);
-        let mut changes = Vec::new();
-        for (section, newest) in service.iter().filter(|(one, _)| **one != home.section) {
-            let stored = stored_hash(&**self.writer, HeadName::Section(*section))?;
-            if stored.is_none() && self.file().is_given_up(section) {
-                continue;
-            }
-            ensure(
-                stored == Some(*newest),
-                Error::OutOfDate,
-                "take this section first",
-            )?;
-            let bookmark = Bookmark {
-                vault: self.reader.vault_of(*section)?,
-                section: *section,
-                revision: self.reader.save_chain(*newest)?.len() as u64,
-                save: *newest,
-            };
-            let known = self.session.bookmarks.by_section.get(section);
-            if known.is_none_or(|known| *known != [bookmark]) {
-                changes.push(self.bookmark_change(&contents, &bookmark)?);
-            }
-        }
+        let changes = self.bookmarks_at(&contents, service)?;
         let (rows, written) = self.new_rows(&contents, changes)?;
         let open_node = |kind, pointer: &Pointer| contents.object(kind, pointer);
         let roots = self.lists(&home.section, &contents.roots(), rows, &open_node)?;
@@ -430,11 +410,21 @@ impl Change<'_> {
         Ok(waiting)
     }
 
+    /// Gives a section new keys, with the newest record of this identity and of each owner.
     pub(super) fn renew(&mut self, section: SectionId) -> Result<()> {
         let open: Arc<Open> = self.seen(section)?;
         let is_known = !open.has(Warning::NeedsNewerApp);
         ensure(is_known, Error::NeedsNewerApp, "newer save")?;
         open.fault.map_or(Ok(()), Err)?;
+        let owner = self.file().owner(open.line.vault)?;
+        let me = self.session.identity.body.party();
+        // New section keys would still be locked for the earlier keys of this owner.
+        let is_current = owner.party(&me.id).is_none_or(|(listed, _)| *listed == me);
+        ensure(
+            is_current,
+            Error::NotAllowed,
+            "the owners need the new keys first",
+        )?;
         let roots = self.contents(open.line.head()?)?.roots();
         self.new_list(&open, &roots, NextList::default(), &[])?;
         self.confirm(section, false)

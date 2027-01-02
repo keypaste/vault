@@ -124,7 +124,12 @@ impl Reader<'_> {
     ) -> Result<(Line, Vec<&'r Keyring>)> {
         let line = self.line(self.vault_of(section)?, section, save)?;
         let access = &line.head()?.access;
-        let named = rings.iter().filter(|ring| access.names(&ring.id));
+        // Each owner opens the first section with the own copy, from the save that lists it on.
+        let is_entity = |ring: &Keyring| ring.id == access.owner.entity.id;
+        let can_open = |ring: &Keyring| {
+            access.names(&ring.id) && !(access.list.is_first_section && is_entity(ring))
+        };
+        let named = rings.iter().filter(|ring| can_open(ring));
         let named: Vec<_> = named.collect();
         ensure(!named.is_empty(), Error::NotAllowed, "no copy")?;
         Ok((line, named))

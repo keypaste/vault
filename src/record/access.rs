@@ -21,13 +21,17 @@ pub enum Role {
 }
 
 impl Role {
-    fn read(role: &mut Decoder<'_>) -> Result<Self> {
-        match role.uint()? {
-            1 => Ok(Self::Reader),
-            2 => Ok(Self::Editor),
-            3 => Ok(Self::Manager),
-            _ => Err(refusal("role")),
+    pub fn from_number(role: u64) -> Option<Self> {
+        match role {
+            1 => Some(Self::Reader),
+            2 => Some(Self::Editor),
+            3 => Some(Self::Manager),
+            _ => None,
         }
+    }
+
+    fn read(role: &mut Decoder<'_>) -> Result<Self> {
+        Self::from_number(role.uint()?).ok_or_else(|| refusal("role"))
     }
 }
 

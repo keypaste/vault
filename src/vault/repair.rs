@@ -1,14 +1,16 @@
 //! Owner checks, going back, giving up, cleanup and the check of a whole file.
 use super::change::{Change, NewRows, NextList, next_step};
+use super::share::grants_without;
 use super::{Done, Open, Vault, section_head};
 use crate::contract::{
     Error, Hash, HeadName, Id, IdentityId, Result, SectionId, VersionId, ensure,
 };
 use crate::item::{History, Item, ItemKind};
+use crate::record::Keyring;
 use crate::tree::{CurrentRow, ObjectKind, Pointer, Version, hides};
 use crate::verify::{
     Audit, Bookmarks, Contents, Fault, Head, Heads, Reader, SectionPoint, Undone, Visit, Warning,
-    audit, faults, removable, undone,
+    audit, faults, organization_keyring, removable, undone,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -91,7 +93,13 @@ impl Vault {
         let audit = self.look(|view, file| {
             self.still_at(section_head(view, section)?, &open)?;
             let reader = Reader::new(view);
-            audit(&reader, &open.line, &file.holder(open.line.head()?)?)
+            let head = open.line.head()?;
+            let owner = &head.access.owner;
+            if owner.is_organization {
+                // A check says also that this owner can renew every section.
+                organization_keyring(&reader, owner, &self.session.keyring)?;
+            }
+            audit(&reader, &open.line, &file.holder(head)?)
         })?;
         Ok(Review {
             section,
@@ -100,7 +108,9 @@ impl Vault {
         })
     }
 
-    /// Gives a section that is not renewed new keys under the newest owner record.
+    /// Gives a section new keys under the newest owner record. An owner uses it on a section that
+    /// is not renewed, and a manager after a change of the own keys. Any other member waits for
+    /// one of them, see [`Vault::list_new_keys`].
     pub fn renew(&mut self, section: SectionId) -> Result<Done<()>> {
         self.load(section)?;
         self.change(|change| change.renew(section))
@@ -144,8 +154,13 @@ impl Vault {
         })
     }
 
-    /// Saves the content of an earlier save again, with new keys. It lists each undone save.
-    pub fn go_back(&mut self, source: &KeptSave) -> Result<Done<Vec<Undone>>> {
+    /// Saves the content of an earlier save again, with new keys and without these members. It
+    /// lists each undone save.
+    pub fn go_back(
+        &mut self,
+        source: &KeptSave,
+        remove: &[IdentityId],
+    ) -> Result<Done<Vec<Undone>>> {
         let section = source.point.section;
         self.load(section)?;
         self.change(|change| {
@@ -154,7 +169,7 @@ impl Vault {
             ensure(same, Error::OutOfDate, "section changed")?;
             let save = open.line.at(source.point.revision);
             let save = save.filter(|save| save.point() == source.point);
-            change.go_back(&open, save.ok_or(Error::Missing)?)
+            change.go_back(&open, save.ok_or(Error::Missing)?, remove)
         })
     }
 
@@ -170,7 +185,8 @@ impl Vault {
         self.look(|view, file| {
             let reader = Reader::new(view);
             let contents = |head: &Arc<Head>| Contents::open(&reader, head, &file.holder(head)?);
-            Ok(salvage(section, section == home, open.as_ref(), &contents)?.0)
+            let is_fixed = section == home || file.is_first_section(section);
+            Ok(salvage(section, is_fixed, open.as_ref(), &contents)?.0)
         })
     }
 
@@ -188,12 +204,13 @@ impl Vault {
                 Err(error) => Err(*error),
             };
             let contents = |head: &Arc<Head>| change.contents(head);
-            let (loss, found) = salvage(section, section == home, open.as_deref(), &contents)?;
+            let is_fixed = section == home || change.file().is_first_section(section);
+            let (loss, found) = salvage(section, is_fixed, open.as_deref(), &contents)?;
             let same = loss.as_ref() == Some(shown);
             ensure(same, Error::OutOfDate, "loss not shown")?;
             match (shown, open) {
                 (Loss::Parts(_), Ok(open)) => change.rebuild(&open, found),
-                _ => change.drop_section(section),
+                _ => change.give_up_section(section),
             }
         })
     }
@@ -201,15 +218,15 @@ impl Vault {
     /// Deletes every block that no section, record or kept save needs. A section waits if it is
     /// damaged, missing or older than the last seen save.
     pub fn clean_up(&mut self) -> Result<Cleaned> {
-        let keyring = self.session.keyring.clone();
         let cleaned = self.change(|change| {
+            let keyrings = change.keyrings()?;
             let mut heads = Heads::new();
             for name in change.writer.head_names()? {
                 heads.extend(change.writer.head(name)?.map(|value| (name, value)));
             }
             let stored = change.writer.addresses()?;
             let lost = change.lost_sections()?;
-            let (gone, kept) = removable(change.reader, &heads, &[keyring], &stored, lost)?;
+            let (gone, kept) = removable(change.reader, &heads, &keyrings, &stored, lost)?;
             for block in &gone {
                 change.writer.remove_block(*block)?;
             }
@@ -302,12 +319,37 @@ impl Change<'_> {
         Ok(lost)
     }
 
-    fn go_back(&mut self, open: &Arc<Open>, source: &Arc<Head>) -> Result<Vec<Undone>> {
+    /// The own keys, and those of each organization that this identity owns.
+    fn keyrings(&self) -> Result<Vec<Keyring>> {
+        let mut all = vec![self.session.keyring.clone()];
+        for name in self.writer.head_names()? {
+            let HeadName::Owner(vault) = name else {
+                continue;
+            };
+            let owner = self.file().owner(vault);
+            let found = owner.and_then(|owner| self.entity_keyring(&owner));
+            match found {
+                Ok(ring) if all.iter().all(|one| one.id != ring.id) => all.push(ring),
+                Err(Error::Storage) => return Err(Error::Storage),
+                _ => {}
+            }
+        }
+        Ok(all)
+    }
+
+    fn go_back(
+        &mut self,
+        open: &Arc<Open>,
+        source: &Arc<Head>,
+        remove: &[IdentityId],
+    ) -> Result<Vec<Undone>> {
         let is_known = !open.has(Warning::NeedsNewerApp);
         ensure(is_known, Error::NeedsNewerApp, "newer save")?;
         let (head, section) = (open.line.head()?, open.line.section);
         let contents = self.contents(source)?;
-        let mut kept = if section == self.session.home().section {
+        let has_bookmarks =
+            section == self.session.home().section || head.access.list.is_first_section;
+        let mut kept = if has_bookmarks {
             self.bookmarks_since(open, source)?
         } else {
             BTreeMap::new()
@@ -344,7 +386,7 @@ impl Change<'_> {
             let end = head.save.revision.saturating_add(1);
             undone(self.reader, &open.line, source, end, &ring)
         };
-        self.return_to(open, source.address, again)?;
+        self.return_to(open, source.address, again, remove)?;
         Ok(undone)
     }
 
@@ -374,12 +416,23 @@ impl Change<'_> {
     }
 
     /// Writes these rows under a new list that goes back to a save. This also renews the section.
-    fn return_to(&mut self, open: &Arc<Open>, source: Hash, again: Rewritten) -> Result<()> {
+    fn return_to(
+        &mut self,
+        open: &Arc<Open>,
+        source: Hash,
+        again: Rewritten,
+        remove: &[IdentityId],
+    ) -> Result<()> {
         let section = open.line.section;
         let nothing = |_, _: &Pointer| Err(Error::Missing);
         let roots = self.lists(&section, &(None, None), again.rows, &nothing)?;
         let next = NextList {
             source: Some(source),
+            grants: if remove.is_empty() {
+                None
+            } else {
+                Some(grants_without(&open.line.head()?.access, remove)?)
+            },
             ..NextList::default()
         };
         self.new_list(open, &roots, next, &again.written)?;
@@ -456,7 +509,7 @@ impl Change<'_> {
             };
             self.write_again(&section, item, step, bodies, Some(history), &mut again)?;
         }
-        self.return_to(open, head.address, again)
+        self.return_to(open, head.address, again, &[])
     }
 }
 
@@ -508,16 +561,17 @@ struct Found {
 /// Takes each item from the newest kept save that opens it. It writes nothing.
 ///
 /// A save that a return undid gives only bookmarks, as the return itself does. So giving up never
-/// brings an undone value back.
+/// brings an undone value back. `is_fixed` is true for home and a first section, which list others
+/// and cannot go as a whole.
 fn salvage<'a>(
     section: SectionId,
-    is_home: bool,
+    is_fixed: bool,
     open: std::result::Result<&Open, &Error>,
     open_save: &dyn Fn(&Arc<Head>) -> Result<Contents<'a>>,
 ) -> Result<(Option<Loss>, Salvage<'a>)> {
     let whole = |reason| match reason {
-        // Without a readable order of saves, only a backup helps home.
-        error if is_home => Err(error),
+        // Without a readable order of saves, only a backup helps here.
+        error if is_fixed => Err(error),
         Error::NeedsNewerApp | Error::Storage | Error::OutOfDate => Err(reason),
         _ => Ok((Some(Loss::Section { section, reason }), Salvage::default())),
     };
@@ -579,7 +633,7 @@ fn salvage<'a>(
                 .all(|faults| hides(faults, &item).is_some());
             let is_used = found.items.contains_key(&item) || can_be_there;
             if !is_used
-                || (is_undone && !(is_home && was_bookmark(&contents, &row, source, open_save)?))
+                || (is_undone && !(is_fixed && was_bookmark(&contents, &row, source, open_save)?))
             {
                 continue;
             }
@@ -613,7 +667,7 @@ fn salvage<'a>(
     }
     let Some(any) = found.saves.first() else {
         let reason = open.fault.unwrap_or(Error::Missing);
-        return if is_home {
+        return if is_fixed {
             Ok((Some(Loss::Parts(lost)), found))
         } else {
             whole(reason)

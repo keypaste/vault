@@ -26,21 +26,27 @@ mod change;
 mod copies;
 mod devices;
 mod edit;
+mod invite;
 mod join;
 mod keys;
+mod owners;
 mod repair;
+mod share;
 mod sync;
 #[cfg(test)]
 mod tests;
 
 pub use crate::verify::{
-    Audit, GivenUp, LastSeen, Remembered, SectionPoint, Undone, Unlock, Warning,
+    Addition, Audit, GivenUp, LastSeen, Remembered, SectionPoint, Undone, Unlock, Warning,
 };
 pub use copies::{Backup, NotCopied};
-pub use devices::{DevicePlace, Invitation, NewDevice};
+pub use devices::{DevicePlace, NewDevice};
 pub use edit::{Edit, MustTellOwner};
+pub use invite::{Fetch, Invitation};
 pub use keys::{NewCode, NewLock, NewVault, change_locks};
+pub use owners::{OwnerChange, Proposal, ProposedOwners};
 pub use repair::{Cleaned, KeptSave, Loss, PartsLost, Review, SectionFaults};
+pub use share::{MemberAccess, Rights, WhoHasAccess};
 pub use sync::{
     Changes, DraftFate, Given, Pending, SectionChange, ServiceHeads, Taken, TakenSection, Upload,
 };
@@ -237,8 +243,11 @@ pub struct ListedSection {
 #[derive(Clone, Debug)]
 pub struct SectionState {
     pub point: SectionPoint,
-    /// The revision of the last owner check, or zero.
+    /// The revision of the last owner check, or zero. In the first section of an organization,
+    /// it is the earliest last check of all owners.
     pub last_check: u64,
+    /// True if nothing changed after that check.
+    pub is_checked: bool,
     pub warnings: Vec<Warning>,
     /// The file has saves that the ordering service has not accepted.
     pub has_draft: bool,
@@ -248,10 +257,6 @@ impl SectionState {
     /// The saves that an opening compares. A check and cleanup bring it back to zero.
     pub fn saves_since_check(&self) -> u64 {
         self.point.revision.saturating_sub(self.last_check)
-    }
-
-    pub fn is_checked(&self) -> bool {
-        self.last_check == self.point.revision
     }
 }
 
@@ -433,7 +438,8 @@ impl Vault {
                 let head = line.head()?;
                 Ok(SectionState {
                     point: head.point(),
-                    last_check: head.last_check,
+                    last_check: head.last_full_check(),
+                    is_checked: line.is_checked(),
                     warnings,
                     has_draft: view.head(HeadName::Draft(section))?.is_some(),
                 })

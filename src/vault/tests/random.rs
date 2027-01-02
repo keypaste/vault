@@ -237,6 +237,7 @@ impl World {
         let changes = Changes {
             heads: &heads,
             block: &|block| service.block(block),
+            votes: &|_| Err(Error::Missing),
         };
         let unlock = Unlock::Device(&one.key, factors(&password));
         let keys = one.vault.session.address;
@@ -305,7 +306,7 @@ impl World {
         if goes_back {
             let saves = one.vault.kept_saves(id).unwrap();
             let source = &saves[numbers.below(saves.len())];
-            let pending = one.vault.prepare(heads, |vault| vault.go_back(source));
+            let pending = one.vault.prepare(heads, |vault| vault.go_back(source, &[]));
             self.seen.returns += usize::from(pending.is_ok());
             self.finish(at, pending, numbers);
         } else {

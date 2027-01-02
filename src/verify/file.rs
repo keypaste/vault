@@ -101,6 +101,9 @@ pub enum Warning {
     /// Only an owner's renewal can change the section.
     NotRenewed,
     NotConfirmedByHome,
+    /// The list names earlier keys of this identity. They still work here until a manager or an
+    /// owner lists the newest identity record.
+    EarlierKeysListed,
     /// Shows an earlier save. The section cannot change until an owner goes back.
     DoesNotFollowTheSaveBefore,
     CannotBeCompared,
@@ -187,6 +190,8 @@ impl Session {
 pub struct OpenFile<'a> {
     reader: &'a Reader<'a>,
     session: Arc<Session>,
+    /// A section whose bookmark can name a save that is only on its way here.
+    late: Option<SectionId>,
 }
 
 /// What the first look at a file gives.
@@ -337,7 +342,19 @@ impl<'a> OpenFile<'a> {
 
     /// The same file again, in the state that the reader gives.
     pub fn resume(reader: &'a Reader<'a>, session: Arc<Session>) -> Self {
-        Self { reader, session }
+        Self {
+            reader,
+            session,
+            late: None,
+        }
+    }
+
+    /// As `resume`, without the bookmarks of one section.
+    pub(crate) fn without_bookmarks(self, section: SectionId) -> Self {
+        Self {
+            late: Some(section),
+            ..self
+        }
     }
 
     pub fn session(&self) -> Arc<Session> {
@@ -367,6 +384,13 @@ impl<'a> OpenFile<'a> {
         let seen = seen.filter(|section| !self.is_given_up(section));
         let mut sections: BTreeSet<_> = seen.chain(stored).collect();
         sections.extend(self.bookmarks.by_section.keys());
+        let first = sections.iter().filter(|one| self.is_first_section(**one));
+        let first: Vec<_> = first.copied().collect();
+        for contents in first.into_iter().map(|one| self.section(one).contents) {
+            let listed = contents.map(|contents| Bookmarks::of(&contents).by_section);
+            let listed = listed.unwrap_or_default().into_keys();
+            sections.extend(listed.filter(|section| !self.is_given_up(section)));
+        }
         sections.remove(&self.home().section);
         sections
     }
@@ -436,16 +460,14 @@ impl<'a> OpenFile<'a> {
             self.reader.check_home_keys(&line)?;
             return Ok((line, warnings));
         }
-        let bookmarks = self.bookmarks.by_section.get(&section);
-        let own = known.access.names(&self.keyring.id);
-        need(own || bookmarks.is_none(), "bookmark of another identity")?;
-        let directory = if own {
-            Vec::new()
-        } else {
-            self.organization_bookmarks(vault, section)
-        };
-        let bookmarks = bookmarks.unwrap_or(&directory);
-        for bookmark in bookmarks {
+        if self.lists_earlier_keys(known) {
+            warnings.push(Warning::EarlierKeysListed);
+        }
+        if self.late == Some(section) {
+            return Ok((line, warnings));
+        }
+        let bookmarks = self.bookmarks_of(known)?;
+        for bookmark in &bookmarks {
             need(bookmark.vault == vault, "bookmark of another vault")?;
             reached(&chain, bookmark.revision, bookmark.save)?;
         }
@@ -453,6 +475,29 @@ impl<'a> OpenFile<'a> {
             warnings.push(Warning::NotConfirmedByHome);
         }
         Ok((line, warnings))
+    }
+
+    /// What home says about a section, and for an owner without an own copy the first section.
+    pub(crate) fn bookmarks_of(&self, head: &Head) -> Result<Vec<Bookmark>> {
+        let (access, section) = (&head.access, head.save.section);
+        let mut bookmarks = self.bookmarks.by_section.get(&section).cloned();
+        let own = access.names(&self.keyring.id);
+        let is_owner = access.owner.is_owned_by(&self.keyring.id);
+        let can_know = own || is_owner || bookmarks.is_none();
+        need(can_know, "bookmark of another identity")?;
+        if !own {
+            let listed = self.organization_bookmarks(access.owner.vault, section);
+            bookmarks.get_or_insert_default().extend(listed);
+        }
+        Ok(bookmarks.unwrap_or_default())
+    }
+
+    pub(crate) fn lists_earlier_keys(&self, head: &Head) -> bool {
+        // A private vault whose owner has new keys is not renewed instead.
+        let access = &head.access;
+        let listed = access.party_of(&self.keyring.id);
+        let listed = listed.filter(|_| access.owner.vault != self.home().vault);
+        listed.is_some_and(|party| *party != self.identity.body.party())
     }
 
     /// Compares the saves and opens the one to show.
@@ -504,14 +549,8 @@ impl<'a> OpenFile<'a> {
 
     /// What the first section of an organization says about another of its sections.
     fn organization_bookmarks(&self, vault: VaultId, section: SectionId) -> Vec<Bookmark> {
-        let first = self
-            .bookmarks
-            .by_section
-            .values()
-            .flatten()
-            .find(|bookmark| bookmark.vault == vault && self.is_first_section(bookmark.section));
-        let Some(contents) = first.and_then(|first| self.section(first.section).contents.ok())
-        else {
+        let first = self.first_section(vault);
+        let Some(contents) = first.and_then(|first| self.section(first).contents.ok()) else {
             return Vec::new();
         };
         let item = Id::new(bookmark_id(&section));
@@ -525,7 +564,16 @@ impl<'a> OpenFile<'a> {
         versions.iter().filter_map(bookmark).collect()
     }
 
-    fn is_first_section(&self, section: SectionId) -> bool {
+    /// The first section of an organization, if this file knows it.
+    pub(crate) fn first_section(&self, vault: VaultId) -> Option<SectionId> {
+        let known = self.bookmarks.by_section.keys().chain(self.points.keys());
+        let mut known = known.filter(|section| !self.is_given_up(section)).copied();
+        known.find(|section| {
+            self.is_first_section(*section) && self.reader.vault_of(*section) == Ok(vault)
+        })
+    }
+
+    pub(crate) fn is_first_section(&self, section: SectionId) -> bool {
         let list = self.reader.source.block(section);
         list.and_then(|list| crate::record::open::<crate::record::AccessList>(&list))
             .is_ok_and(|list| list.body.is_first_section)

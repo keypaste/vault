@@ -51,7 +51,8 @@ impl Vault {
                 Err(Error::Damaged(_)) => Err(Error::Missing),
                 found => found,
             };
-            self.exchange(&block, |change| {
+            let votes = |record| good.head(HeadName::Votes(record))?.ok_or(Error::Missing);
+            self.exchange(&block, &votes, |change| {
                 for address in change.writer.addresses()? {
                     match change.reader.source.block(address) {
                         Ok(_) | Err(Error::Missing | Error::Damaged(_)) => {}

@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use steps::{Folder, kill_at, stop_at};
-use vault::contract::{Hash, HeadName, Id, VersionId};
+use vault::contract::{Error, Hash, HeadName, Id, VersionId};
 use vault::crypto::Cost;
 use vault::item::{Item, ItemKind};
 use vault::record::RecoveryCode;
@@ -138,7 +138,7 @@ fn command(name: &str, file: &Path, code: &str) {
         }
         "back" => {
             let kept = vault.kept_saves(home.id()).unwrap();
-            let _ = vault.go_back(&kept[1]).unwrap();
+            let _ = vault.go_back(&kept[1], &[]).unwrap();
         }
         "clean" => assert!(vault.clean_up().unwrap().deleted > 0),
         "keys" => {
@@ -162,6 +162,7 @@ fn command(name: &str, file: &Path, code: &str) {
             let changes = Changes {
                 heads: &heads,
                 block: &|_| Err(vault::contract::Error::Missing),
+                votes: &|_| Err(Error::Missing),
             };
             let _ = vault.finish(&pending, &changes).unwrap();
         }

@@ -1,16 +1,22 @@
 //! One change of a file: what it writes, and the check of each new save before it counts.
 use super::{Done, Open, Vault};
-use crate::contract::{Error, Hash, HeadName, Id, PIECE, Result, SectionId, VersionId, ensure};
+use crate::contract::{
+    Error, Hash, HeadName, Id, IdentityId, MAX_MEMBERS, PIECE, Result, SectionId, VaultId,
+    VersionId, ensure,
+};
 use crate::crypto::{self, Key, SecretBytes};
 use crate::item::{FileRecord, History, Item};
-use crate::record::{AccessList, MemberRow, Record, Save, SectionKeys, seal, seal_copy};
+use crate::record::{
+    AccessList, KeyPair, Keyring, MemberRow, Record, Role, Save, SectionKeys, seal, seal_copy,
+};
 use crate::store::Writer;
 use crate::tree::{
     Content, CurrentRow, Edge, HistoryRow, ObjectKind, OpenNode, Pointer, Top, Version,
     seal_object, seal_top, update,
 };
 use crate::verify::{
-    Comparison, Contents, Head, OpenFile, Reader, Session, Warning, compare, open_keys,
+    Access, Comparison, Contents, Head, OpenFile, Owner, Reader, Session, Warning, compare,
+    open_keys, organization_keyring,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -270,6 +276,7 @@ impl<'a> Change<'a> {
         let open = self.seen(section)?;
         open.may_change()?;
         let head = open.line.head()?;
+        self.writing_keys(&head.access)?;
         let contents = self.contents(head)?;
         let (rows, written) = self.new_rows(&contents, changes)?;
         self.save_rows(&open, &contents, rows, &written)?;
@@ -307,9 +314,28 @@ impl<'a> Change<'a> {
         let (head, section) = (open.line.head()?, open.line.section);
         let open_node = |kind, pointer: &Pointer| contents.object(kind, pointer);
         let roots = self.lists(&section, &contents.roots(), rows, &open_node)?;
+        let signer = self.writing_keys(&head.access)?;
         let keys = open_keys(self.reader, head, &self.file().holder(head)?)?;
-        let save = self.save_record(Some(head), section, head.save.list, &keys, &roots)?;
-        self.accept(section, Some(open), save, written)
+        let save = self.save_record(Some(head), section, head.save.list, signer, &keys, &roots)?;
+        self.accept(open.line.vault, section, Some(open), save, written)
+    }
+
+    /// The own keys that this list names. They can be earlier ones.
+    fn writing_keys(&self, access: &Access) -> Result<&KeyPair> {
+        let ring = &self.session.keyring;
+        ensure(access.can_write(&ring.id), Error::NotAllowed, "only reads")?;
+        let party = access.party_of(&ring.id).ok_or(Error::NotAllowed)?;
+        ring.pair(&party.signing, &party.opening)
+    }
+
+    /// The keys that own a vault: those of this identity, or those of its organization.
+    pub fn entity_keyring(&self, owner: &Owner) -> Result<Keyring> {
+        if owner.is_organization {
+            return organization_keyring(self.reader, owner, &self.session.keyring);
+        }
+        let is_mine = owner.entity.id == self.session.keyring.id;
+        ensure(is_mine, Error::NotAllowed, "another owner")?;
+        Ok(self.session.keyring.clone())
     }
 
     fn replaced(
@@ -373,6 +399,7 @@ impl<'a> Change<'a> {
         before: Option<&Arc<Head>>,
         section: SectionId,
         list: Hash,
+        signer: &KeyPair,
         keys: &SectionKeys,
         roots: &Roots,
     ) -> Result<Hash> {
@@ -390,10 +417,11 @@ impl<'a> Change<'a> {
             history_top: top(Top::History, history, &roots.1)?,
             is_check: false,
         };
-        self.signed(&self.session.keyring.current.signing, &save)
+        self.signed(&signer.signing, &save)
     }
 
-    /// Writes the next list of a section with new keys, and its first save. This also renews it.
+    /// Writes the next list of a section with new keys, and its first save. An owner also renews
+    /// the section with it.
     pub fn new_list(
         &mut self,
         open: &Arc<Open>,
@@ -403,80 +431,157 @@ impl<'a> Change<'a> {
     ) -> Result<()> {
         self.may_change_access()?;
         let head = open.line.head()?;
-        let old = &head.access;
-        let is_mine = old.owner.entity.id == self.session.identity.body.id;
-        ensure(is_mine, Error::NotAllowed, "another owner")?;
-        let section = open.line.section;
+        let (old, section, vault) = (&head.access, open.line.section, open.line.vault);
+        let (owner, me) = (self.file().owner(vault)?, self.session.identity.body.id);
+        // An invitation names the person who signs the list.
+        let by_entity = owner.is_owned_by(&me) && next.receipt.is_none();
+        let needs_owner = next.source.is_some()
+            || next.history_limit.is_some()
+            || owner.address != old.owner.address;
+        ensure(
+            by_entity || !needs_owner,
+            Error::NotAllowed,
+            "only an owner",
+        )?;
+        let grants = self.next_grants(head, &owner, &next)?;
+        let stays_manager = || {
+            let is_mine = |(id, grant): &(_, Grant)| *id == me && grant.role == Role::Manager;
+            old.is_manager(&me) && grants.iter().any(is_mine)
+        };
+        let may_change = owner.is_owned_by(&me) || stays_manager();
+        ensure(may_change, Error::NotAllowed, "not a manager")?;
+        let entity = by_entity.then(|| self.entity_keyring(&owner)).transpose()?;
+        let signer = &entity.as_ref().unwrap_or(&self.session.keyring).current;
         let record = self.session.address;
         let is_unnamed = section == self.session.home().section
             && old.identity != Some(record)
             && self.session.identity.body.previous.is_some();
         let list = AccessList {
-            vault: open.line.vault,
-            owner_record: self.file().owner(open.line.vault)?.address,
+            vault,
+            owner_record: owner.address,
             previous_list: Some(old.address),
             previous_save: Some(head.address),
             salt: crypto::random(),
             owner_copy: Vec::new(),
             members: Vec::new(),
-            receipt: is_unnamed.then_some(record),
-            is_first_section: false,
+            receipt: next.receipt.or(is_unnamed.then_some(record)),
+            is_first_section: old.list.is_first_section,
             source: next.source,
             history_limit: next.history_limit.unwrap_or(old.list.history_limit),
         };
-        let (list, keys) = self.signed_list(list, Some(head))?;
-        let save = self.save_record(Some(head), section, list, &keys, roots)?;
-        self.accept(section, Some(open), save, written)
+        let (list, keys) = self.signed_list(list, &owner, &grants, signer)?;
+        let save = self.save_record(Some(head), section, list, signer, &keys, roots)?;
+        self.accept(vault, section, Some(open), save, written)
     }
 
-    /// Writes the first list and save of a section of this vault.
-    pub fn first_list(&mut self, vault: Hash, owner_record: Hash) -> Result<SectionId> {
+    /// The members of the next list in the order of their IDs.
+    fn next_grants(
+        &self,
+        head: &Head,
+        owner: &Owner,
+        next: &NextList,
+    ) -> Result<Vec<(IdentityId, Grant)>> {
+        let old = &head.access;
+        let person = |record| -> Result<_> { Ok(self.reader.identity(record)?.body.party()) };
+        let mut grants = BTreeMap::new();
+        if old.list.is_first_section {
+            ensure(next.grants.is_none(), Error::NotAllowed, "owners only")?;
+            for row in &owner.rows {
+                let id = person(row.identity_record)?.id;
+                grants.insert(id, Grant::new(row.identity_record, Role::Manager));
+            }
+            return Ok(grants.into_iter().collect());
+        }
+        let all = next.grants.clone().unwrap_or_else(|| Grant::all(old));
+        for grant in all {
+            let id = person(grant.identity_record)?.id;
+            let is_new = grants.insert(id, grant).is_none();
+            ensure(is_new, Error::NotAllowed, "already listed")?;
+        }
+        ensure(grants.len() <= MAX_MEMBERS, Error::TooLarge, "people")?;
+        if owner.address != old.owner.address {
+            for id in self.reader.removed_owners(owner, old.owner.address)? {
+                grants.remove(&id);
+            }
+        }
+        // A return keeps each row as it is.
+        if next.source.is_none() {
+            let me = (self.session.identity.body.id, self.session.address);
+            let owners = owner.owners.iter().zip(&owner.rows);
+            let owners = owners.map(|(party, row)| (party.id, row.identity_record));
+            for (id, newest) in owners.chain([me]) {
+                let Some(grant) = grants.get_mut(&id) else {
+                    continue;
+                };
+                let continues = self
+                    .reader
+                    .identity_continues(newest, grant.identity_record)?;
+                if continues && person(newest)? != person(grant.identity_record)? {
+                    grant.identity_record = newest;
+                }
+            }
+        }
+        Ok(grants.into_iter().collect())
+    }
+
+    /// Writes the first list and save of a section. Its owner is the newest one of the vault.
+    pub fn first_list(&mut self, vault: Hash, is_first_section: bool) -> Result<SectionId> {
+        let owner = self.file().owner(vault)?;
+        let entity = self.entity_keyring(&owner)?;
         let list = AccessList {
             vault,
-            owner_record,
+            owner_record: owner.address,
             previous_list: None,
             previous_save: None,
             salt: crypto::random(),
             owner_copy: Vec::new(),
             members: Vec::new(),
             receipt: None,
-            is_first_section: false,
+            is_first_section,
             source: None,
             history_limit: FIRST_HISTORY_LIMIT,
         };
-        let (list, keys) = self.signed_list(list, None)?;
-        let save = self.save_record(None, list, list, &keys, &(None, None))?;
-        self.accept(list, None, save, &[])?;
+        let rows = owner.owners.iter().zip(&owner.rows);
+        let rows = rows.filter(|_| is_first_section);
+        let grants =
+            rows.map(|(party, row)| (party.id, Grant::new(row.identity_record, Role::Manager)));
+        let grants: Vec<_> = grants.collect();
+        let signer = &entity.current;
+        let (list, keys) = self.signed_list(list, &owner, &grants, signer)?;
+        let save = self.save_record(None, list, list, signer, &keys, &(None, None))?;
+        self.accept(vault, list, None, save, &[])?;
         Ok(list)
     }
 
-    /// Locks new section keys for the owner and for each member of the list before.
+    /// Locks new section keys for the owner and for each member.
     fn signed_list(
         &self,
         mut list: AccessList,
-        before: Option<&Arc<Head>>,
+        owner: &Owner,
+        grants: &[(IdentityId, Grant)],
+        signer: &KeyPair,
     ) -> Result<(Hash, SectionKeys)> {
         let keys = SectionKeys {
             current: Key::random(),
             history: Some(Key::random()),
         };
-        let me = self.session.keyring.party();
-        list.owner_copy = seal_copy(&me.opening, &list.vault, &list.salt, &me.id, &keys)?;
-        for member in before.iter().flat_map(|head| &head.access.members) {
-            let party = &member.party;
+        let entity = &owner.entity;
+        list.owner_copy = seal_copy(&entity.opening, &list.vault, &list.salt, &entity.id, &keys)?;
+        for (id, grant) in grants {
+            let party = self.reader.identity(grant.identity_record)?.body.party();
             let keys = SectionKeys {
                 current: keys.current.clone(),
-                history: keys.history.clone().filter(|_| member.history),
+                history: keys.history.clone().filter(|_| grant.history),
             };
-            let copy = seal_copy(&party.opening, &list.vault, &list.salt, &party.id, &keys)?;
+            let copy = seal_copy(&party.opening, &list.vault, &list.salt, id, &keys)?;
             list.members.push(MemberRow {
-                identity_record: member.identity_record,
-                role: member.role,
-                history: member.history,
+                identity_record: grant.identity_record,
+                role: grant.role,
+                history: grant.history,
                 copy: self.writer.add_block(&copy)?,
             });
         }
-        let address = self.signed(&self.session.keyring.current.signing, &list)?;
+        let address = self.signed(&signer.signing, &list)?;
         Ok((address, keys))
     }
 
@@ -489,13 +594,14 @@ impl<'a> Change<'a> {
             is_check: true,
             ..head.save.clone()
         };
-        let save = self.signed(&self.session.keyring.current.signing, &save)?;
-        self.accept(open.line.section, Some(open), save, &[])
+        let save = self.signed(&self.writing_keys(&head.access)?.signing, &save)?;
+        self.accept(open.line.vault, open.line.section, Some(open), save, &[])
     }
 
     /// Checks a new save as any reader does, and opens what it wrote. Then the file names it.
     fn accept(
         &mut self,
+        vault: VaultId,
         section: SectionId,
         before: Option<&Arc<Open>>,
         save: Hash,
@@ -503,7 +609,7 @@ impl<'a> Change<'a> {
     ) -> Result<()> {
         let file = self.file();
         let line = match before {
-            None => self.reader.line(self.session.home().vault, section, save)?,
+            None => self.reader.line(vault, section, save)?,
             Some(open) => {
                 let owner = file.owner(open.line.vault)?;
                 self.reader.extend(&open.line, save, owner.address)?
@@ -535,7 +641,12 @@ impl<'a> Change<'a> {
             self.session.note(head.point());
         }
         let mut warnings = before.map_or(Vec::new(), |open| open.warnings.clone());
-        warnings.retain(|warning| *warning != Warning::NotRenewed);
+        let is_old = file.lists_earlier_keys(&head);
+        warnings.retain(|warning| match warning {
+            Warning::NotRenewed => false,
+            Warning::EarlierKeysListed => is_old,
+            _ => true,
+        });
         let open = Open {
             line,
             shown: head,
@@ -557,6 +668,39 @@ pub(super) const FIRST_HISTORY_LIMIT: u64 = 10;
 pub(super) struct NextList {
     pub source: Option<Hash>,
     pub history_limit: Option<u64>,
+    /// Without it, the members stay. An owner who was removed never stays.
+    pub grants: Option<Vec<Grant>>,
+    /// The proof of an invitation for the one new member.
+    pub receipt: Option<Hash>,
+}
+
+/// What a list gives one person. The identity record proves who that is.
+#[derive(Clone, Debug)]
+pub(super) struct Grant {
+    pub identity_record: Hash,
+    pub role: Role,
+    pub history: bool,
+}
+
+impl Grant {
+    fn new(identity_record: Hash, role: Role) -> Self {
+        Self {
+            identity_record,
+            role,
+            history: true,
+        }
+    }
+
+    /// The members of this list, in its order.
+    pub fn all(access: &Access) -> Vec<Self> {
+        let members = access.members.iter();
+        let grant = members.map(|member| Self {
+            identity_record: member.identity_record,
+            role: member.role,
+            history: member.history,
+        });
+        grant.collect()
+    }
 }
 
 fn next_revision(before: Option<&Arc<Head>>) -> Result<u64> {
