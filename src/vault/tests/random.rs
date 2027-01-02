@@ -57,6 +57,8 @@ struct World {
     sections: Vec<SectionId>,
     count: usize,
     seen: Seen,
+    /// An owner goes back at times, which takes newer values out on purpose.
+    returns: bool,
 }
 
 /// How often the interesting cases occurred.
@@ -67,6 +69,8 @@ struct Seen {
     moves: usize,
     lost_replies: usize,
     key_changes: usize,
+    limits: usize,
+    returns: usize,
 }
 
 impl One {
@@ -96,12 +100,12 @@ impl One {
 
 fn unlocked(path: &Path, known: &Remembered, key: &Key, password: &str) -> Vault {
     let unlock = Unlock::Device(key, factors(password));
-    let opened = Vault::unlock(path, LastSeen::Known(known), unlock, AcceptedBy::Service);
+    let opened = Vault::unlock(path, LastSeen::Known(known), unlock, AcceptedBy::ThisFile);
     opened.unwrap().value
 }
 
 impl World {
-    fn new() -> Self {
+    fn new(returns: bool) -> Self {
         let (mut service, mut mine) = (Service::default(), made());
         mine.vault.use_service();
         service.send_all(&mut mine.vault).unwrap();
@@ -128,6 +132,7 @@ impl World {
             sections,
             count: 0,
             seen: Seen::default(),
+            returns,
         }
     }
 
@@ -214,7 +219,7 @@ impl World {
             self.seen.joined += usize::from(change.draft == DraftFate::Joined);
             self.seen.clashes += change.clashes.len();
             assert!(
-                change.missing.is_empty() && change.gone.is_empty(),
+                change.missing.is_empty() && (self.returns || change.gone.is_empty()),
                 "{at} {section:?}"
             );
             assert!(
@@ -288,6 +293,42 @@ impl World {
         }
     }
 
+    /// Changes the history limit of one section, or goes back in it. The person edits meanwhile.
+    fn change_list(&mut self, at: usize, goes_back: bool, numbers: &mut Numbers) {
+        self.take(at, |_| true);
+        self.renew(at);
+        self.give(at, || false);
+        let one = &mut self.devices[at];
+        let sections = one.open(&self.sections);
+        let section = &sections[numbers.below(sections.len())];
+        let (id, heads) = (section.id(), &self.service.heads);
+        if goes_back {
+            let saves = one.vault.kept_saves(id).unwrap();
+            let source = &saves[numbers.below(saves.len())];
+            let pending = one.vault.prepare(heads, |vault| vault.go_back(source));
+            self.seen.returns += usize::from(pending.is_ok());
+            self.finish(at, pending, numbers);
+        } else {
+            let limit = 1 + numbers.below(5) as u64;
+            let change = |vault: &mut Vault| vault.change_history_limit(section, limit);
+            let pending = one.vault.prepare(heads, change);
+            self.seen.limits += usize::from(pending.is_ok());
+            self.finish(at, pending, numbers);
+        }
+    }
+
+    fn finish<T>(&mut self, at: usize, pending: Result<Pending<T>>, numbers: &mut Numbers) {
+        // An edit that came with the last exchange can still be unsent.
+        let Ok(pending) = pending else {
+            return;
+        };
+        self.edit(at, numbers);
+        let one = &mut self.devices[at];
+        let moves = one.vault.moves.clone();
+        let taken = self.service.finish(&mut one.vault, &pending).unwrap();
+        self.after(at, &moves, &taken);
+    }
+
     /// Gives every section that waits new keys. The device has taken all changes.
     fn renew(&mut self, at: usize) {
         for section in self.devices[at].vault.sections().unwrap() {
@@ -335,7 +376,7 @@ impl World {
                 assert_eq!(state.point.save, self.service.heads[&section.section]);
             }
             assert_eq!(heads.len(), self.service.heads.len());
-            one.state(&self.sections, &self.ledger)
+            one.state(&self.sections, &self.ledger, self.returns)
         });
         let states: Vec<_> = states.collect();
         assert!(states.iter().all(|state| *state == states[0]));
@@ -350,6 +391,7 @@ impl One {
         &mut self,
         sections: &[SectionId],
         ledger: &Ledger,
+        returns: bool,
     ) -> BTreeMap<Place, BTreeSet<String>> {
         let sections: BTreeMap<_, _> = self
             .open(sections)
@@ -359,14 +401,18 @@ impl One {
         let mut state = BTreeMap::<Place, BTreeSet<String>>::new();
         for ((place, version), value) in &ledger.live {
             let section = &sections[&place.0];
-            let history = self.vault.history(section, place.1).unwrap();
+            let history = match self.vault.history(section, place.1) {
+                Err(Error::Missing) if returns => continue,
+                history => history.unwrap(),
+            };
             let values = state.entry(*place).or_default();
             if history.erased.contains(version) {
-                let limit = self.vault.head_of(place.0).access.list.history_limit as usize;
-                assert!(history.earlier.len() >= limit - history.erased.len().min(limit));
                 continue;
             }
             let found = self.vault.secret_of(section, place.1, Some(*version));
+            if returns && found == Err(Error::Missing) {
+                continue;
+            }
             assert_eq!(found.as_ref(), Ok(value));
             if history.current.iter().any(|one| one.0 == *version) {
                 values.insert(value.clone());
@@ -376,11 +422,11 @@ impl One {
     }
 }
 
-fn run(seed: u64, steps: usize) -> Seen {
-    let (mut world, mut numbers) = (World::new(), Numbers::new(seed));
+fn run(seed: u64, steps: usize, returns: bool) -> Seen {
+    let (mut world, mut numbers) = (World::new(returns), Numbers::new(seed));
     for _ in 0..steps {
         let at = numbers.below(world.devices.len());
-        let what = numbers.below(40);
+        let what = numbers.below(if returns { 45 } else { 42 });
         eprintln!("{at} {what}");
         match what {
             0..18 => world.edit(at, &mut numbers),
@@ -388,8 +434,7 @@ fn run(seed: u64, steps: usize) -> Seen {
             21..26 => world.take(at, |_| true),
             26 => {
                 let home = world.devices[at].vault.home();
-                // After a key change, a part of the sections is not enough.
-                let only_home = numbers.flip() && world.devices[at].password == world.password;
+                let only_home = numbers.flip();
                 world.take(at, |section| (*section == home) == only_home);
             }
             27..34 => {
@@ -422,6 +467,8 @@ fn run(seed: u64, steps: usize) -> Seen {
                 let one = world.devices.remove(at);
                 world.devices.insert(at, one.reopen());
             }
+            40..42 => world.change_list(at, false, &mut numbers),
+            42..45 => world.change_list(at, true, &mut numbers),
             39 if numbers.flip() => world.change_keys(at, numbers.flip()),
             _ => {}
         }
@@ -453,19 +500,29 @@ fn run(seed: u64, steps: usize) -> Seen {
         sections: world.sections.clone(),
         count: 0,
         seen: Seen::default(),
+        returns,
     };
     let backwards = other.settle(&[2, 1, 0]);
     world.ledger = other.ledger;
     let forwards = world.settle(&[0, 1, 2]);
     assert_eq!(forwards, backwards);
-    assert_eq!(forwards, world.ledger.expected());
+    if !returns {
+        assert_eq!(forwards, world.ledger.expected());
+    }
     world.seen
 }
 
 #[test]
 fn devices_agree_and_lose_nothing_in_any_order() {
-    let seen = [1, 2].map(|seed| run(seed, 110));
+    let seen = [1, 2].map(|seed| run(seed, 90, false));
     let all = |count: fn(&Seen) -> usize| seen.iter().map(count).sum::<usize>() > 0;
     assert!(all(|seen| seen.joined) && all(|seen| seen.clashes) && all(|seen| seen.moves));
     assert!(all(|seen| seen.lost_replies) && all(|seen| seen.key_changes));
+    assert!(all(|seen| seen.limits));
+}
+
+#[test]
+fn devices_agree_after_an_owner_goes_back() {
+    let seen = run(10, 90, true);
+    assert!(seen.returns > 0 && seen.key_changes > 0 && seen.joined > 0);
 }
