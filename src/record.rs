@@ -23,7 +23,7 @@ pub use invitation::{
     seal_receipt,
 };
 pub use owner::{
-    OwnerRecord, OwnerRow, Roster, Vote, encode_votes, open_key_copy, seal_key_copy, voters,
+    OwnerRecord, OwnerRow, Roster, Vote, encode_votes, open_key_copy, seal_key_copy, valid_votes,
 };
 pub use save::{BlockList, Save};
 

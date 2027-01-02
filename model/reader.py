@@ -492,6 +492,18 @@ def organization_keys(get, root, ring):
     return found
 
 
+def every_key(get, root, ring):
+    """The own copy, which must have each pair of the organization so far. Otherwise this owner
+    could not renew a section that is still under an earlier one."""
+    found, prior = organization_keys(get, root, ring), root[0]
+    held = [[ed_pub(p[1]), xw_pair(p[0])[0]] for p in [found[1], *found[2]]]
+    while prior is not None:
+        row = signed(get, prior, b"owner", 9)[0]
+        need(row[4:6] in held, "earlier organization keys")
+        prior = row[0]
+    return found
+
+
 def additions_of(get, newest, oldest):
     """Receipts of every owner added after one owner record, oldest first."""
     found = []
@@ -1033,7 +1045,7 @@ def audit(get, head, ring, since=0):
             totals["damaged"].append((revision, str(error)))
     View(get, head, ring, checked).inspect(lost)  # Also when nothing is new since the last check.
     if head.roster[8]:
-        organization_keys(get, head.owner, ring)
+        every_key(get, head.owner, ring)
     while tip is not None and tip.revision > since:
         if not named(tip, ring):
             break  # This owner joined later and never held a copy.
@@ -1519,11 +1531,16 @@ def holder(get, root, head, ring):
     own = named(head, ring)
     if own and (head.owner[2] == 0 or head.roster[8]):
         return ring
-    try:
-        return organization_keys(get, root, ring)
-    except ValueError:
-        need(own, "no copy")
-        return ring
+    # A section that is not renewed needs only the keys of its own record.
+    for record in (root, head.owner):
+        try:
+            found = organization_keys(get, record, ring)
+            matching(found, *head.owner[4:6])
+            return found
+        except ValueError:
+            continue
+    need(own, "no copy")
+    return ring
 
 
 def survey(get, heads, card, ring, owners=(), points=()):

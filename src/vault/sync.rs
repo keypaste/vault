@@ -6,8 +6,8 @@
 use super::change::{Change, Order};
 use super::{Done, Edit, Fetch, Open, Part, Section, Vault, WaysIn, stored_hash};
 use crate::contract::{
-    Error, Hash, HeadName, Id, MAX_BLOCK, MAX_LISTED_BLOCKS, Place, Result, SectionId, Source,
-    VaultId, VersionId, ensure,
+    CountVotes, Error, Hash, HeadName, Id, MAX_BLOCK, MAX_LISTED_BLOCKS, Place, Result, SectionId,
+    Source, VaultId, VersionId, ensure,
 };
 use crate::crypto::{Key, opening_public, sha256, signing_public};
 use crate::item::Bookmark;
@@ -194,20 +194,28 @@ impl Source for Incoming<'_> {
     }
 
     fn head(&self, name: HeadName) -> Result<Option<Vec<u8>>> {
+        self.writer.head(name)
+    }
+
+    /// No address proves votes, so only those that count come into the file.
+    fn has_votes(&self, record: Hash, enough: &CountVotes<'_>) -> Result<bool> {
+        let name = HeadName::Votes(record);
         let stored = self.writer.head(name)?;
-        let HeadName::Votes(record) = name else {
-            return Ok(stored);
-        };
-        if stored.is_some() {
-            return Ok(stored);
+        let known = stored.clone().unwrap_or_default();
+        if enough(&[&known])?.is_some() {
+            return Ok(true);
         }
-        let votes = match (self.votes)(record) {
-            Err(Error::Missing) => return Ok(None),
-            votes => votes?,
+        let more = match (self.votes)(record) {
+            Err(Error::Missing) => return Ok(false),
+            more => more?,
         };
-        ensure(votes.len() <= MAX_BLOCK, Error::TooLarge, "votes")?;
-        self.writer.set_head(name, None, Some(votes.clone()))?;
-        Ok(Some(votes))
+        ensure(more.len() <= MAX_BLOCK, Error::TooLarge, "votes")?;
+        let all = enough(&[&known, &more])?;
+        let is_enough = all.is_some();
+        if is_enough {
+            self.writer.set_head(name, stored, all)?;
+        }
+        Ok(is_enough)
     }
 }
 

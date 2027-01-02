@@ -2,7 +2,7 @@
 use crate::contract::{Error, Hash, IdentityId, Place, Result, Source, ensure};
 use crate::crypto::sha256;
 use crate::record::{
-    self, IdentityRecord, OwnerRecord, Party, Receipt, SectionKeys, Signed, SigningPublic,
+    self, IdentityRecord, Keyring, OwnerRecord, Party, Receipt, SectionKeys, Signed, SigningPublic,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +30,7 @@ pub use file::{
 pub use identity::accepts_kit_proof;
 pub(crate) use keep::Visit;
 pub use keep::{Heads, KeepSet, keep_set, removable};
-pub use owner::{Owner, organization_keyring};
+pub use owner::{Owner, check_own_copy, organization_keyring};
 pub use section::{Access, Addition, Head, Line, Member};
 
 /// Reads records of one unchanging state and remembers which ones passed.
@@ -46,6 +46,8 @@ pub struct Reader<'a> {
     accepted: Cache<Owner>,
     /// The list and holder whose locked copy was opened last, because most saves follow one list.
     opened: RefCell<Option<(Hash, IdentityId, SectionKeys)>>,
+    /// The owner record and the owner whose copy of the organization's keys was opened last.
+    organization: RefCell<Option<((Hash, IdentityId), Keyring)>>,
 }
 
 type Cache<T> = RefCell<BTreeMap<Hash, Arc<T>>>;
@@ -70,6 +72,7 @@ impl<'a> Reader<'a> {
             proven: RefCell::default(),
             accepted: Cache::default(),
             opened: RefCell::default(),
+            organization: RefCell::default(),
         }
     }
 

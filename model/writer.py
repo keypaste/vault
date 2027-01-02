@@ -200,12 +200,12 @@ def owner(batch, ring, organization=False, previous=None, old_signer=None, owner
 
 
 def test_copy(get, digest, voter):
-    """An owner who stays votes only if its own copy has the new keys. A leaver has no copy."""
+    """An owner who stays votes only if its own copy has all keys. A leaver has no copy."""
     row = R.signed(get, digest, b"owner", 9)[0]
     people = [R.party(get, r[0]) for r in row[6]]
     try:
         works = (party(voter) not in people or
-                 bool(R.organization_keys(get, [*row[:6], people, *row[7:], row[6]], voter)))
+                 bool(R.every_key(get, [*row[:6], people, *row[7:], row[6]], voter)))
     except ValueError:
         works = False
     R.need(works, "vote without the new keys")

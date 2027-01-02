@@ -97,10 +97,20 @@ impl Keyring {
     }
 
     pub fn party(&self) -> Party {
+        self.party_with(&self.current)
+    }
+
+    /// The public keys of each pair, newest first.
+    pub fn parties(&self) -> impl Iterator<Item = Party> {
+        let pairs = std::iter::once(&self.current).chain(&self.earlier);
+        pairs.map(|pair| self.party_with(pair))
+    }
+
+    fn party_with(&self, pair: &KeyPair) -> Party {
         Party {
             id: self.id,
-            signing: crypto::signing_public(&self.current.signing),
-            opening: crypto::opening_public(&self.current.opening),
+            signing: crypto::signing_public(&pair.signing),
+            opening: crypto::opening_public(&pair.opening),
         }
     }
 

@@ -7,7 +7,7 @@ use crate::wire::{
     wrap, write_list, write_optional,
 };
 use keypaste_cbor::{Decoder, Encoder};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnerRow {
@@ -114,15 +114,16 @@ pub fn encode_votes(votes: &[Vec<u8>]) -> Result<Vec<u8>> {
     encode(|list| write_list(list, votes, |list, vote| list.bytes(vote)))
 }
 
-/// The keys with a valid vote for this record. Anything else beside the record is ignored.
-pub fn voters(votes: &[u8], record: &Hash) -> BTreeSet<SigningPublic> {
-    let votes = decode(votes, |votes| list(votes, |vote| Ok(vote.bytes()?))).unwrap_or_default();
-    votes
-        .into_iter()
-        .filter_map(|vote| open::<Vote>(vote).ok())
-        .filter(|vote| vote.body.0 == *record)
-        .map(|vote| vote.signer)
-        .collect()
+/// The valid votes for this record by their signing key. Anything else beside it is ignored.
+pub fn valid_votes(votes: &[u8], record: &Hash) -> BTreeMap<SigningPublic, Vec<u8>> {
+    let votes = decode(votes, |votes| {
+        list(votes, |vote| Ok(vote.bytes()?.to_vec()))
+    });
+    let signed = votes.unwrap_or_default().into_iter().filter_map(|vote| {
+        let found = open::<Vote>(&vote).ok()?;
+        (found.body.0 == *record).then_some((found.signer, vote))
+    });
+    signed.collect()
 }
 
 fn copy_context(organization: &IdentityId, owner: &IdentityId) -> Vec<u8> {

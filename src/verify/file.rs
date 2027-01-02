@@ -547,9 +547,14 @@ impl<'a> OpenFile<'a> {
         let is_first = access.list.is_first_section;
         ensure(!is_first, Error::NotAllowed, "no copy")?;
         let owner = self.owner(access.owner.vault)?;
-        match organization_keyring(self.reader, &owner, &self.keyring) {
-            Err(error) if has_row && error != Error::Storage => Ok(self.keyring.clone()),
-            found => found,
+        let open = |owner: &Owner| organization_keyring(self.reader, owner, &self.keyring);
+        match open(&owner) {
+            Ok(ring) => Ok(ring),
+            Err(Error::Storage) => Err(Error::Storage),
+            Err(_) if has_row => Ok(self.keyring.clone()),
+            // A section that is not renewed needs only the earlier keys.
+            Err(error) if owner.address == access.owner.address => Err(error),
+            Err(error) => open(&access.owner).map_err(|_| error),
         }
     }
 

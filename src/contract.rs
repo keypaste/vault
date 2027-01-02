@@ -197,7 +197,16 @@ impl VersionId {
 pub trait Source {
     fn block(&self, address: Hash) -> Result<Vec<u8>>;
     fn head(&self, name: HeadName) -> Result<Option<Vec<u8>>>;
+
+    /// Says if the votes for an owner record are enough. `enough` gives those that count.
+    fn has_votes(&self, record: Hash, enough: &CountVotes<'_>) -> Result<bool> {
+        let votes = self.head(HeadName::Votes(record))?.unwrap_or_default();
+        Ok(enough(&[&votes])?.is_some())
+    }
 }
+
+/// Counts the votes of several lists together. If they are enough, it gives them as one list.
+pub type CountVotes<'a> = dyn Fn(&[&[u8]]) -> Result<Option<Vec<u8>>> + 'a;
 
 /// A named value in a vault file.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

@@ -8,10 +8,10 @@ use crate::contract::{
 use crate::crypto::{self, sha256, signing_public};
 use crate::record::{
     KeyPair, Keyring, OwnerRecord, OwnerRow, Purpose, Role, Roster, Target, Terms, Vote,
-    encode_votes, identity_id, open, seal, seal_key_copy, voters,
+    encode_votes, identity_id, seal, seal_key_copy, valid_votes,
 };
 use crate::tree::Pointer;
-use crate::verify::{OpenFile, Owner, Reader, organization_keyring};
+use crate::verify::{OpenFile, Owner, Reader, check_own_copy, organization_keyring};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -313,11 +313,11 @@ impl Vault {
         let vote = self.with_proposal(first, proposal, |reader, old, next| {
             let (ring, me) = (&self.session.keyring, self.identity());
             if next.party(&me).is_some() {
-                organization_keyring(reader, next, ring)?;
+                check_own_copy(reader, next, ring)?;
             } else {
-                let voted = voters(&encode_votes(&proposal.votes)?, &record);
+                let voted = valid_votes(&encode_votes(&proposal.votes)?, &record);
                 let mut staying = old.owners.iter().filter(|one| next.is_owned_by(&one.id));
-                let have_voted = staying.all(|owner| voted.contains(&owner.signing));
+                let have_voted = staying.all(|owner| voted.contains_key(&owner.signing));
                 ensure(have_voted, Error::MoreOwnersMustSign, "owners who stay")?;
             }
             let (party, _) = old.party(&me).ok_or(Error::NotAllowed)?;
@@ -372,11 +372,7 @@ fn is_next(next: &Owner, old: &Owner) -> Result<()> {
 impl Change<'_> {
     /// Names an owner record as the newest one of its vault.
     fn install_owner(&mut self, vault: VaultId, record: Hash, votes: &[Vec<u8>]) -> Result<()> {
-        let votes = votes.iter().filter_map(|vote| {
-            let signer = open::<Vote>(vote).ok()?;
-            (signer.body.0 == record).then_some((signer.signer, vote.clone()))
-        });
-        let votes: BTreeMap<_, _> = votes.collect();
+        let votes = valid_votes(&encode_votes(votes)?, &record);
         let votes = encode_votes(&votes.into_values().collect::<Vec<_>>())?;
         self.writer
             .set_head(HeadName::Votes(record), None, Some(votes))?;
@@ -410,7 +406,7 @@ impl Change<'_> {
         let stays = next.party(&self.session.keyring.id).is_some();
         ensure(stays, Error::NotAllowed, "an owner who stays does this")?;
         // Nobody signs for an organization whose keys do not open.
-        organization_keyring(self.reader, &next, &self.session.keyring)?;
+        check_own_copy(self.reader, &next, &self.session.keyring)?;
 
         let others = match service {
             Some(service) => service.clone(),

@@ -420,9 +420,13 @@ fn only_valid_votes_for_the_record_count() {
     ])
     .unwrap();
     let keys = [&a, &c].map(crate::crypto::signing_public);
-    assert_eq!(voters(&votes, &record), keys.into());
-    assert!(voters(b"", &record).is_empty());
-    assert!(voters(b"\x01", &record).is_empty());
+    assert!(
+        valid_votes(&votes, &record)
+            .into_keys()
+            .eq(std::collections::BTreeSet::from(keys))
+    );
+    assert!(valid_votes(b"", &record).is_empty());
+    assert!(valid_votes(b"\x01", &record).is_empty());
 }
 
 #[test]

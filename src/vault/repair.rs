@@ -10,7 +10,7 @@ use crate::record::Keyring;
 use crate::tree::{CurrentRow, ObjectKind, Pointer, Version, hides};
 use crate::verify::{
     Audit, Bookmarks, Contents, Fault, Head, Heads, Reader, SectionPoint, Undone, Visit, Warning,
-    audit, faults, organization_keyring, removable, undone,
+    audit, check_own_copy, faults, removable, undone,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -97,7 +97,7 @@ impl Vault {
             let owner = &head.access.owner;
             if owner.is_organization {
                 // A check says also that this owner can renew every section.
-                organization_keyring(&reader, owner, &self.session.keyring)?;
+                check_own_copy(&reader, owner, &self.session.keyring)?;
             }
             audit(&reader, &open.line, &file.holder(head)?)
         })?;

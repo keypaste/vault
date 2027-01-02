@@ -1,13 +1,11 @@
 //! The chain of a vault's owner.
 use super::{Past, Reader, cached, proven, unused};
-use crate::contract::{
-    Error, Hash, HeadName, IdentityId, MAX_RECORDS, Place, Result, VaultId, ensure, need,
-};
+use crate::contract::{Error, Hash, IdentityId, MAX_RECORDS, Place, Result, VaultId, ensure, need};
 use crate::record::{
     Keyring, OwnerRecord, OwnerRow, Party, Purpose, Receipt, Role, Roster, SigningPublic, Target,
-    identity_id, open_key_copy, voters,
+    encode_votes, identity_id, open_key_copy, valid_votes,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// An owner record whose whole chain passed.
@@ -219,13 +217,18 @@ impl Reader<'_> {
         }
         let voting = before.map_or(&next.owners, |before| &before.owners);
         let necessary = before.map_or(next.count, |before| before.count.max(next.count));
-        let votes = self.source.head(HeadName::Votes(next.address))?;
-        let voters = voters(&votes.unwrap_or_default(), &next.address);
-        let valid = voting
-            .iter()
-            .filter(|owner| voters.contains(&owner.signing));
+        let count = |lists: &[&[u8]]| {
+            let lists = lists.iter();
+            let mut votes: BTreeMap<_, _> = lists
+                .flat_map(|list| valid_votes(list, &next.address))
+                .collect();
+            votes.retain(|signer, _| voting.iter().any(|owner| owner.signing == *signer));
+            let is_enough = votes.len() >= necessary;
+            let votes: Vec<_> = votes.into_values().collect();
+            is_enough.then(|| encode_votes(&votes)).transpose()
+        };
         ensure(
-            valid.count() >= necessary,
+            self.source.has_votes(next.address, &count)?,
             Error::MoreOwnersMustSign,
             "more owners must sign",
         )
@@ -280,7 +283,62 @@ impl Reader<'_> {
 }
 
 /// Opens an owner's own copy of the organization's keyring.
+///
+/// Each pair that the copy lacks comes from the own copy in an earlier record, so a section that
+/// is not renewed still opens.
 pub fn organization_keyring(reader: &Reader<'_>, owner: &Owner, ring: &Keyring) -> Result<Keyring> {
+    let name = (owner.address, ring.id);
+    if let Some((opened, found)) = &*reader.organization.borrow()
+        && *opened == name
+    {
+        return Ok(found.clone());
+    }
+    let mut found = own_copy(reader, owner, ring)?;
+    let lacking = lacking(reader, owner, &found)?;
+    let chain = owner.chain().skip(1).filter(|_| !lacking.is_empty());
+    let mut copies = Vec::new();
+    for address in chain {
+        match own_copy(reader, &*reader.owner(owner.vault, address)?, ring) {
+            Ok(copy) => copies.push(copy),
+            Err(Error::Storage) => return Err(Error::Storage),
+            Err(_) => {}
+        }
+    }
+    for earlier in lacking {
+        let (signing, opening) = (&earlier.entity.signing, &earlier.entity.opening);
+        let mut pairs = copies
+            .iter()
+            .filter_map(|copy| copy.pair(signing, opening).ok());
+        found.earlier.extend(pairs.next().cloned());
+    }
+    *reader.organization.borrow_mut() = Some((name, found.clone()));
+    Ok(found)
+}
+
+/// Requires that an owner's own copy has every pair that the organization ever had. Otherwise this
+/// owner could not renew a section that is still under an earlier one.
+pub fn check_own_copy(reader: &Reader<'_>, owner: &Owner, ring: &Keyring) -> Result<()> {
+    let found = own_copy(reader, owner, ring)?;
+    let has_all = lacking(reader, owner, &found)?.is_empty();
+    need(has_all, "earlier organization keys")
+}
+
+/// The records before this one whose keys are not in this keyring, newest first. This one can be a
+/// proposal without votes.
+fn lacking(reader: &Reader<'_>, owner: &Owner, ring: &Keyring) -> Result<Vec<Arc<Owner>>> {
+    let mut known: Vec<_> = ring.parties().collect();
+    let mut lacking = Vec::new();
+    for address in owner.chain().skip(1) {
+        let earlier = reader.owner(owner.vault, address)?;
+        if !known.contains(&earlier.entity) {
+            known.push(earlier.entity.clone());
+            lacking.push(earlier);
+        }
+    }
+    Ok(lacking)
+}
+
+fn own_copy(reader: &Reader<'_>, owner: &Owner, ring: &Keyring) -> Result<Keyring> {
     let own = owner.party(&ring.id);
     ensure(own.is_some(), Error::NotAllowed, "no copy")?;
     let (party, row) = own.ok_or(Error::NotAllowed)?;
