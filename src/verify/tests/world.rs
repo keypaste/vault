@@ -154,6 +154,18 @@ impl World {
         Person { ring, record }
     }
 
+    /// Another identity whose newest record names the keys of this person.
+    pub fn posing_as(&mut self, person: &Person) -> Person {
+        let own = self.person();
+        let ring = Keyring {
+            id: own.ring.id,
+            ..person.ring.clone()
+        };
+        let record = self.identity_record(&ring, Some(own.record));
+        let record = self.add(&own.ring, &record);
+        Person { ring, record }
+    }
+
     pub fn owner_record(&self, ring: &Keyring, previous: Option<Hash>) -> OwnerRecord {
         let party = ring.party();
         OwnerRecord {

@@ -422,6 +422,41 @@ fn an_owner_opens_only_a_true_copy_of_the_organization_keys() {
     );
 }
 
+// An identity record can name the public keys of anyone, because only the key before it signs.
+#[test]
+fn a_row_never_has_the_keys_of_an_owner() {
+    let world = &mut World::default();
+    let (entity, boss, first) = company(world);
+    let vault = first.vault;
+    let line = world
+        .change(vault, None, &Next::new(vault, &entity), NO_EDIT)
+        .unwrap();
+    let liar = world.person();
+    let line = world.enroll_by(&boss, &line, &entity, vec![row(&liar, Role::Reader)]);
+    let other = || Person {
+        ring: renewed(&liar.ring),
+        ..liar.clone()
+    };
+    let (mut signs, mut opens) = (other(), other());
+    signs.ring.current.signing = boss.ring.current.signing.clone();
+    opens.ring.current.opening = boss.ring.current.opening.clone();
+    for (one, reason) in [
+        (&mut signs, "signing key of an owner"),
+        (&mut opens, "opening key of an owner"),
+    ] {
+        let record = world.identity_record(&one.ring, Some(liar.record));
+        one.record = world.add(&liar.ring, &record);
+        let next = Next {
+            rows: vec![row(one, Role::Reader)],
+            ..Next::new(vault, &entity)
+        };
+        refused(reason, world.change(vault, Some(&line), &next, NO_EDIT));
+    }
+    // The owner itself can also be a member.
+    let rows = vec![row(&liar, Role::Reader), row(&boss, Role::Editor)];
+    world.enroll_by(&boss, &line, &entity, rows);
+}
+
 fn added(line: &Line) -> Vec<(Hash, Hash)> {
     line.additions()
         .map(|added| (added.issuer, added.target))
@@ -569,6 +604,25 @@ fn a_member_enters_only_with_a_true_receipt_for_this_grant() {
         "invitation scope",
         enter(world, Some(receipt), Role::Editor),
     );
+
+    // Only the manager who invited signs the list, and no other identity with the same key.
+    let noah = world.person();
+    let one = world.enroll(&line, &me.ring, vec![row(&mia, Role::Manager)]);
+    let both = || vec![row(&mia, Role::Manager), row(&noah, Role::Manager)];
+    let two = world.enroll(&one, &me.ring, both());
+    let posing = world.posing_as(&mia);
+    for issuer in [&noah, &posing] {
+        let receipt = world.receipt(issuer, &eve, good_terms(), Lies::default());
+        let mut rows = both();
+        rows.push(row(&eve, Role::Editor));
+        let next = Next {
+            rows,
+            receipt: Some(receipt),
+            signer: &mia.ring,
+            ..Next::new(vault, &me.ring)
+        };
+        refused("inviter", world.change(vault, Some(&two), &next, NO_EDIT));
+    }
 
     // A removed member cannot use the same secret again.
     let secret = crate::crypto::Key::random();

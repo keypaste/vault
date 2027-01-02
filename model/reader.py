@@ -579,6 +579,8 @@ def roster(get, vault, sid, digest, author, parent=None):
         need(pid != root[3], "owner as a member")
         need(key not in signers, "duplicate signing key")
         need(opening not in recipients, "duplicate opening key")
+        # A record can name the public keys of anyone.
+        need(all(p[0] == pid or p[1] != key and p[2] != opening for p in root[6]), "keys of an owner")
         need(role in (1, 2, 3) and (role == 1 or past), "role")
         last = pid
         signers.add(key)

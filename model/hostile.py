@@ -303,6 +303,26 @@ def votes():
         return True
     guard("vote-tests-own-copy", "vote without the new keys", alone)
 
+    # The new keys alone are not enough: every other section is still under the earlier ones.
+    fresh = W.new_ring(entity)
+    with patch.object(W, "wrap", lambda public, label, context, plain: real(
+            public, label, context, W.pad(enc([*fresh[:2], []])) if public == W.party(c)[2] else plain)):
+        short = W.owner(b, fresh, True, three, signing(entity), team_of, 2, [a, m])
+    row = R.owner(get, v, short)[0]
+    assert R.every_key(get, row, a) == fresh
+    guard("copy-has-earlier-keys", "earlier organization keys",
+          lambda: R.every_key(get, row, c)[2] == [])
+
+    def posing():
+        """A member's next record names the public key of an owner."""
+        liar = W.new_ring()
+        later = [liar[0], [a[1][0], rnd(32)], [liar[1]]]
+        W.RINGS[W.party(later)[1]] = later, liar
+        section = enroll(b, change(b, v, three, entity), entity, a, liar, 2)
+        head = change(b, v, three, entity, [W.member(later, 2)], section)
+        return head.roster[6][0][2] == W.party(a)[2]
+    guard("row-has-no-owner-key", "keys of an owner", posing)
+
     def leaver_first():
         """An owner who leaves cannot test a copy. Its vote replaces that of the one who can."""
         fresh = W.new_ring(entity)

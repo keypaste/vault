@@ -75,7 +75,7 @@ impl Access {
     /// Who signed with a key that may write here.
     fn signer_id(&self, key: &SigningPublic) -> IdentityId {
         let members = self.members.iter().map(|member| &*member.party);
-        let mut people = members.chain(&self.owner.owners);
+        let mut people = self.owner.owners.iter().chain(members);
         let signer = people.find(|party| party.signing == *key);
         signer.unwrap_or(&self.owner.entity).id
     }
@@ -633,6 +633,12 @@ fn check_people(owner: &Owner, members: &[Member]) -> Result<()> {
             opening.insert(member.party.opening),
             "duplicate opening key",
         )?;
+        // A record can name the public keys of anyone, and the saves would show the wrong person.
+        for other in owner.owners.iter().filter(|one| one.id != member.party.id) {
+            let (own, party) = (other, &member.party);
+            need(own.signing != party.signing, "signing key of an owner")?;
+            need(own.opening != party.opening, "opening key of an owner")?;
+        }
     }
     Ok(())
 }
