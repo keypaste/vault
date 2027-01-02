@@ -4,7 +4,7 @@
 
 A vault has one owner and one or more sections. The owner is an identity or an organization. An identity is a person, an app or a build runner, with its own keys, unlock box, recovery code and file. A section contains items.
 
-The engine has no network, clock, log, user interface or hardware access. [`vault`](../src/vault.rs) is its interface. Stages 1 and 2 are built: a private vault and its devices. [Later stages](../FORMAT.md#vault-bytes) follow.
+The engine has no network, clock, log, user interface or hardware access. [`vault`](../src/vault.rs) is its interface. All four stages are built.
 
 ```text
 Identity keys → named copy in the section access list
@@ -12,7 +12,7 @@ Identity keys → named copy in the section access list
                          └─ history key → earlier versions and files
 ```
 
-Each section has its own random keys. The owner always has a copy of both. Each holder loads only its own copy. A reader opens current items and optionally history. An editor also saves. A manager also changes membership. Only an owner can go back or sign a check.
+Each section has its own random keys. The owner always has a copy of both. A reader opens current items and optionally history. An editor also saves. A manager also changes membership. Only an owner can go back or sign a check.
 
 ## Commands
 
@@ -34,7 +34,7 @@ The state is **not checked by owner** until a check covers the save. In an organ
 | Show history | Item | Versions, erased IDs | |
 | Save changes | Edits, reviewed versions, a source for each file | New versions | W, clash |
 | Move item | Source version, destination section in the same file | New item without folder or project, source deleted | W, clash |
-| Create section | Vault | Section ID, first save | W |
+| Create section or organization | Vault, or first section | Section ID, first save | W |
 | Create invitation | Purpose, target's identity record or device keys, rights, time, expiry | Secret and package | I |
 | Accept invitation | Recipient keys, package, secret, time | Proof | I |
 | Confirm invitation | Package, proof, secret, time | Added member or device | W, I |
@@ -44,12 +44,15 @@ The state is **not checked by owner** until a check covers the save. In an organ
 | Check new keys | Owner, point, then the confirmed loss | Deleted and erased counts, undone saves, parts given up, old values that do not open, then signed check or failing places | out of date |
 | Give up | Owner, section or damaged part, then the confirmed loss | What is lost, then a save without it | out of date |
 | Go back to an earlier version | Owner, kept save, members to remove | New save and keys, undone saves | W |
-| Change owners | New roster, count, proofs, votes | Proposal or signed rule, sections left to renew | W, I, more owners must sign |
+| Propose owners | New roster, count, proof, newer identity records | Proposal without votes | W, I |
+| Vote | Proposal, own keys | Proposal with one more vote | W, more owners must sign |
+| Change owners | Proposal with votes | Signed rule, sections left to renew | W, more owners must sign |
 | Change password, factors, cost or code | Unlock of each identity, replacements, typed new code | New keys and boxes, identities and sections not done | W, did not open |
 | Check new code | Waiting key change, typed code | Yes or no. Nothing opens | did not open |
-| Prove the code **[2]** | Code, service name, purpose, challenge | Kit proof | did not open |
+| Prove the code | Code, service name, purpose, challenge | Kit proof | did not open |
 | Change history limit | Owner, section, 1 to 1,000, initially 10 | New list | W |
-| Leave a shared section **[3]** | Member, section | Removed from this file only. The app must tell the owner | W |
+| Confirm a shared section | Section, the person's consent | Bookmark in home | W |
+| Leave a shared section | Member, section | Removed from this file only. The app must tell the owner | W |
 | Clean up | File | Deleted block count, sections that wait | |
 | Remove device | Device public key, factors | New keys, sections to renew | W |
 | Renew | Section | New section keys | W |
@@ -66,7 +69,7 @@ The state is **not checked by owner** until a check covers the save. In an organ
 
 ## Opening
 
-Verify the identity record and keyring. The factors need only the unlock box, the code only the recovery box. Report damage to the other. A device copy requires the device key and all selected factors. On request, return the challenge first. Give the same failure for any wrong combination.
+Verify the identity record and keyring. The factors need only the unlock box, the code only the recovery box. Report damage to the other. A device copy requires the device key and all selected factors. Give the same failure for any wrong combination.
 
 Refuse a file older than the [remembered value](../FORMAT.md#sqlite-file). Several processes join their values, because overwriting could lower a point.
 
@@ -76,21 +79,21 @@ Home bookmarks identify the expected sections and minimum points. Without one, a
 
 **One rule for exposed keys.** Removal of a device, or a new password, factor or code, always replaces the identity's keys. In a private vault, one transaction changes the identity record, owner record, boxes and every section that opens. The command returns the others as not done. These can only be read until the owner goes back there. Keep earlier keys while a kept state or draft needs them.
 
-With shared sections, it changes each section that the identity owns or manages. The others wait for a manager or owner, who lists the newest identity record. Until then the old keys still work there.
+With shared sections, it changes each section that the identity owns or manages. The others wait for a manager or owner, who lists the newest identity record. Until then the old keys still work there. An owner of an organization first needs a new owner record.
 
-**Work identity.** The factors lock its box, never the private keys. If a key file is its only factor, never store that file in the private vault: the private code would then lead to the work box. A changed factor locks both identities' boxes again. The command returns each identity that is not done. Files with one challenge open with one hardware touch, but this shows that they belong together.
+**Work identity.** The factors lock its box, never the private keys. If a key file is its only factor, never store that file in the private vault: the private code would then lead to the work box. A changed factor locks both identities' boxes again. Files with one challenge open with one hardware touch, but this shows that they belong together.
 
 **Recovery code.** A new code waits in memory until the person types it. The command tries it against the new box. If it fails, nothing is written. An old code still works. Give and take changes never accept or return a code.
 
-**[Stage 2]** [Home's accepted saves](../FORMAT.md#ordering-service) decide which identity record counts. The keyring keeps the earlier keys, so drafts still open. A draft is joined when its section has new keys.
+[Home's accepted saves](../FORMAT.md#ordering-service) decide which identity record counts. A draft is joined when its section has new keys.
 
-A device that syncs prepares a change of keys or access in memory, and writes it only after the service accepts it. The home save of a key change [names the last save](../FORMAT.md#ordering-service) of each section under the old keys. The file does not say that it syncs: the app keeps this. Invite the first computer. Otherwise, after another device changes the keys, only the code opens them there.
+A device that syncs prepares a change of keys or access in memory, and writes it only after the service accepts it. The save of a key change [names the last save](../FORMAT.md#ordering-service) of each section under the old keys. The file does not say that it syncs: the app keeps this. Invite the first computer. Otherwise, after another device changes the keys, only the code opens them there.
 
 ## Changes
 
 **Nothing disappears unseen.** Each holder [compares a save with the one before it](../FORMAT.md#comparison-with-the-save-before), also on opening.
 
-Move item creates a new item ID and new object keys. One transaction saves the destination and deletes the source. **[Stage 2]** With a service, delete the source only after the destination save is accepted.
+Move item creates a new item ID and new object keys. One transaction saves the destination and deletes the source. With a service, delete the source only after the destination save is accepted.
 
 **Offline edits.** [Join the draft](../FORMAT.md#joining-a-draft). Both values of a clash stay until someone chooses. The other one stays for one more change.
 
@@ -102,7 +105,7 @@ Give changes never includes keys or a factor box outside its device delivery.
 
 ## Access
 
-Use [one exchange](../FORMAT.md#invitations) for members and devices. Keep the secret separate from the package. An owner invitation also needs the owner votes.
+Use [one exchange](../FORMAT.md#invitations) for members, devices and owners. Keep the secret separate from the package.
 
 A list names [identity records](../FORMAT.md#identity-keys), which prove who holds the keys. Take the record from the service, which [knows the accepted one](../FORMAT.md#ordering-service).
 
@@ -110,11 +113,11 @@ A removal changes the list, both section keys and the save together. Show whom t
 
 ### Organization
 
-The first section holds the directory. Only owners open it, each with its own keys. Each owner record holds [a copy of the organization's keys](../FORMAT.md#organizations) for every owner. Thus damage in the first section never stops a renewal. Owner changes need the [recorded number of votes](../FORMAT.md#organizations). An owner votes only after its own copy of the new keys opens. One owner still reads everything. If the count equals the number of owners, one lost owner freezes the roster permanently.
+The first section holds the directory. Only owners open it, each with its own keys. Each owner record holds [a copy of the organization's keys](../FORMAT.md#organizations) for every owner. Thus damage in the first section never stops a renewal. An owner votes only after its own copy of the new keys opens. The app carries the proposal between owners. One owner still reads everything. If the count equals the number of owners, one lost owner freezes the roster permanently.
 
 **Removing an owner.** One transaction writes the owner record with new organization keys and the first section. Then each other section gets new keys. A removed owner who is also a member loses those rows. Then that person's code, keys and old copies open nothing saved afterwards.
 
-If this stops halfway, each other section is [not renewed](../FORMAT.md#section-access): readable, but holders who know the new record refuse a save there. Any remaining owner resumes: open the own key copy and renew.
+If this stops halfway, each other section is [not renewed](../FORMAT.md#section-access): readable, but holders who know the new record refuse a save there. Any remaining owner can renew them.
 
 **An owner who lost everything** recovers the identity with the own code and changes its keys. Then an owner record names the new identity record and new organization keys, and each section is renewed.
 
@@ -136,7 +139,7 @@ Use DELETE journaling, EXTRA synchronization, secure deletion and full filesyste
 
 A backup is a new file with the factor box. Reopen it. Cleanup keeps the [keep set](../FORMAT.md#owner-check).
 
-**Restore** makes a separate file, which opens with the password or code of its time. First show what is older than the remembered value.
+**Restore** makes a separate file, which opens with the password or code of its time.
 
 ## Limits
 

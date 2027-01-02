@@ -46,7 +46,7 @@ class Office:
     def get(self):
         return self.b.blocks.get
 
-    def send(self, head, opener, signer=None, dropped=(), service=None, card=None):
+    def send(self, head, opener, signer=None, dropped=(), service=None, card=None, others=None):
         """Upload one save. opener is the keyring that opens it, signer the one that signed it."""
         service = service or self.service
         view = R.View(self.get, head, opener)
@@ -55,7 +55,7 @@ class Office:
         lists = W.block_lists(head.sid, head.digest, signing(signer or opener),
                               needed - service.needs.get(head.sid, set()), dropped)
         service.send(head.roster[0], head.sid, head.digest, self.b.blocks, lists, card,
-                     {s: h.digest for s, h in service.heads.items()})
+                     {s: h.digest for s, h in service.heads.items()} if others is None else others)
         return head
 
     def check(self, head, opener, owner):
@@ -217,6 +217,9 @@ def one_first_section():
     new = W.new_ring(entity)
     record = W.owner(b, new, True, v, signing(entity), [ana.ring], 1, [ana.ring])
     control = change(b, v, record, new, [W.member(ana.ring)], control, control=True)
+    # Without the names of these saves, an owner who missed one never gets it.
+    guard("owner-change-names-saves", "another save of a section", lambda: office.send(
+        control, new, service=copy_of(office.service), others={}) == control)
     office.send(control, new)
     late = one(b, section, entity, rnd(16), b"old keys", ana.ring)
     guard("service-owner-order", "owner record behind the first section", lambda: office.send(

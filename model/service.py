@@ -16,7 +16,7 @@ class Service:
 
         blocks maps addresses to bytes. lists are the signed block lists of this save.
         card is the first identity record. It comes with the first save of its home.
-        others names the accepted save of each other section. A key change in home needs it.
+        others names the accepted save of each other section. A new owner record needs it.
         """
         live = self.heads.get(sid)
         if live and digest in R.chain(self.blocks.get, live.digest):
@@ -33,7 +33,7 @@ class Service:
         head = (R.trace(get, vault, sid, digest, R.FIRST) if whole else
                 R.advance(get, vault, sid, digest, live))
         self.one_order(vault, head, live, get)
-        if live and head.owner[2] == 0 and sid == self.first[vault] and head.roster[1] != live.roster[1]:
+        if live and sid == self.first[vault] and head.roster[1] != live.roster[1]:
             R.need(all((others or {}).get(s) == h.digest for s, h in self.heads.items()
                        if h.roster[0] == vault and s != sid), "another save of a section")
         author = R.signed(get, digest, b"save", 7)[1]

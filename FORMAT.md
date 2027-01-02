@@ -18,7 +18,7 @@
 `C(x)` is deterministic CBOR, RFC 8949 section 4.2.1. One value uses all the bytes.
 Permitted values are unsigned integers through 2⁶⁴−1, byte strings, UTF-8 text, arrays, maps, booleans and nulls. Map keys are increasing unsigned integers. Maximum depth is 16. Each array or map adds one.
 
-Square brackets give exact array order, with nulls. Omit an absent map key. Optional arrays cannot be empty. Reserved keys and key 0 are absent. A writer keeps optional data under keys above 17 in a summary or details, and above 8 in a field. Every other structure has only the fields shown.
+Square brackets give array order, with nulls. Omit an absent map key. Optional arrays cannot be empty. Reserved keys and key 0 are absent. A writer keeps optional data under keys above 17 in a summary or details, and above 8 in a field. Every other structure has only the fields shown.
 
 **Newer content.** The number of positions in a signed record is its version. Known positions keep their meaning. In one chain, a later record of the same type never has fewer. The number of parts in a seal is its [signature method](#a-later-signature-method).
 These give **needs newer app**, never damaged:
@@ -102,13 +102,13 @@ R       = wrap(X-WingPublic(codeOpen),"recovery",P,pad(C(keyring)))
 delivery = wrap(devicePublic,"device",P,U)      [2]
 ```
 
-An absent factor is null. At least one is present and none is empty. The engine itself makes the UTF-8 NFC form of a password. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32.
+An absent factor is null. At least one is present, none empty. The engine makes the UTF-8 NFC form of a password. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32.
 
 Each salt and challenge is random, also without hardware. A new box can keep the challenge. Passes are 3–16. Memory is 65,536–1,048,576 KiB. The header is at most 1,024 bytes and `U` 65,536. The locks in `U` and `R` have at least 72 bytes: mark, nonce and tag.
 
 A printed code is two unpadded RFC 4648 Base32 strings separated by a space, in uppercase. A reader accepts any case and refuses nonzero unused bits. The first, 16 bytes of `P`, only finds a record. The second is the random 32-byte `code`. Its two keys match position 5.
 
-**[2]** A kit proof shows a service that a person has the code. It is `sign(codeProve,"kit",[P,service,purpose,challenge32])`. Service and purpose are texts. The service gives a fresh challenge and refuses another name or purpose. The app takes the name from its own connection.
+**[2]** A kit proof shows a service that a person has the code. It is `sign(codeProve,"kit",[P,service,purpose,challenge32])`. Service and purpose are texts. The service gives a fresh challenge and refuses another name or purpose. The app knows the name from its connection.
 
 The signed identity record has label `person` and these positions:
 
@@ -238,7 +238,7 @@ context = V + salt + holderID + u8(1 for history, 0 otherwise)
 copy    = wrap(openingPublic,"section",context,currentKey [+ historyKey])
 ```
 
-A copy is 1,257 bytes with history and 1,225 without it. **[3]** If it does not open, the holder keeps the last save that opened.
+A copy is 1,257 bytes with history and 1,225 without it. **[3]** If it does not open, a member keeps the last save that opened. An owner takes that save and can go back.
 
 ## Save
 
@@ -247,7 +247,7 @@ The signed array with label `save` is
 
 Revision 1 alone has a null predecessor. Its list hash equals `S`. Every later revision adds one to its predecessor in the same section. A save keeps that list or introduces its direct successor. The successor's positions 3 and 4 then equal the preceding save's list hash and save hash. A reader checks back to creation, also for used proof keys.
 
-A save has one accepted successor. The file transaction chooses it, or with sync the [ordering service](#ordering-service). Any other save on the same predecessor is a draft.
+A save has one accepted successor. The file transaction or the [ordering service](#ordering-service) chooses it. Any other one is a draft.
 
 **[2]** A draft is joined only if its signer has the same ID and key in each later list. The identity itself can join its own draft under its replaced key, and signs the result with its current key. Checks in a draft are skipped.
 
@@ -336,7 +336,7 @@ The first identity record and its boxes go with the first save of home, votes wi
 
 **[3]** A new or changed row names the identity record that counts now: the one that the accepted home save names, or the first one sent with home. Without an accepted home, only a first record can be named. A row is changed if its identity record, role or history flag differs from the preceding list. An unchanged row can name an earlier record.
 
-**Key or access change.** Change the file only after acceptance. A key change in home raises each other section's bookmark to its accepted save. The request names these saves. The service refuses it if one is not the newest.
+**Key or access change.** Change the file only after acceptance. The save that names a new owner record also raises each other section's bookmark to its accepted save. The request names these saves. The service refuses it if one is older.
 
 ## List tree
 
@@ -408,13 +408,13 @@ Another form is no damage.
 
 A bookmark is an item of kind 13 in home. **[4]** An organization keeps its bookmarks in its first section. **[1]** Elsewhere this kind has no effect. Details 8 contains `{1:V,2:S,3:acceptedRevision,4:acceptedSaveHash}`. Its item ID is the first 16 bytes of `H("KPV2 bookmark" + S)`. There is no self-bookmark. The section has at least this revision, with this hash at it. One transaction writes a new section and its bookmark. Each check raises the bookmark. Check home last. **[2]** Raise it only after the service accepts that save. If two devices raise one bookmark, every current version with content counts, also beside a deletion.
 
-A section without a readable bookmark opens as **not confirmed by home**. Its next save writes the bookmark. A home bookmark names only a section with a copy for that identity.
+A section without a readable bookmark opens as **not confirmed by home**. Its next save writes the bookmark. A home bookmark names only a section with a copy for that identity, or of an organization that it owns.
 
 At most 256 fields, files, sites, names or tags per array. Each name, title, external identifier, site, username or tag is at most 4,096 UTF-8 bytes. The encoded summary is at most 262,144 bytes.
 
 ### Attachments
 
-Kind 4 holds `[fileID,size,piecePointers]`. Size is 0 through 2³⁰ bytes. Kind 5 holds raw pieces of 262,144 bytes, the last with the remainder. An empty file has none. Piece addresses are distinct. Take one piece at a time.
+Kind 4 holds `[fileID,size,piecePointers]`. Size is 0 through 2³⁰ bytes. Kind 5 holds raw pieces of 262,144 bytes, the last with the remainder. An empty file has none. Piece addresses are distinct.
 
 ## History
 
@@ -474,4 +474,4 @@ A wrong count in an edge damages the node that it points to. Damage to a list no
 
 ## Examples
 
-[`model/examples`](model/examples) has six vaults and thirteen damaged copies, with inputs and results in [`expected.json`](model/examples/expected.json).
+[`model/examples`](model/examples) has six vaults and thirteen damaged copies, with results in [`expected.json`](model/examples/expected.json).
