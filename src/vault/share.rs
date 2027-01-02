@@ -203,16 +203,21 @@ impl Vault {
     }
 
     /// Changes what a member can do from the next save on. A manager cannot lower itself.
+    ///
+    /// Also give the newest identity record of the member, as in [`Vault::list_new_keys`], because
+    /// a changed row with an earlier one could be that of a thief.
     pub fn change_role(
         &mut self,
         section: SectionId,
         member: IdentityId,
         rights: Rights,
+        identity_record: Hash,
+        block: Fetch<'_>,
     ) -> Result<Done<()>> {
         rights.check()?;
-        self.change_member(section, member, |_, grant| {
+        self.change_member(section, member, |change, grant| {
             (grant.role, grant.history) = (rights.role, rights.history);
-            Ok(())
+            change.name_newest(grant, identity_record, block)
         })
     }
 
@@ -226,12 +231,7 @@ impl Vault {
         block: Fetch<'_>,
     ) -> Result<Done<()>> {
         self.change_member(section, member, |change, grant| {
-            change.bring(identity_record, block)?;
-            let listed = grant.identity_record;
-            let continues = change.reader.identity_continues(identity_record, listed)?;
-            proven(continues, "record of another chain")?;
-            grant.identity_record = identity_record;
-            Ok(())
+            change.name_newest(grant, identity_record, block)
         })
     }
 
@@ -294,6 +294,20 @@ impl Vault {
         let is_shared = open.line.vault != self.session.home().vault;
         ensure(is_shared, Error::NotAllowed, "own section")?;
         self.change(|change| change.confirm_accepted(section.id(), false))
+    }
+}
+
+impl Change<'_> {
+    fn name_newest(&self, grant: &mut Grant, newest: Hash, block: Fetch<'_>) -> Result<()> {
+        if newest == grant.identity_record {
+            return Ok(());
+        }
+        self.bring(newest, block)?;
+        let listed = grant.identity_record;
+        let continues = self.reader.identity_continues(newest, listed)?;
+        proven(continues, "record of another chain")?;
+        grant.identity_record = newest;
+        Ok(())
     }
 }
 

@@ -204,8 +204,10 @@ impl Service {
     /// The accepted saves of the sections that this identity can open.
     pub fn heads_of(&self, id: &IdentityId) -> ServiceHeads {
         let can_open = |line: &Line| {
-            let access = &line.head().unwrap().access;
-            access.names(id) || access.party_of(id).is_some()
+            // The first section says who owns the others, also one that is not renewed.
+            let first = &self.lines[&self.first[&line.vault]];
+            let owner = &first.head().unwrap().access.owner;
+            line.head().unwrap().access.names(id) || owner.is_owned_by(id)
         };
         let all = self.lines.iter().filter(|(_, line)| can_open(line));
         all.map(|(section, _)| (*section, self.heads[section]))

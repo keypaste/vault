@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 mod company;
 mod copies;
+mod crowd;
 mod damage;
 mod devices;
 mod exchange;

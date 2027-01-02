@@ -83,13 +83,28 @@ impl Service {
     ) -> Result<()> {
         let record = self.record_of(&target.id);
         let (me, block) = (self.clone(), |block| self.block(block));
-        let section = issuer.open(section);
+        let section = issuer.open_section(section)?.value.0;
         let invitation = issuer.invite_member(&section, record, rights, (1, 9), &block)?;
         let (package, secret) = (&invitation.package, &invitation.secret);
         let proof = target.accept_invitation(package, secret, 2, &block)?;
         let block = |block| me.block(block);
         self.change(issuer, |vault| {
             vault.add_member(&invitation, &proof, 3, &block)
+        })
+    }
+
+    /// Changes the role of a member, with its newest record.
+    pub fn change_role(
+        &mut self,
+        by: &mut Person,
+        section: SectionId,
+        member: IdentityId,
+        rights: Rights,
+    ) -> Result<()> {
+        let (record, copy) = (self.record_of(&member), self.clone());
+        let block = |block| copy.block(block);
+        self.change(by, |vault| {
+            vault.change_role(section, member, rights, record, &block)
         })
     }
 
@@ -219,9 +234,7 @@ fn a_shared_section_opens_for_each_member_with_its_own_rights() {
         let open = person.open(section);
         let invitation = person.invite_member(&open, record, READER, (1, 9), &block);
         refused(reason, invitation.map(|_| ()));
-        let heads = service.heads_of(&person.id);
-        let change = person.prepare(&heads, |v| v.change_role(section, mia.id, READER));
-        refused(reason, change.map(|_| ()));
+        refused(reason, service.change_role(person, section, mia.id, READER));
     }
     let heads = service.heads_of(&mia.id);
     let open = mia.open(section);
@@ -230,7 +243,8 @@ fn a_shared_section_opens_for_each_member_with_its_own_rights() {
             if reason == "only an owner" {
                 return vault.change_history_limit(&open, 3);
             }
-            vault.change_role(section, vault.identity(), READER)
+            let (me, record) = (vault.identity(), vault.remembered().identity_record);
+            vault.change_role(section, me, READER, record, &|_| Err(Error::Missing))
         });
         assert_eq!(
             change.map(|_| ()).err(),
@@ -255,7 +269,7 @@ fn a_shared_section_opens_for_each_member_with_its_own_rights() {
 
     // A new role starts with the next save. The new editor gets the history too.
     service
-        .change(&mut ana, |vault| vault.change_role(section, rae.id, EDITOR))
+        .change_role(&mut ana, section, rae.id, EDITOR)
         .unwrap();
     service.edit(&mut rae, section, item, "fourth");
     let open = rae.open(section);
@@ -452,6 +466,18 @@ fn a_member_with_new_keys_works_on_until_a_manager_lists_them() {
         "record of another chain",
         service.change(&mut mia, |v| list(v, me)),
     );
+    // A new role also names the newest record, or a thief with the earlier keys could get it.
+    let listed = service
+        .head_of(section)
+        .access
+        .member(&ed.id)
+        .unwrap()
+        .identity_record;
+    let by_old = |v: &mut Vault| v.change_role(section, ed.id, MANAGER, listed, &block);
+    refused(
+        "identity record without its save",
+        service.change(&mut mia, by_old),
+    );
     service.change(&mut mia, |v| list(v, ed.id)).unwrap();
     let from = service.head_of(section).save.revision;
     service.edit(&mut ed, section, item, "with new keys");
@@ -643,7 +669,7 @@ fn a_false_copy_stops_one_member_until_the_next_good_list() {
     ana.check(section).unwrap();
     service.sync(&mut ana);
     service
-        .change(&mut ana, |v| v.change_role(section, ed.id, EDITOR))
+        .change_role(&mut ana, section, ed.id, EDITOR)
         .unwrap();
     service.edit(&mut ana, section, item, "after");
     change_of(&service, &mut ed, section).unwrap();

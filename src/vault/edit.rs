@@ -376,12 +376,8 @@ impl Change<'_> {
             bookmarks.deleted.remove(&item);
         }
         let mut open = Open::clone(&*self.seen(section)?);
-        // An own copy counts through home, whatever the first section says.
-        let has_own = open.line.head()?.access.names(&self.session.keyring.id);
-        if directory == home || !has_own {
-            open.warnings
-                .retain(|warning| *warning != Warning::NotConfirmedByHome);
-        }
+        open.warnings
+            .retain(|warning| *warning != Warning::NotConfirmedByHome);
         self.note(section, Some(open));
         Ok(())
     }

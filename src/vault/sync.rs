@@ -242,7 +242,10 @@ impl Vault {
     /// Nothing counts as accepted before [`Vault::accepted`].
     pub fn give(&mut self, service: &ServiceHeads) -> Result<Vec<Given>> {
         let home = self.home();
-        let others = self.sections()?.into_iter().map(|one| one.section);
+        // A vault of an organization starts at the service with its first section.
+        let mut others = self.sections()?;
+        others.sort_by_key(|one| !one.is_first_section);
+        let others = others.into_iter().map(|one| one.section);
         let others = others.filter(|section| *section != home);
         let all: Vec<_> = std::iter::once(home).chain(others).collect();
         let mut given = Vec::new();
@@ -1130,7 +1133,8 @@ impl Change<'_> {
     /// save, because only an owner can go back.
     fn still_opens(&self, head: &Arc<Head>) -> Result<()> {
         let ring = self.file().holder(head)?;
-        if head.access.owner.is_owned_by(&self.session.keyring.id) {
+        let owner = self.file().owner(head.access.owner.vault)?;
+        if owner.is_owned_by(&self.session.keyring.id) {
             return Ok(());
         }
         Contents::open(self.reader, head, &ring).map(|_| ())

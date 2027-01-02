@@ -56,14 +56,14 @@ impl Service {
         self.change_owners(by, first, &next, voters)
     }
 
-    fn invite_owner(
+    pub fn invite_owner(
         &self,
         by: &mut Person,
         first: SectionId,
         new: &Person,
     ) -> Result<(Invitation, Vec<u8>)> {
         let (record, block) = (self.record_of(&new.id), |block| self.block(block));
-        let open = by.open(first);
+        let open = by.open_section(first)?.value.0;
         let invitation = by.invite_owner(&open, record, (1, 9), &block)?;
         let (package, secret) = (&invitation.package, &invitation.secret);
         let proof = new.accept_invitation(package, secret, 2, &block)?;
@@ -177,9 +177,7 @@ fn an_organization_lives_from_its_first_owner_to_its_last_check() {
         assert!(!service.heads_of(&person.id).contains_key(&first));
     }
     service.bring(&mut mia);
-    service
-        .change(&mut mia, |v| v.change_role(left, rae.id, EDITOR))
-        .unwrap();
+    service.change_role(&mut mia, left, rae.id, EDITOR).unwrap();
 
     // The manager loses a device and changes all keys.
     service
@@ -601,9 +599,10 @@ fn an_organization_works_in_one_file_without_a_service() {
     assert!(vault.warnings(section).is_empty());
     let directory = vault.open(first);
     assert_eq!(vault.secret(&directory, noted).err(), Some(Error::Missing));
+    let (me, record) = (vault.identity(), vault.remembered().identity_record);
     refused(
         "owners only",
-        vault.change_role(first, vault.identity(), READER),
+        vault.list_new_keys(first, me, record, &|_| Err(Error::Missing)),
     );
     let kept = vault.kept_saves(section).unwrap();
     vault.go_back(&kept[1], &[]).unwrap();
@@ -949,4 +948,32 @@ fn lost_votes_close_the_organization_until_a_backup_gives_them_back() {
     vault.mend(&backup).unwrap();
     let directory = vault.open(first);
     assert_eq!(vault.secret(&directory, item), Ok("for owners".into()));
+}
+
+#[test]
+fn an_owner_who_is_also_a_member_follows_the_list_of_the_first_section() {
+    let (mut service, [mut ana, mut ben, mut cleo], first, section, item) = three_owners(1);
+    service.enroll(&mut ben, section, &ana, EDITOR).unwrap();
+    service.edit(&mut ana, section, item, "noted in home");
+    service.edit(&mut cleo, section, item, "missed");
+    service.bring(&mut ben);
+    // The other section waits for its new keys. Only the first section names its last save.
+    let waiting = service
+        .change_owners(&mut ben, first, &OwnerChange::default(), &[])
+        .unwrap();
+    service.bring(&mut ana);
+    assert_eq!(ana.reads(section, item), Ok("missed".into()));
+    service.renew_all(&mut ben, waiting);
+
+    // The same person goes and comes back. Home still lists the section, which has no row now.
+    let gone = [ana.id];
+    let waiting = service
+        .change_owners(&mut ben, first, &removal(&gone), &[])
+        .unwrap();
+    service.renew_all(&mut ben, waiting);
+    service.edit(&mut ben, section, item, "while away");
+    service.add_owner(&mut ben, first, &ana, None, &[]).unwrap();
+    service.bring(&mut ana);
+    assert_eq!(ana.warnings(section), [Warning::NotRenewed]);
+    assert_eq!(ana.reads(section, item), Ok("while away".into()));
 }

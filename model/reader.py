@@ -1559,7 +1559,7 @@ def survey(get, heads, card, ring, owners=(), points=()):
         """The newest save that this app understands, and what is wrong without closing it."""
         need(b"S" + sid in heads, "missing section")
         vid, digest = vault if sid == home else first_list(sid)[0], heads[b"S" + sid]
-        record, _, accepted = newest_owner(vid)
+        record, owner, accepted = newest_owner(vid)
         head = trace(get, vid, sid, digest, pins.get(sid, FIRST), True)
         reason = NEWER if head.digest != digest else "not renewed"
         if head.roster[1] != record:
@@ -1573,9 +1573,12 @@ def survey(get, heads, card, ring, owners=(), points=()):
         if sid == home:
             home_keys(get, head)
             return head, found
-        if sid in marks and card[0] not in [p[0] for p in head.owner[6]]:
+        owns = card[0] in [p[0] for p in owner[6]]
+        if sid in marks and not owns:
             may_bookmark(head, card[0])
-        listed = marks.get(sid, []) + ([] if named(head, ring) else directory(vid, sid))
+        listed = marks.get(sid, [])
+        if (owns or not named(head, ring)) and not head.roster[8]:
+            listed = listed + directory(vid, sid)
         for mark in listed:  # Each one is a lower bound, so all must hold.
             need(mark[1] == vid, "bookmark of another vault")
             reached(chain(get, digest), (mark[3], mark[4]))

@@ -482,15 +482,17 @@ impl<'a> OpenFile<'a> {
         Ok((line, warnings))
     }
 
-    /// What home says about a section, and for an owner without an own copy the first section.
+    /// What home says about a section, and what the first section says for an owner.
     pub(crate) fn bookmarks_of(&self, head: &Head) -> Result<Vec<Bookmark>> {
         let (access, section) = (&head.access, head.save.section);
         let mut bookmarks = self.bookmarks.by_section.get(&section).cloned();
         let own = access.names(&self.keyring.id);
-        let is_owner = access.owner.is_owned_by(&self.keyring.id);
+        let is_owner = self
+            .owner(access.owner.vault)?
+            .is_owned_by(&self.keyring.id);
         let can_know = own || is_owner || bookmarks.is_none();
         need(can_know, "bookmark of another identity")?;
-        if !own {
+        if (!own || is_owner) && !access.list.is_first_section {
             let listed = self.organization_bookmarks(access.owner.vault, section);
             bookmarks.get_or_insert_default().extend(listed);
         }
