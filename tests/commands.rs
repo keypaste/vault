@@ -15,7 +15,8 @@ use vault::item::{Item, ItemKind};
 use vault::record::RecoveryCode;
 use vault::store::Store;
 use vault::vault::{
-    Backup, Edit, LastSeen, ListedSection, NewLock, NewVault, Section, Unlock, Vault,
+    Backup, Changes, Edit, LastSeen, ListedSection, NewLock, NewVault, Section, ServiceHeads,
+    Unlock, Vault,
 };
 use vault::wire::{Factors, UnlockBox};
 
@@ -145,8 +146,32 @@ fn command(name: &str, file: &Path, code: &str) {
             let cost = Cost::new(4, 65_536).unwrap();
             let _ = vault.raise_cost(lock(PASSWORD).factors, cost).unwrap();
         }
+        "accepted" => {
+            let given = vault.give(&accepted_saves(&vault)).unwrap();
+            let upload = given[0].uploads.as_ref().unwrap()[0].clone();
+            let _ = vault.accepted(&upload).unwrap();
+        }
+        // The list changes, and the unsent edit is joined in the same step.
+        "finish" => {
+            let heads = accepted_saves(&vault);
+            let change = |vault: &mut Vault| vault.change_history_limit(large, 1);
+            let pending = vault.prepare(&heads, change).unwrap();
+            let heads = ServiceHeads::from([(pending.upload.section, pending.upload.save)]);
+            let changes = Changes {
+                heads: &heads,
+                block: &|_| Err(vault::contract::Error::Missing),
+            };
+            let _ = vault.finish(&pending, &changes).unwrap();
+        }
         other => panic!("{other}"),
     }
+}
+
+/// The accepted save of each section, as an ordering service would name it.
+fn accepted_saves(vault: &Vault) -> ServiceHeads {
+    let all = vault.sections().unwrap().into_iter();
+    all.map(|one| (one.section, one.state.unwrap().point.save))
+        .collect()
 }
 
 /// Everything that a person can tell apart, without the random IDs.
@@ -255,6 +280,20 @@ fn a_killed_section_or_limit_change_is_whole_or_absent() {
 fn a_killed_check_or_cleanup_loses_nothing() {
     killed_at_every_step("check");
     killed_at_every_step("clean");
+}
+
+#[test]
+fn a_killed_exchange_keeps_the_draft_or_what_became_of_it() {
+    for name in ["accepted", "finish"] {
+        killed(name, |file, code| {
+            let mut vault = unlock(file, code);
+            vault.use_service();
+            let large = others(&mut vault).remove(1);
+            let edit = vec![Edit::add(note("unsent"))];
+            let _ = vault.save(&large, edit).unwrap();
+            vault.lock().unwrap();
+        });
+    }
 }
 
 #[test]

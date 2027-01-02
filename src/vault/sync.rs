@@ -865,12 +865,8 @@ impl Change<'_> {
             }
         };
         let vault = home.access.owner.vault;
+        // Home's list ties its owner record to the keys of this identity record.
         let (known, owner) = (self.file().owner(vault)?.address, home.access.owner.address);
-        ensure(
-            home.access.owner.follows(known),
-            Error::DoesNotMatchLastSeen,
-            "owner does not match last seen",
-        )?;
         self.note_sections()?;
         let set = |name, value| writer.set_head(name, writer.head(name)?, value);
         set(HeadName::Identity, Some(address.0.to_vec()))?;

@@ -1015,6 +1015,52 @@ fn later_saves_are_taken_only_in_order_and_under_the_newest_owner() {
 }
 
 #[test]
+fn a_draft_needs_a_signer_who_may_still_write_with_the_same_key() {
+    let world = &mut World::default();
+    let (me, editor) = (ring(), world.person());
+    let line = world.private(&me);
+    let shared = world.enroll(&line, &me, vec![row(&editor, Role::Editor)]);
+    let (vault, start) = (line.vault, shared.head().unwrap().save.revision);
+    let draft = world.write(&shared, &editor.ring, Vec::new(), Vec::new());
+    let draft = draft.unwrap();
+    let renewed = world.renew(&editor);
+    let mut later = |rows: Vec<Row<'_>>| {
+        let next = Next {
+            rows,
+            ..Next::new(vault, &me)
+        };
+        world.change(vault, Some(&shared), &next, NO_EDIT).unwrap()
+    };
+    let same = later(vec![row(&editor, Role::Editor)]);
+    let removed = later(Vec::new());
+    let reader_only = later(vec![row(&editor, Role::Reader)]);
+    let new_keys = later(vec![row(&renewed, Role::Editor)]);
+    let reader = Reader::new(&world.memory);
+    let check = |accepted: &Line, by: &Keyring| {
+        let (line, found) = reader.unsent(accepted, draft.head()?.address)?;
+        assert_eq!(found, start);
+        reader.check_draft(accepted, &line, start, &by.id)
+    };
+    assert_eq!(check(&same, &me), Ok(()));
+    refused("revoked draft", check(&removed, &editor.ring));
+    refused("revoked draft", check(&reader_only, &editor.ring));
+    refused("draft under a replaced key", check(&new_keys, &me));
+    // The person itself can join own work with the new keys.
+    assert_eq!(check(&new_keys, &editor.ring), Ok(()));
+
+    // A change of the list is no edit, and another section has other saves.
+    let (list, _) = reader
+        .unsent(&shared, removed.head().unwrap().address)
+        .unwrap();
+    let result = reader.check_draft(&shared, &list, start, &me.id);
+    refused("access is not an edit", result);
+    let other = world.private(&me);
+    let reader = Reader::new(&world.memory);
+    let result = reader.unsent(&other, draft.head().unwrap().address);
+    refused("draft of another chain", result);
+}
+
+#[test]
 fn a_kit_proof_answers_one_challenge_of_one_service() {
     let world = World::default();
     let me = ring();

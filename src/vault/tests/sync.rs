@@ -660,3 +660,169 @@ fn a_vault_with_a_long_past_starts_with_the_service() {
     assert!(b.vault.check_vault(None).unwrap().is_empty());
     assert!(b.vault.warnings(side.id()).is_empty());
 }
+
+/// What a dishonest service offers: these heads, with the blocks of two states.
+fn offer<'a>(heads: &'a ServiceHeads, block: &'a dyn Fn(Hash) -> Result<Vec<u8>>) -> Changes<'a> {
+    Changes { heads, block }
+}
+
+#[test]
+fn a_block_from_the_service_must_be_the_one_that_was_asked_for() {
+    let (mut service, mut a, mut b) = pair();
+    a.vault.add(&a.home, "new");
+    service.send_all(&mut a.vault).unwrap();
+    let other = |block| {
+        let mut block = service.block(block)?;
+        block.push(0);
+        Ok(block)
+    };
+    let result = b.vault.take(&offer(&service.heads, &other), None);
+    refused("another block", result);
+    // A broken connection stops everything and leaves the file as it was.
+    let before = b.vault.remembered();
+    let stops = b
+        .vault
+        .take(&offer(&service.heads, &|_| Err(Error::Storage)), None);
+    assert_eq!(stops.err(), Some(Error::Storage));
+    assert_eq!(b.vault.remembered(), before);
+    service.give_to(&mut b.vault).unwrap();
+}
+
+#[test]
+fn the_service_gets_no_open_unlock_box() {
+    let (mut service, mut a, _) = pair();
+    let pending = a.vault.prepare(&service.heads, |vault| {
+        vault.change_keys(&lock("next"), None)
+    });
+    service.finish(&mut a.vault, &pending.unwrap()).unwrap();
+    let boxes = service.blocks.blocks.values();
+    assert!(boxes.into_iter().all(|block| !block.starts_with(b"KPB2")));
+    assert!(a.vault.factor_box.as_ref().unwrap().starts_with(b"KPB2"));
+}
+
+#[test]
+fn an_old_key_changes_no_section_after_a_key_change() {
+    let (mut service, mut a, mut b) = pair();
+    let side = a.vault.create_section().unwrap().value;
+    service.send_all(&mut a.vault).unwrap();
+    service.give_to(&mut b.vault).unwrap();
+    let mut old = service.clone();
+    let pending = a.vault.prepare(&service.heads, |vault| {
+        vault.change_keys(&lock("next"), None)
+    });
+    service.finish(&mut a.vault, &pending.unwrap()).unwrap();
+    // B still has the old keys. An honest service refuses its save now.
+    let sb = b.vault.open(side);
+    b.vault.add(&sb, "with an old key");
+    let given = b.vault.give(&service.heads);
+    let given = given.unwrap().into_iter().find(|one| one.section == side);
+    let upload = given.unwrap().uploads.unwrap().remove(0);
+    refused(
+        "owner record behind the first section",
+        service.send(&upload, &|block| b.vault.block(block)),
+    );
+    old.send(&upload, &|block| b.vault.block(block)).unwrap();
+    let heads = ServiceHeads::from([(side, upload.save)]);
+    let block = |block| service.block(block).or_else(|_| old.block(block));
+    let before = a.vault.remembered();
+    let taken = a.vault.take(&offer(&heads, &block), None).unwrap().value;
+    assert_eq!(
+        taken.sections[0].change.as_ref().err(),
+        Some(&Error::OutOfDate)
+    );
+    assert_eq!(a.vault.remembered(), before);
+}
+
+#[test]
+fn a_section_that_is_older_than_its_bookmark_is_not_taken() {
+    let (mut service, mut a, _) = pair();
+    let side = a.vault.create_section().unwrap().value;
+    service.send_all(&mut a.vault).unwrap();
+    let first = service.heads[&side];
+    let sa = a.vault.open(side);
+    a.vault.add(&sa, "newer");
+    a.vault.check(side).unwrap();
+    service.send_all(&mut a.vault).unwrap();
+    let device = invite(&mut service, &mut a.vault, DevicePlace::Elsewhere);
+    let mut heads = service.heads.clone();
+    heads.insert(side, first);
+    let file = Folder::new();
+    let path = file.path("c.vault");
+    let record = device.identity_record().unwrap();
+    let unlock = || Unlock::Device(device.key(), factors(PASSWORD));
+    let block = |block| service.block(block);
+    let done = Vault::download(&path, record, &offer(&heads, &block), unlock());
+    let (mut vault, taken) = done.unwrap().value;
+    let change = taken
+        .sections
+        .iter()
+        .find(|one| one.section == side)
+        .unwrap();
+    assert_eq!(
+        change.change.as_ref().err(),
+        Some(&Error::OlderThanLastSeen)
+    );
+    assert_eq!(vault.open_section(side).err(), Some(Error::Missing));
+    service.give_to(&mut vault).unwrap();
+    assert!(vault.warnings(side).is_empty());
+
+    // Home from before the record that invited is refused, and leaves no file.
+    let (mut early, mut x, _) = pair();
+    let old = early.heads.clone();
+    let device = invite(&mut early, &mut x.vault, DevicePlace::Elsewhere);
+    let late = invite(&mut early, &mut x.vault, DevicePlace::Elsewhere);
+    let other = file.path("d.vault");
+    let unlock = Unlock::Device(device.key(), factors(PASSWORD));
+    let block = |block| early.block(block);
+    let record = late.identity_record().unwrap();
+    let result = Vault::download(&other, record, &offer(&old, &block), unlock);
+    refused("record after home", result);
+    assert!(!other.exists());
+}
+
+#[test]
+fn a_thief_who_starts_with_the_service_first_does_not_replace_newer_keys() {
+    let mut mine = made();
+    let copy = mine.folder.path("stolen.vault");
+    fs::copy(&mine.path, &copy).unwrap();
+    // Home is damaged here, so it still names the old record after the key change.
+    let top = mine.vault.head_of(mine.home.id()).save.current_top;
+    mine.vault.spoil(top);
+    let waiting = mine.vault.change_keys(&lock("next"), None).unwrap().value;
+    assert_eq!(waiting, [mine.home.id()]);
+    let unlock = Vault::unlock(&copy, LastSeen::FirstUse, by(PASSWORD));
+    let mut thief = unlock.unwrap().value;
+    thief.change_keys(&lock("thief"), None).unwrap();
+    thief.use_service();
+    let mut service = Service::default();
+    service.send_all(&mut thief).unwrap();
+    refused(
+        "identity does not match last seen",
+        service.give_to(&mut mine.vault),
+    );
+}
+
+#[test]
+fn an_item_moves_only_once_at_a_time_and_old_boxes_go() {
+    let (mut service, mut a, mut b) = pair();
+    let side = a.vault.create_section().unwrap().value;
+    let side = a.vault.open(side);
+    let item = a.vault.add(&a.home, "moves");
+    let version = a.vault.current(&a.home, item)[0];
+    a.vault.move_item(&a.home, item, version, &side).unwrap();
+    let again = a.vault.move_item(&a.home, item, version, &side);
+    refused("this item moves already", again);
+    service.send_all(&mut a.vault).unwrap();
+
+    let old = b.vault.session.identity.body.clone();
+    let pending = a.vault.prepare(&service.heads, |vault| {
+        vault.change_keys(&lock("next"), None)
+    });
+    service.finish(&mut a.vault, &pending.unwrap()).unwrap();
+    let unlock = Unlock::Device(&b.key, factors("next"));
+    service.give_with(&mut b.vault, Some(unlock)).unwrap();
+    let boxes = old.devices.iter().map(|device| device.delivery);
+    for old_box in boxes.chain([old.recovery_box]) {
+        assert!(!a.vault.has(old_box) && !b.vault.has(old_box));
+    }
+}
