@@ -770,6 +770,13 @@ fn a_member_who_becomes_an_owner_gets_everything_that_an_owner_checks() {
     assert!(rae.clean_up().unwrap().waiting.is_empty());
     rae.check(section).unwrap();
     service.sync(&mut rae);
+    // A service that forgot the first section gets it only from an owner who opens all of it.
+    let given = rae.give(&ServiceHeads::new()).unwrap().into_iter();
+    let mut given = given.filter(|one| one.section == first);
+    refused(
+        "an earlier holder sends this",
+        given.next().unwrap().uploads,
+    );
 
     // Each owner confirms each loss in the first section, also after the check of another one.
     service.bring(&mut ana);

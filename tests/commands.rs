@@ -115,10 +115,9 @@ fn command(name: &str, file: &Path, code: &str) {
     }
     // The owner record, its votes and the first section change in one step.
     if name == "owners" {
-        let all = others(&mut vault);
-        let mut all = all.iter();
-        let first = all.find(|one| vault.who_has_access(one).unwrap().is_organization);
-        let first = first.unwrap().id();
+        let all = vault.sections().unwrap();
+        let first = all.iter().find(|one| one.is_first_section).unwrap();
+        let first = first.section;
         let (next, none) = (OwnerChange::default(), |_| Err(Error::Missing));
         let mut proposal = vault.propose_owners(first, &next, &none).unwrap();
         vault.vote(first, &mut proposal).unwrap();

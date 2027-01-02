@@ -538,8 +538,14 @@ fn whole_upload(
     before: Option<&Arc<Head>>,
     service: &ServiceHeads,
 ) -> Result<Upload> {
-    let head = line.head()?;
-    let blocks = reader.line_blocks(line, &[&file.holder(head)?], head.retention_point())?;
+    let (head, ring) = (line.head()?, file.holder(line.head()?)?);
+    let first = head.retention_point();
+    // A later owner cannot name what an earlier save of the first section needs.
+    let opens_all = line
+        .at(first)
+        .is_some_and(|save| save.access.names(&ring.id));
+    ensure(opens_all, Error::NotAllowed, "an earlier holder sends this")?;
+    let blocks = reader.line_blocks(line, &[&ring], first)?;
     let nothing = BTreeSet::new();
     upload(reader, file, service, before, head, blocks, nothing)
 }

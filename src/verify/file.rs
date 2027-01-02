@@ -10,8 +10,10 @@ use crate::record::{
 };
 use crate::tree::Version;
 use crate::wire::{Factors, LEAST_WRAP, UnlockBox, array, decode, encode, hash, list, write_list};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What opens the keyring.
@@ -192,6 +194,8 @@ pub struct OpenFile<'a> {
     session: Arc<Session>,
     /// A section whose bookmark can name a save that is only on its way here.
     late: Option<SectionId>,
+    /// The first section that was opened last, because all sections of a vault ask for it.
+    directory: RefCell<Option<(SectionId, Rc<Contents<'a>>)>>,
 }
 
 /// What the first look at a file gives.
@@ -346,6 +350,7 @@ impl<'a> OpenFile<'a> {
             reader,
             session,
             late: None,
+            directory: RefCell::default(),
         }
     }
 
@@ -386,9 +391,8 @@ impl<'a> OpenFile<'a> {
         sections.extend(self.bookmarks.by_section.keys());
         let first = sections.iter().filter(|one| self.is_first_section(**one));
         let first: Vec<_> = first.copied().collect();
-        for contents in first.into_iter().map(|one| self.section(one).contents) {
-            let listed = contents.map(|contents| Bookmarks::of(&contents).by_section);
-            let listed = listed.unwrap_or_default().into_keys();
+        for contents in first.into_iter().filter_map(|one| self.directory(one)) {
+            let listed = Bookmarks::of(&contents).by_section.into_keys();
             sections.extend(listed.filter(|section| !self.is_given_up(section)));
         }
         sections.remove(&self.home().section);
@@ -550,7 +554,7 @@ impl<'a> OpenFile<'a> {
     /// What the first section of an organization says about another of its sections.
     fn organization_bookmarks(&self, vault: VaultId, section: SectionId) -> Vec<Bookmark> {
         let first = self.first_section(vault);
-        let Some(contents) = first.and_then(|first| self.section(first).contents.ok()) else {
+        let Some(contents) = first.and_then(|first| self.directory(first)) else {
             return Vec::new();
         };
         let item = Id::new(bookmark_id(&section));
@@ -562,6 +566,17 @@ impl<'a> OpenFile<'a> {
         };
         let bookmark = |version: &Version| contents.item(&item, version).ok()?.bookmark();
         versions.iter().filter_map(bookmark).collect()
+    }
+
+    fn directory(&self, first: SectionId) -> Option<Rc<Contents<'a>>> {
+        if let Some((section, contents)) = &*self.directory.borrow()
+            && *section == first
+        {
+            return Some(contents.clone());
+        }
+        let contents = Rc::new(self.section(first).contents.ok()?);
+        *self.directory.borrow_mut() = Some((first, contents.clone()));
+        Some(contents)
     }
 
     /// The first section of an organization, if this file knows it.

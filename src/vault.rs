@@ -240,6 +240,8 @@ impl Open {
 pub struct ListedSection {
     pub section: SectionId,
     pub is_home: bool,
+    /// This one lists the other sections of an organization. Only its owners open it.
+    pub is_first_section: bool,
     /// The newest save, or why its signed records do not open.
     pub state: Result<SectionState>,
 }
@@ -452,6 +454,7 @@ impl Vault {
                 .map(|section| ListedSection {
                     section,
                     is_home: section == home,
+                    is_first_section: file.is_first_section(section),
                     state: state(section),
                 })
                 .collect())
