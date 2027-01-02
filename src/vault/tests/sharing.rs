@@ -50,14 +50,23 @@ impl Service {
         Person { file, id }
     }
 
+    /// Prepares one change of access without sending it.
+    pub fn prepare<T>(
+        &self,
+        person: &mut Person,
+        change: impl FnOnce(&mut Vault) -> Result<Done<T>>,
+    ) -> Result<Pending<T>> {
+        let heads = self.heads_of(&person.id);
+        person.prepare(&heads, change)
+    }
+
     /// Runs one change of access through the service.
     pub fn change<T>(
         &mut self,
         person: &mut Person,
         change: impl FnOnce(&mut Vault) -> Result<Done<T>>,
     ) -> Result<T> {
-        let heads = self.heads_of(&person.id);
-        let pending = person.prepare(&heads, change)?;
+        let pending = self.prepare(person, change)?;
         for section in self.finish(person, &pending)?.sections {
             section.change?;
         }

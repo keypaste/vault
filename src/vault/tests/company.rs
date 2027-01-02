@@ -2,6 +2,7 @@
 use super::service::Service;
 use super::sharing::{EDITOR, MANAGER, Person, READER, opening_keys, opens_nothing};
 use super::*;
+use crate::contract::IdentityId;
 use crate::record::{Keyring, RecoveryCode};
 use crate::testing::refused;
 use crate::verify::organization_keyring;
@@ -340,4 +341,399 @@ impl Service {
         };
         Person { file, id }
     }
+}
+
+/// Three owners, a section with one value, and everything taken by everyone.
+fn three_owners(count: u64) -> (Service, [Person; 3], SectionId, SectionId, Id) {
+    let mut service = Service::default();
+    let mut all = [service.person(), service.person(), service.person()];
+    let [ana, ben, cleo] = &mut all;
+    let first = service.found(ana);
+    service.add_owner(ana, first, ben, None, &[]).unwrap();
+    service
+        .add_owner(ana, first, cleo, Some(count), &[])
+        .unwrap();
+    service.bring(ana);
+    let section = service.section_of(ana, first);
+    let open = ana.open(section);
+    let item = ana.add(&open, "first");
+    service.sync(ana);
+    for person in &mut all {
+        service.bring(person);
+    }
+    (service, all, first, section, item)
+}
+
+fn removal(ids: &[IdentityId]) -> OwnerChange<'_> {
+    OwnerChange {
+        remove: ids,
+        ..OwnerChange::default()
+    }
+}
+
+#[test]
+fn a_change_of_owners_needs_the_votes_before_and_after() {
+    let (mut service, all, first, section, _) = three_owners(1);
+    let [mut ana, mut ben, mut cleo] = all;
+    let count = |count| OwnerChange {
+        count: Some(count),
+        ..OwnerChange::default()
+    };
+    // To raise the count to two, two owners sign. To lower it again, also.
+    let raise = count(2);
+    let alone = service.change_owners(&mut ana, first, &raise, &[]);
+    assert_eq!(alone, Err(Error::MoreOwnersMustSign));
+    let waiting = service
+        .change_owners(&mut ana, first, &raise, &[&cleo])
+        .unwrap();
+    service.renew_all(&mut ana, waiting);
+    let alone = service.change_owners(&mut ana, first, &count(1), &[]);
+    assert_eq!(alone, Err(Error::MoreOwnersMustSign));
+    for bad in [0, 4] {
+        let none = |_| Err(Error::Missing);
+        refused("owner count", ana.propose_owners(first, &count(bad), &none));
+    }
+    for person in [&mut ben, &mut cleo] {
+        service.bring(person);
+    }
+
+    // The votes of one owner count once, and a vote for another record does not count.
+    let none = |_| Err(Error::Missing);
+    let gone = [cleo.id];
+    let mut proposal = ana.propose_owners(first, &removal(&gone), &none).unwrap();
+    let shown = ana.read_proposal(first, &proposal).unwrap();
+    assert!(shown.has_new_keys && shown.count == 2 && !shown.owners.contains(&cleo.id));
+    let mut other = ana.propose_owners(first, &removal(&gone), &none).unwrap();
+    ana.vote(first, &mut proposal).unwrap();
+    ana.vote(first, &mut proposal).unwrap();
+    assert_eq!(proposal.votes.len(), 1);
+    ben.vote(first, &mut other).unwrap();
+    let with = |votes: &[Vec<u8>]| Proposal {
+        votes: votes.to_vec(),
+        ..proposal.clone()
+    };
+    let false_votes = with(&[proposal.votes[0].clone(), other.votes[0].clone(), vec![1]]);
+    let twice = with(&[proposal.votes[0].clone(), proposal.votes[0].clone()]);
+    for proposal in [&proposal, &false_votes, &twice] {
+        let result = service.change(&mut ana, |v| v.change_owners(first, proposal));
+        assert_eq!(result, Err(Error::MoreOwnersMustSign));
+    }
+
+    // An owner who leaves votes after all who stay, so the keys are never with one alone.
+    refused("owners who stay", cleo.vote(first, &mut proposal));
+    ben.vote(first, &mut proposal).unwrap();
+    cleo.vote(first, &mut proposal).unwrap();
+    assert_eq!(proposal.votes.len(), 3);
+    let by_cleo = service.prepare(&mut cleo, |v| v.change_owners(first, &proposal));
+    refused("an owner who stays does this", no_change(by_cleo));
+    let by_other = service.prepare(&mut ana, |v| v.change_owners(section, &proposal));
+    refused("first section", no_change(by_other));
+    // Another owner than the one who proposed it can write it.
+    let waiting = service
+        .change(&mut ben, |v| v.change_owners(first, &proposal))
+        .unwrap();
+    service.renew_all(&mut ben, waiting);
+    service.bring(&mut ana);
+    let heads = service.heads_of(&ana.id);
+    let again = ana.prepare(&heads, |v| v.change_owners(first, &proposal));
+    assert_eq!(no_change(again), Err(Error::OutOfDate));
+    refused("owners changed", ana.vote(first, &mut other));
+    refused(
+        "no such owner",
+        ana.propose_owners(first, &removal(&gone), &none),
+    );
+}
+
+#[test]
+fn an_owner_votes_only_for_keys_that_open() {
+    let (mut service, [mut ana, mut ben, cleo], first, section, item) = three_owners(1);
+    let gone = [cleo.id];
+    let none = |_| Err(Error::Missing);
+    let mut proposal = ana.propose_owners(first, &removal(&gone), &none).unwrap();
+    // The proposer keeps the new keys alone: the copy of the other owner holds other ones.
+    let false_ring = Keyring {
+        current: crate::record::KeyPair::random(),
+        ..ana.organization_keys(first)
+    };
+    let (ring, opening) = (
+        ana.organization_keys(first),
+        ben.session.identity.body.opening,
+    );
+    let false_copy = crate::record::seal_key_copy(&opening, &ben.id, &false_ring).unwrap();
+    let record = proposal
+        .blocks
+        .iter()
+        .find_map(|block| crate::record::open::<crate::record::OwnerRecord>(block).ok());
+    let mut record = record.unwrap().body;
+    let roster = record.roster.as_mut().unwrap();
+    let mut rows = roster.owners.iter_mut();
+    let row = rows.find(|row| row.identity_record == service.record_of(&ben.id));
+    row.unwrap().key_copy = crate::crypto::sha256(&[&false_copy]);
+    let record = seal(&ring.current.signing, &record).unwrap();
+    proposal.owner_record = crate::crypto::sha256(&[&record]);
+    proposal.blocks.extend([record, false_copy]);
+    refused("organization keys", ben.vote(first, &mut proposal));
+
+    // With one vote, a dishonest owner can still do it. The other one then signs no check, and
+    // the first one writes a good copy.
+    ana.vote(first, &mut proposal).unwrap();
+    service
+        .change(&mut ana, |v| v.change_owners(first, &proposal))
+        .unwrap();
+    service.change(&mut ana, |v| v.renew(section)).unwrap();
+    for taken in service.give_to(&mut ben).unwrap().sections {
+        // The sections of the organization stay as they were. The first one has an own copy.
+        let is_same = taken.change.is_err() == (taken.section == section);
+        assert!(is_same, "{:?} {first:?}", taken);
+    }
+    refused("organization keys", ben.check(first));
+    let waiting = service
+        .change_owners(&mut ana, first, &OwnerChange::default(), &[])
+        .unwrap();
+    service.renew_all(&mut ana, waiting);
+    service.bring(&mut ben);
+    ben.check(first).unwrap();
+    assert_eq!(ben.reads(section, item), Ok("first".into()));
+}
+
+#[test]
+fn another_owner_finishes_a_removal_that_stopped_after_the_first_section() {
+    let (mut service, [mut ana, mut ben, mut cleo], first, section, item) = three_owners(1);
+    // One owner has missed the last save under the old keys. The change of the owners names it.
+    service.edit(&mut ana, section, item, "last before the change");
+    let gone = [ben.id];
+    let waiting = service
+        .change_owners(&mut ana, first, &removal(&gone), &[])
+        .unwrap();
+    assert_eq!(waiting, [section]);
+    let keys = (ben.keys(), opening_keys(&ben.organization_keys(first)));
+    let from = service.revision(first);
+
+    // A dishonest service helps the removed owner with one more save under the old keys.
+    let mut dishonest = service.clone();
+    dishonest.bring_to(&mut ben, section);
+    let open = ben.open(section);
+    ben.set(&open, item, "planted").unwrap();
+    let upload = upload_of(&dishonest, &mut ben, section);
+    let block = |block| ben.block(block);
+    refused(
+        "owner record behind the first section",
+        service.clone().send(&upload, &block),
+    );
+    for address in &upload.blocks {
+        dishonest.blocks.add(block(*address).unwrap());
+    }
+    dishonest.heads.insert(section, upload.save);
+    let heads = dishonest.heads.clone();
+    let changes = Changes {
+        heads: &heads,
+        block: &|block| dishonest.block(block),
+        votes: &|record| dishonest.votes(record),
+    };
+    let taken = cleo.take(&changes, None).unwrap().value.sections;
+    let planted = taken.into_iter().find(|one| one.section == section);
+    assert_eq!(planted.unwrap().change.err(), Some(Error::OutOfDate));
+
+    service.bring(&mut cleo);
+    assert_eq!(cleo.warnings(section), [Warning::NotRenewed]);
+    assert_eq!(
+        cleo.reads(section, item),
+        Ok("last before the change".into())
+    );
+    let open = cleo.open(section);
+    assert_eq!(cleo.set(&open, item, "no").err(), Some(Error::NotAllowed));
+    cleo.restart(PASSWORD);
+    let waiting = cleo.not_renewed();
+    assert_eq!(waiting, [section]);
+    service.renew_all(&mut cleo, waiting);
+    service.edit(&mut cleo, section, item, "goes on");
+    opens_nothing(&service, first, from, &keys.0);
+    opens_nothing(&service, section, service.revision(section) - 1, &keys.0);
+    opens_nothing(&service, section, service.revision(section) - 1, &keys.1);
+    service.bring(&mut ana);
+    assert_eq!(ana.reads(section, item), Ok("goes on".into()));
+}
+
+impl Service {
+    /// Gives one section, whatever becomes of the others.
+    fn bring_to(&self, person: &mut Person, section: SectionId) {
+        let heads = ServiceHeads::from([(section, self.heads[&section])]);
+        let changes = Changes {
+            heads: &heads,
+            block: &|block| self.block(block),
+            votes: &|record| self.votes(record),
+        };
+        let taken = person.take(&changes, None).unwrap().value.sections;
+        taken.into_iter().for_each(|one| drop(one.change.unwrap()));
+    }
+}
+
+#[test]
+fn an_organization_works_in_one_file_without_a_service() {
+    let mut mine = made();
+    let vault = &mut mine.vault;
+    let first = vault.create_organization().unwrap().value;
+    let directory = vault.open(first);
+    let section = vault.create_organization_section(&directory).unwrap().value;
+    let open = vault.open(section);
+    assert!(vault.warnings(first).is_empty() && vault.warnings(section).is_empty());
+    let item = vault.add(&open, "one");
+    vault.set(&open, item, "two").unwrap();
+    let noted = vault.add(&directory, "for owners");
+    // The person cannot change the list of sections by hand.
+    let id = Id::new(bookmark_id(&section)).unwrap();
+    let seen = vault.current(&directory, id);
+    refused(
+        "bookmark",
+        vault.save(&directory, vec![Edit::delete(id, seen)]),
+    );
+    let home = vault.open(vault.home());
+    refused(
+        "first section",
+        no_change(vault.create_organization_section(&home)),
+    );
+
+    // Going back in the first section keeps its list and its owners.
+    let kept = vault.kept_saves(first).unwrap();
+    vault.go_back(kept.last().unwrap(), &[]).unwrap();
+    assert!(vault.warnings(section).is_empty());
+    let directory = vault.open(first);
+    assert_eq!(vault.secret(&directory, noted).err(), Some(Error::Missing));
+    refused(
+        "owners only",
+        vault.change_role(first, vault.identity(), READER),
+    );
+    let kept = vault.kept_saves(section).unwrap();
+    vault.go_back(&kept[1], &[]).unwrap();
+    let open = vault.open(section);
+    assert_eq!(vault.secret(&open, item), Ok("one".into()));
+
+    // New keys of the only owner reach each section through a new owner record.
+    let waiting = vault.change_keys(&lock("next"), None).unwrap().value;
+    assert_eq!(
+        waiting,
+        BTreeMap::from([(first, ()), (section, ())])
+            .into_keys()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(vault.warnings(section), [Warning::EarlierKeysListed]);
+    let none = |_| Err(Error::Missing);
+    let mut proposal = vault
+        .propose_owners(first, &OwnerChange::default(), &none)
+        .unwrap();
+    vault.vote(first, &mut proposal).unwrap();
+    assert_eq!(
+        vault.change_owners(first, &proposal).unwrap().value,
+        [section]
+    );
+    assert_eq!(vault.warnings(section), [Warning::NotRenewed]);
+    vault.renew(section).unwrap();
+    assert!(vault.warnings(section).is_empty());
+
+    for section in [section, first, vault.home()] {
+        vault.check(section).unwrap();
+    }
+    // The check of a section raises its bookmark in the first section.
+    vault.check(first).unwrap();
+    assert!(vault.clean_up().unwrap().waiting.is_empty());
+    assert!(vault.check_vault(None).unwrap().is_empty());
+    let known = vault.remembered();
+    let copy = mine.folder.path("copy.vault");
+    let missing = vault.back_up(&copy, by("next")).unwrap();
+    assert!(missing.blocks.is_empty() && missing.sections.is_empty());
+    let mut again = Vault::unlock(
+        &copy,
+        LastSeen::Known(&known),
+        by("next"),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap()
+    .value;
+    let open = again.open(section);
+    assert_eq!(again.secret(&open, item), Ok("one".into()));
+}
+
+#[test]
+fn a_lost_first_section_and_a_lost_section_of_an_organization_come_to_an_end() {
+    let mut mine = made();
+    let vault = &mut mine.vault;
+    let first = vault.create_organization().unwrap().value;
+    let directory = vault.open(first);
+    let sections = [(); 2].map(|()| vault.create_organization_section(&directory).unwrap().value);
+    let [kept, lost] = sections;
+    let open = vault.open(kept);
+    let item = vault.add(&open, "kept");
+    vault.check(lost).unwrap();
+    vault.clean_up().unwrap();
+
+    // A section that never opens goes from the list of the organization too.
+    vault.spoil(vault.head_of(lost).save.current_top);
+    let loss = vault.loss(lost).unwrap().unwrap();
+    assert!(matches!(loss, Loss::Section { .. }));
+    vault.give_up(&loss).unwrap();
+    assert!(
+        vault
+            .sections()
+            .unwrap()
+            .iter()
+            .all(|one| one.section != lost)
+    );
+    assert!(vault.clean_up().unwrap().waiting.is_empty());
+
+    // The first section cannot go. It starts again without a list, and each section that an
+    // owner changes comes back on it.
+    for save in vault.sections[&first].line.saves().to_vec() {
+        vault.store.spoil(save.save.current_top, Some(&[0]));
+    }
+    let loss = vault.loss(first).unwrap().unwrap();
+    assert!(matches!(loss, Loss::Parts(PartsLost { unnamed: None, .. })));
+    vault.give_up(&loss).unwrap();
+    assert_eq!(vault.warnings(kept), [Warning::NotConfirmedByHome]);
+    let open = vault.open(kept);
+    vault.set(&open, item, "again").unwrap();
+    assert!(vault.warnings(kept).is_empty());
+    vault.check(first).unwrap();
+}
+
+#[test]
+fn a_removed_inviter_and_a_stolen_key_add_nobody() {
+    let (mut service, [mut ana, mut ben, mut cleo], first, section, _) = three_owners(1);
+    let dan = service.person();
+    let (invitation, proof) = service.invite_owner(&mut ben, first, &dan).unwrap();
+    let gone = [ben.id];
+    let waiting = service
+        .change_owners(&mut ana, first, &removal(&gone), &[])
+        .unwrap();
+    service.renew_all(&mut ana, waiting);
+    service.bring(&mut cleo);
+    let next = OwnerChange {
+        add: Some((&invitation, &proof, 3)),
+        ..OwnerChange::default()
+    };
+    let block = |block| service.block(block);
+    refused("inviter", cleo.propose_owners(first, &next, &block));
+    refused("inviter", ana.propose_owners(first, &next, &block));
+    let late = ben.propose_owners(first, &next, &block).unwrap();
+    assert!(ana.read_proposal(first, &late).is_err());
+
+    // A manager gets the record of a thief, signed with the stolen key of a person.
+    let mut thief = service.person();
+    let stolen = service.prepare(&mut thief, |v| v.change_keys(&lock("x"), None));
+    let stolen = stolen.unwrap();
+    let record = stolen.upload.blocks.iter().find(|address| {
+        let block = stolen.block(&thief, **address).unwrap();
+        crate::record::open::<crate::record::IdentityRecord>(&block)
+            .is_ok_and(|one| one.body.previous.is_some())
+    });
+    let record = *record.unwrap();
+    service.enroll(&mut ana, section, &thief, EDITOR).unwrap();
+    let copy = service.clone();
+    let block = |address| match copy.block(address) {
+        Err(_) => stolen.block(&thief, address),
+        found => found,
+    };
+    let id = thief.id;
+    let listed = service.change(&mut ana, |v| v.list_new_keys(section, id, record, &block));
+    assert!(listed.is_err());
+    assert_eq!(service.heads, copy.heads);
 }

@@ -460,7 +460,8 @@ impl<'a> OpenFile<'a> {
             self.reader.check_home_keys(&line)?;
             return Ok((line, warnings));
         }
-        if self.lists_earlier_keys(known) {
+        // In a section that is not renewed, no keys work.
+        if !is_old && self.lists_earlier_keys(known) {
             warnings.push(Warning::EarlierKeysListed);
         }
         if self.late == Some(section) {
@@ -493,10 +494,7 @@ impl<'a> OpenFile<'a> {
     }
 
     pub(crate) fn lists_earlier_keys(&self, head: &Head) -> bool {
-        // A private vault whose owner has new keys is not renewed instead.
-        let access = &head.access;
-        let listed = access.party_of(&self.keyring.id);
-        let listed = listed.filter(|_| access.owner.vault != self.home().vault);
+        let listed = head.access.party_of(&self.keyring.id);
         listed.is_some_and(|party| *party != self.identity.body.party())
     }
 
@@ -540,6 +538,8 @@ impl<'a> OpenFile<'a> {
         if has_row && (!access.owner.is_organization || access.list.is_first_section) {
             return Ok(self.keyring.clone());
         }
+        let is_first = access.list.is_first_section;
+        ensure(!is_first, Error::NotAllowed, "no copy")?;
         let owner = self.owner(access.owner.vault)?;
         match organization_keyring(self.reader, &owner, &self.keyring) {
             Err(error) if has_row && error != Error::Storage => Ok(self.keyring.clone()),
