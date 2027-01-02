@@ -675,7 +675,6 @@ impl Change<'_> {
         let from = wanted.service.get(*section).copied();
         let uploads = uploads(self.reader, &self.file(), &open.line, from)?;
         let only = <[Upload; 1]>::try_from(uploads);
-        ensure(only.is_ok(), Error::OutOfDate, "send earlier saves first")?;
         let [upload] = only.map_err(|_| Error::OutOfDate)?;
         let added = self.writer.added();
         let blocks = upload.blocks.iter().filter(|block| added.contains(block));
@@ -797,13 +796,6 @@ impl Change<'_> {
             let line = self
                 .reader
                 .line(self.session.home().vault, section, newest)?;
-            if let Some(point) = self.session.points.get(&section) {
-                ensure(
-                    line.has(point),
-                    Error::DoesNotMatchLastSeen,
-                    "does not match last seen",
-                )?;
-            }
             return Ok((None, line));
         };
         let before = match self.before.get(&section) {
@@ -929,7 +921,8 @@ impl Change<'_> {
         // A draft that was accepted in part still follows the accepted save.
         let is_mine = is_own || matches!(fate, DraftFate::Accepted | DraftFate::Unsent);
         // If the reply to the first save was lost, home still does not know the section.
-        let is_known = old.is_some_and(|old| old.address == head.address);
+        let is_known = old.is_some_and(|old| old.address == head.address)
+            && !self.file().is_given_up(&section);
         let new = line.saves().iter();
         let mut new = new.filter(|save| save.save.revision > old_revision);
         if is_mine || is_known {

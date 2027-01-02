@@ -1,7 +1,9 @@
 //! Devices: invited, added, delivered and removed.
 use super::sync::{Device, pair};
 use super::*;
+use crate::crypto::Key;
 use crate::record::RecoveryCode;
+use crate::record::Target;
 use crate::testing::refused;
 
 #[test]
@@ -56,10 +58,10 @@ fn an_invitation_works_once_for_one_device_in_time() {
     assert_eq!(late, Some(Error::InvitationExpiredOrUsed));
     let invitation = mine.vault.invite_device(device.target(), 1, 9).unwrap();
     let (package, secret) = (&invitation.package, &invitation.secret);
-    let accept = |device: &mut NewDevice, secret: &crate::crypto::Key, time| {
+    let accept = |device: &mut NewDevice, secret: &Key, time| {
         device.accept(package, secret, time, &|block| blocks(&mine.vault, block))
     };
-    let other = crate::crypto::Key::random();
+    let other = Key::random();
     refused("proof secret", accept(&mut device, &other, 2));
     refused("after expiry", accept(&mut device, secret, 9));
     refused(
@@ -168,4 +170,65 @@ fn a_lost_device_comes_back_with_the_code() {
     service.finish(&mut vault, &pending.unwrap()).unwrap();
     vault.lock().unwrap();
     assert!(Vault::unlock(&path, LastSeen::FirstUse, by("new")).is_ok());
+}
+
+#[test]
+fn an_offer_names_its_own_signer_home_and_challenge() {
+    use crate::record::{Offer, Purpose, Terms, seal_double, seal_offer_challenge};
+    let mine = made();
+    let device = NewDevice::prepare();
+    let (secret, other) = (Key::random(), Key::random());
+    let home = mine.vault.session.home();
+    let signer = mine.vault.session.keyring.current.signing.clone();
+    let offer = |signer: &Key, section, challenge: [u8; 32]| {
+        let Target::Device { opening, .. } = device.target() else {
+            panic!("another target");
+        };
+        let terms = Terms {
+            purpose: Purpose::Device,
+            vault: home.vault,
+            section,
+            issuer: mine.vault.session.address,
+            target: device.target(),
+            role: 0,
+            history: false,
+            expiry: 9,
+        };
+        let wrapped = seal_offer_challenge(&opening, &terms, &challenge).unwrap();
+        let check = crate::crypto::sha256(&[&[5; 32]]);
+        let offer = Offer {
+            terms,
+            check,
+            wrapped,
+        };
+        seal_double(signer, &secret, &offer).unwrap()
+    };
+    let good = offer(&signer, home.section, [5; 32]);
+    let by_another = offer(&other, home.section, [5; 32]);
+    let elsewhere = offer(&signer, Hash([1; 32]), [5; 32]);
+    let other_challenge = offer(&signer, home.section, [6; 32]);
+    let mut device = device;
+    let mut accept =
+        |package: Vec<u8>| device.accept(&package, &secret, 1, &|block| mine.vault.block(block));
+    assert!(accept(good).is_ok());
+    refused("offer signer", accept(by_another));
+    refused("device invitation scope", accept(elsewhere));
+    refused("offer answer", accept(other_challenge));
+}
+
+#[test]
+fn a_device_that_opened_with_the_code_cannot_invite() {
+    let (_, a, _) = pair();
+    let (path, known) = (a.file.path("a.vault"), a.vault.remembered());
+    a.vault.lock().unwrap();
+    let code = Unlock::Code(RecoveryCode::parse(&a.code).unwrap());
+    let done = Vault::unlock(&path, LastSeen::Known(&known), code);
+    let mut vault = done.unwrap().value;
+    let mut device = NewDevice::prepare();
+    let invitation = vault.invite_device(device.target(), 1, 9).unwrap();
+    let block = |block| vault.block(block);
+    let (package, secret) = (&invitation.package, &invitation.secret);
+    let proof = device.accept(package, secret, 2, &block).unwrap();
+    let result = vault.add_device(&invitation, &proof, 3, DevicePlace::Elsewhere);
+    assert_eq!(result.err(), Some(Error::NotAllowed));
 }

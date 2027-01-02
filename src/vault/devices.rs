@@ -203,11 +203,7 @@ impl Vault {
             return Err(Error::InvitationNotProven);
         };
         let factor_box = self.factor_box.clone();
-        ensure(
-            factor_box.is_some(),
-            Error::NotAllowed,
-            "unlock with the factors first",
-        )?;
+        // Only the factors open the box that the new device gets.
         let factor_box = factor_box.ok_or(Error::NotAllowed)?;
         self.change(|change| change.add_device(*opening, &receipt, factor_box, place))
     }

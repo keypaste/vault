@@ -315,6 +315,9 @@ fn a_moved_item_leaves_its_source_only_after_the_destination_is_accepted() {
         .value;
     assert_eq!(a.vault.secret(&a.home, item), Ok("moved".into()));
     assert_eq!(a.vault.secret(&side, new), Ok("moved".into()));
+    // An exchange without the destination changes nothing about that.
+    service.give_to(&mut a.vault).unwrap();
+    assert_eq!(a.vault.secret(&a.home, item), Ok("moved".into()));
     let version = a.vault.current(&a.home, edited)[0];
     a.vault.move_item(&a.home, edited, version, &side).unwrap();
     a.vault.set(&a.home, edited, "changed meanwhile").unwrap();
@@ -631,7 +634,15 @@ fn a_refused_draft_stays_readable_until_the_person_settles_it() {
     let kept = b.vault.item(&draft, extra, None).unwrap();
     let chosen = b.vault.current(&b.home, item);
     let edits = vec![Edit::add(kept), Edit::replace(item, chosen, login("B"))];
+    let (path, known) = (b.file.path("b.vault"), b.vault.remembered());
+    let unlock = Unlock::Device(&b.key, factors(PASSWORD));
+    let other = Vault::unlock(&path, LastSeen::Known(&known), unlock);
+    let mut other = other.unwrap().value;
+    other.open(home);
     b.vault.settle_refused(home, edits).unwrap();
+    // Another process does not drop the draft that took its place.
+    let late = other.settle_refused(home, Vec::new());
+    assert_eq!(late.err(), Some(Error::OutOfDate));
     assert_eq!(b.vault.open_refused(home).err(), Some(Error::Missing));
     assert_eq!(b.vault.values(&b.home, item), ["B"]);
     assert_eq!(b.vault.values(&b.home, extra), ["B too"]);
@@ -825,4 +836,102 @@ fn an_item_moves_only_once_at_a_time_and_old_boxes_go() {
     for old_box in boxes.chain([old.recovery_box]) {
         assert!(!a.vault.has(old_box) && !b.vault.has(old_box));
     }
+}
+
+#[test]
+fn an_unsent_draft_is_not_a_refused_one() {
+    let (mut service, mut a, _) = pair();
+    let item = a.vault.add(&a.home, "unsent");
+    let result = a.vault.settle_refused(a.home.id(), Vec::new());
+    refused("no refused draft", result);
+    assert_eq!(a.vault.secret(&a.home, item), Ok("unsent".into()));
+    // A prepared change is one save, so the service must have the saves before it.
+    let older = service.heads.clone();
+    service.send_all(&mut a.vault).unwrap();
+    let home = a.home.id();
+    let limit = |vault: &mut Vault| vault.change_history_limit(&Section(home, Part::Newest), 5);
+    assert_eq!(a.vault.prepare(&older, limit).err(), Some(Error::OutOfDate));
+    let pending = a.vault.prepare(&service.heads, limit).unwrap();
+    service.finish(&mut a.vault, &pending).unwrap();
+}
+
+#[test]
+fn another_process_cannot_build_on_an_older_draft() {
+    let (_, mut a, _) = pair();
+    let (path, known) = (a.file.path("a.vault"), a.vault.remembered());
+    let unlock = Unlock::Device(&a.key, factors(PASSWORD));
+    let mut other = Vault::unlock(&path, LastSeen::Known(&known), unlock)
+        .unwrap()
+        .value;
+    let home = other.open(other.home());
+    let item = a.vault.add(&a.home, "first");
+    let late = other.save(&home, vec![Edit::add(login("second"))]);
+    assert_eq!(late.err(), Some(Error::OutOfDate));
+    assert_eq!(other.items(&home).err(), Some(Error::OutOfDate));
+    let home = other.open(other.home());
+    other.add(&home, "second");
+    a.home = a.vault.open(a.home.id());
+    assert_eq!(a.vault.secret(&a.home, item), Ok("first".into()));
+    assert_eq!(a.vault.items(&a.home).unwrap().items.len(), 2);
+}
+
+impl Upload {
+    fn dropped(&self) -> usize {
+        let lists = self.lists.iter();
+        let lists = lists.map(|list| crate::record::open::<crate::record::BlockList>(list));
+        lists.map(|list| list.unwrap().body.dropped.len()).sum()
+    }
+}
+
+#[test]
+fn a_check_over_damage_lets_the_service_drop_nothing() {
+    for is_damaged in [false, true] {
+        let (mut service, mut a, _) = pair();
+        let item = a.vault.add(&a.home, "old");
+        let version = a.vault.set(&a.home, item, "newer").unwrap();
+        a.vault.set(&a.home, item, "newest").unwrap();
+        service.send_all(&mut a.vault).unwrap();
+        if is_damaged {
+            let [_, details] = a.vault.blocks_of(a.home.id(), item, Some(version));
+            a.vault.spoil(details);
+        }
+        let audit = a.vault.check(a.home.id()).unwrap();
+        assert_eq!(audit.lost.is_empty(), !is_damaged);
+        let given = a.vault.give(&service.heads).unwrap().remove(0);
+        let upload = given.uploads.unwrap().remove(0);
+        assert_eq!(upload.dropped() == 0, is_damaged);
+    }
+}
+
+#[test]
+fn a_section_that_was_given_up_comes_back_only_with_a_new_save() {
+    let (mut service, mut a, mut b) = pair();
+    let side = a.vault.create_section().unwrap().value;
+    service.send_all(&mut a.vault).unwrap();
+    service.give_to(&mut b.vault).unwrap();
+    a.vault.spoil(service.heads[&side]);
+    let loss = a.vault.loss(side).unwrap().unwrap();
+    a.vault.give_up(&loss).unwrap();
+    service.send_all(&mut a.vault).unwrap();
+    let taken = service.give_to(&mut a.vault).unwrap();
+    assert!(taken.sections.iter().all(|one| one.section != side));
+    assert!(
+        a.vault
+            .sections()
+            .unwrap()
+            .iter()
+            .all(|one| one.section != side)
+    );
+
+    service.give_to(&mut b.vault).unwrap();
+    service.give_to(&mut b.vault).unwrap();
+    assert!(b.vault.give(&service.heads).unwrap().is_empty());
+    assert_eq!(b.vault.warnings(side), [Warning::NotConfirmedByHome]);
+    let sb = b.vault.open(side);
+    let item = b.vault.add(&sb, "still used");
+    service.send_all(&mut b.vault).unwrap();
+    service.give_to(&mut a.vault).unwrap();
+    let sa = a.vault.open(side);
+    assert_eq!(a.vault.secret(&sa, item), Ok("still used".into()));
+    assert!(a.vault.warnings(side).is_empty());
 }
