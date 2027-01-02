@@ -1595,13 +1595,17 @@ def survey(get, heads, card, ring, owners=(), points=()):
         owns = card[0] in [p[0] for p in owner[6]]
         if sid in marks and not owns:
             may_bookmark(head, card[0])
-        listed = marks.get(sid, [])
+        own, listed, saves = marks.get(sid, []), [], chain(get, digest)
         if (owns or not named(head, ring)) and not head.roster[8]:
-            listed = listed + directory(vid, sid)
-        for mark in listed:  # Each one is a lower bound, so all must hold.
+            listed = directory(vid, sid)
+        for mark in own:  # Each one is a lower bound, so all must hold.
             need(mark[1] == vid, "bookmark of another vault")
-            reached(chain(get, digest), (mark[3], mark[4]))
-        return head, found + ([] if listed else ["not confirmed by home"])
+            reached(saves, (mark[3], mark[4]))
+        found += [] if own or listed else ["not confirmed by home"]
+        # Another owner can have written this one, so it only warns.
+        if any(m[1] != vid or saves[-m[3]:][:1] != [m[4]] or m[3] > len(saves) for m in listed):
+            found.append("bookmark does not match")
+        return head, found
 
     def view_of(sid, head):
         """The save to show, and what its comparison says."""

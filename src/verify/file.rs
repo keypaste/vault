@@ -103,6 +103,11 @@ pub enum Warning {
     /// Only an owner's renewal can change the section.
     NotRenewed,
     NotConfirmedByHome,
+    /// The first section of the organization names a save that is not here. First take changes. If
+    /// this stays, an owner wrote a false bookmark or the service hides saves. The next save here
+    /// corrects it. [`Vault::bookmark_signer`](crate::vault::Vault::bookmark_signer) says who
+    /// wrote it.
+    BookmarkDoesNotMatch,
     /// The list names earlier keys of this identity. They still work here until a manager or an
     /// owner lists the newest identity record.
     EarlierKeysListed,
@@ -471,32 +476,64 @@ impl<'a> OpenFile<'a> {
         if self.late == Some(section) {
             return Ok((line, warnings));
         }
-        let bookmarks = self.bookmarks_of(known)?;
-        for bookmark in &bookmarks {
+        let (own, listed) = self.bookmarks_of(known)?;
+        for bookmark in &own {
             need(bookmark.vault == vault, "bookmark of another vault")?;
             reached(&chain, bookmark.revision, bookmark.save)?;
         }
-        if bookmarks.is_empty() {
+        if own.is_empty() && listed.is_empty() {
             warnings.push(Warning::NotConfirmedByHome);
+        }
+        // Another owner can have written this one, and that must not close the section.
+        let is_here = |one: &Bookmark| one.vault == vault && is_at(&chain, one.revision, &one.save);
+        if !listed.iter().all(is_here) {
+            warnings.push(Warning::BookmarkDoesNotMatch);
         }
         Ok((line, warnings))
     }
 
     /// What home says about a section, and what the first section says for an owner.
-    pub(crate) fn bookmarks_of(&self, head: &Head) -> Result<Vec<Bookmark>> {
+    pub(crate) fn bookmarks_of(&self, head: &Head) -> Result<(Vec<Bookmark>, Vec<Bookmark>)> {
         let (access, section) = (&head.access, head.save.section);
-        let mut bookmarks = self.bookmarks.by_section.get(&section).cloned();
+        let bookmarks = self.bookmarks.by_section.get(&section).cloned();
         let own = access.names(&self.keyring.id);
         let is_owner = self
             .owner(access.owner.vault)?
             .is_owned_by(&self.keyring.id);
         let can_know = own || is_owner || bookmarks.is_none();
         need(can_know, "bookmark of another identity")?;
-        if (!own || is_owner) && !access.list.is_first_section {
-            let listed = self.organization_bookmarks(access.owner.vault, section);
-            bookmarks.get_or_insert_default().extend(listed);
+        let is_listed = (!own || is_owner) && !access.list.is_first_section;
+        let listed = if is_listed {
+            self.organization_bookmarks(access.owner.vault, section)
+        } else {
+            Vec::new()
+        };
+        Ok((bookmarks.unwrap_or_default(), listed))
+    }
+
+    /// Who wrote the present bookmark of a section in the first section. `None` if that save is
+    /// not kept any more.
+    pub(crate) fn bookmark_signer(&self, section: SectionId) -> Result<Option<IdentityId>> {
+        let vault = self.reader.vault_of(section)?;
+        let first = self.first_section(vault).ok_or(Error::Missing)?;
+        let (line, _) = self.signed_line(first)?;
+        let item = Id::new(bookmark_id(&section))?;
+        let current = |head: &Arc<Head>| -> Result<_> {
+            let row = self.contents_of(head)?.row(&item)?;
+            Ok(row.map(|row| row.versions))
+        };
+        let newest = current(line.head()?)?.ok_or(Error::Missing)?;
+        let (mut signer, first) = (None, line.head()?.retention_point());
+        for save in line.saves().iter().rev() {
+            if save.save.revision < first {
+                return Ok(None);
+            }
+            if current(save)?.as_ref() != Some(&newest) {
+                break;
+            }
+            signer = Some(save.signer_id());
         }
-        Ok(bookmarks.unwrap_or_default())
+        Ok(signer)
     }
 
     pub(crate) fn lists_earlier_keys(&self, head: &Head) -> bool {
@@ -739,14 +776,16 @@ fn matches_last_seen(holds: bool, reason: &'static str) -> Result<()> {
 
 /// Requires a save at its revision. `chain` is newest first.
 fn reached(chain: &[Hash], revision: u64, save: Hash) -> Result<()> {
-    let count = chain.len() as u64;
-    let is_newer = revision <= count;
-    ensure(is_newer, Error::OlderThanLastSeen, "older than last seen")?;
-    let at = count
-        .checked_sub(revision)
-        .and_then(|at| usize::try_from(at).ok());
-    let found = at.and_then(|at| chain.get(at));
-    matches_last_seen(found == Some(&save), "does not match last seen")
+    let is_older = revision <= chain.len() as u64;
+    ensure(is_older, Error::OlderThanLastSeen, "older than last seen")?;
+    matches_last_seen(is_at(chain, revision, &save), "does not match last seen")
+}
+
+/// True if this save has this revision. `chain` is newest first.
+pub(crate) fn is_at(chain: &[Hash], revision: u64, save: &Hash) -> bool {
+    let at = (chain.len() as u64).checked_sub(revision);
+    let at = at.and_then(|at| usize::try_from(at).ok());
+    at.and_then(|at| chain.get(at)) == Some(save)
 }
 
 fn unlock_keyring(

@@ -371,12 +371,22 @@ impl Change<'_> {
                     bodies = newer;
                 }
             }
+            if head.access.list.is_first_section {
+                for content in bodies.iter_mut().flatten() {
+                    self.correct_bookmark(content)?;
+                }
+            }
             let history = histories.of(&row)?;
             let step = next_step(&row.versions, &history)?;
             let history = history.after(&row.versions, limit);
             self.write_again(&section, item, step, bodies, Some(history), &mut again)?;
         }
-        for (item, bodies) in kept {
+        for (item, mut bodies) in kept {
+            if head.access.list.is_first_section {
+                for content in bodies.iter_mut().flatten() {
+                    self.correct_bookmark(content)?;
+                }
+            }
             if bodies.iter().any(Option::is_some) {
                 self.write_again(&section, item, 1, bodies, None, &mut again)?;
             }

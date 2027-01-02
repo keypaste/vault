@@ -101,6 +101,7 @@ fn warning(warning: &Warning) -> &'static str {
         Warning::NeedsNewerApp => "needs newer app",
         Warning::NotRenewed => "not renewed",
         Warning::NotConfirmedByHome => "not confirmed by home",
+        Warning::BookmarkDoesNotMatch => "bookmark does not match",
         Warning::EarlierKeysListed => "earlier keys listed",
         Warning::DoesNotFollowTheSaveBefore => "does not follow the save before",
         Warning::CannotBeCompared => "cannot be compared with the save before",

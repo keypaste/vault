@@ -23,7 +23,7 @@ mod tests;
 pub use audit::{Audit, Fault, Undone, audit, faults, undone};
 pub use compare::{Comparison, Followed, GivenUp, Losses, compare, follow};
 pub use content::{Contents, open_keys};
-pub(crate) use file::{Bookmarks, open_keyring};
+pub(crate) use file::{Bookmarks, is_at, open_keyring};
 pub use file::{
     LastSeen, OpenFile, OpenSection, Remembered, SectionPoint, Session, Unlock, Unlocked, Warning,
 };

@@ -5,7 +5,7 @@ use super::{Done, Section, Vault};
 use crate::contract::{Error, Hash, IdentityId, Result, SectionId, ensure};
 use crate::crypto::Key;
 use crate::record::{Purpose, Role, Target, Terms};
-use crate::verify::{Access, AccessChange, Rights};
+use crate::verify::{Access, AccessChange, Rights, Warning};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -279,12 +279,14 @@ impl Vault {
     }
 
     /// Notes a section of another owner in home, after the person agreed to it. From then on, a
-    /// missing or older copy of it shows. A save in the section does the same.
+    /// missing or older copy of it shows. A save in the section does the same. An owner also
+    /// corrects a false bookmark with it.
     pub fn confirm_section(&mut self, section: &Section) -> Result<Done<()>> {
         let open: Arc<_> = self.load(section.id())?;
         let is_shared = open.line.vault != self.session.home().vault;
         ensure(is_shared, Error::NotAllowed, "own section")?;
-        self.change(|change| change.confirm_accepted(section.id(), false))
+        let is_false = open.has(Warning::BookmarkDoesNotMatch);
+        self.change(|change| change.confirm_accepted(section.id(), is_false))
     }
 }
 

@@ -34,6 +34,8 @@ pub(super) struct Change<'a> {
     pub(super) order: Order,
     /// The new unlock box without the wrap for this device, after a key change.
     pub factor_box: Option<Vec<u8>>,
+    /// A section that an owner takes although its bookmark does not name a save of it.
+    pub(super) unconfirmed: Option<SectionId>,
     pub(super) before: &'a BTreeMap<SectionId, Arc<Open>>,
     /// The new state of each section. `None` is a section that left the file.
     pub(super) after: BTreeMap<SectionId, Option<Arc<Open>>>,
@@ -140,6 +142,7 @@ impl<'a> Change<'a> {
             session,
             order,
             factor_box: None,
+            unconfirmed: None,
             before,
             after: BTreeMap::new(),
         }

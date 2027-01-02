@@ -274,7 +274,8 @@ impl Change<'_> {
         Ok(())
     }
 
-    /// Writes the bookmark of a section after its save, if home has none or a check raises it.
+    /// Writes the bookmark of a section after its save, if home has none, a check raises it or the
+    /// one in the first section is false.
     ///
     /// If home cannot take it, the section keeps its warning.
     ///
@@ -283,17 +284,19 @@ impl Change<'_> {
         if self.order != Order::File {
             return Ok(());
         }
-        self.confirm_accepted(section, is_check)
+        let is_false = self.seen(section)?.has(Warning::BookmarkDoesNotMatch);
+        self.confirm_accepted(section, is_check || is_false)
     }
 
-    pub fn confirm_accepted(&mut self, section: SectionId, is_check: bool) -> Result<()> {
+    /// `raises` writes the bookmark also if there is one.
+    pub fn confirm_accepted(&mut self, section: SectionId, raises: bool) -> Result<()> {
         if section == self.session.home().section {
             return Ok(());
         }
         let open = self.seen(section)?;
         for directory in self.directories(&open)? {
             let is_listed = self.is_listed(directory, section);
-            if is_listed == Ok(true) && !is_check {
+            if is_listed == Ok(true) && !raises {
                 continue;
             }
             if self.write_bookmark(section, directory) == Err(Error::Storage) {
@@ -376,8 +379,11 @@ impl Change<'_> {
             bookmarks.deleted.remove(&item);
         }
         let mut open = Open::clone(&*self.seen(section)?);
-        open.warnings
-            .retain(|warning| *warning != Warning::NotConfirmedByHome);
+        open.warnings.retain(|warning| match warning {
+            Warning::NotConfirmedByHome => false,
+            Warning::BookmarkDoesNotMatch => directory == home,
+            _ => true,
+        });
         self.note(section, Some(open));
         Ok(())
     }
@@ -390,6 +396,33 @@ impl Change<'_> {
             Ok((section, save.ok_or(Error::Missing)?))
         });
         saves.collect()
+    }
+
+    /// Gives a bookmark in the first section the accepted save, if it names one that is not here. A
+    /// section that is not renewed keeps it, because its last save can still be on its way.
+    pub fn correct_bookmark(&self, content: &mut Item) -> Result<()> {
+        let Some(section) = content.bookmark().map(|one| one.section) else {
+            return Ok(());
+        };
+        let (line, warnings) = match self.file().signed_line(section) {
+            Ok(found) => found,
+            Err(Error::Storage) => return Err(Error::Storage),
+            Err(_) => return Ok(()),
+        };
+        let is_open = [Warning::NotRenewed, Warning::NeedsNewerApp]
+            .iter()
+            .all(|one| !warnings.contains(one));
+        if is_open && warnings.contains(&Warning::BookmarkDoesNotMatch) {
+            let point = line.head()?.point();
+            let bookmark = Bookmark {
+                vault: line.vault,
+                section,
+                revision: point.revision,
+                save: point.save,
+            };
+            content.details.imported = bookmark.values();
+        }
+        Ok(())
     }
 
     /// The changes of a list of sections that raise each bookmark of its vault to these saves. So

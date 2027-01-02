@@ -1,4 +1,6 @@
 """Stages 3 and 4: sharing and one organization, from its first owner on. Only invented data."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from cbor import dec, enc
@@ -193,6 +195,35 @@ def organization_keys():
     guard("organization-keys-match", "organization keys", lambda: R.keep_from(
         checkpoint(b, checkpoint(b, after, first), second)) > after.revision)
     print("PASS the first section is lost; one owner's copy of the keys renews every section")
+
+
+def false_bookmark():
+    """One owner can write anything in the first section. It closes nothing for another owner."""
+    with TemporaryDirectory() as folder:
+        v, _ = P.create(Path(folder) / "owner.vault", password="invented password")
+        with v:
+            b, me, entity = v.batch(), v.opened.ring, W.new_ring()
+            vault = W.owner(b, entity, True, owners=[me], voters=[me])
+            control = change(b, vault, vault, entity, [W.member(me)], control=True)
+            section = change(b, vault, vault, entity)
+
+            def listed(target, saved, revision, where):
+                body = {1: vault, 2: target.sid, 3: revision, 4: saved}
+                return v.edit(b, where.sid, {R.bookmark_id(target.sid): ({3: 13}, {8: body})}, where)
+            home = listed(control, control.digest, 1, v.opened.sections[v.home])
+            control = listed(section, rnd(32), 10**6, control)
+            heads = {b"O" + vault: vault, **{b"S" + h.sid: h.digest for h in (home, control, section)}}
+            v.commit(b, heads)
+
+            def closed(enabled):
+                faults = dict(v.opened.faults)
+                found = v.opened.warnings[section.sid]
+                assert found == ["bookmark does not match"]
+                if not enabled:  # The rule before: each bookmark is a lower bound.
+                    faults[section.sid] = "older than last seen"
+                return section.sid in faults
+            harm("false-bookmark-only-warns", closed)
+    print("PASS a false bookmark of another owner closes no section")
 
 
 def one_first_section():
@@ -416,5 +447,6 @@ def run():
     list_size()
     linked_files()
     organization_keys()
+    false_bookmark()
     one_first_section()
     whole_life()

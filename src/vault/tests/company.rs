@@ -633,6 +633,13 @@ fn another_owner_finishes_a_removal_that_stopped_after_the_first_section() {
     let taken = cleo.take(&changes, None).unwrap().value.sections;
     let planted = taken.into_iter().find(|one| one.section == section);
     assert_eq!(planted.unwrap().change.err(), Some(Error::OutOfDate));
+    // The true bookmark shows it, so nobody can agree to it either.
+    let taken = cleo.take_unconfirmed(section, &changes).unwrap().value;
+    let planted = taken
+        .sections
+        .into_iter()
+        .find(|one| one.section == section);
+    assert_eq!(planted.unwrap().change.err(), Some(Error::OutOfDate));
 
     // The app restarts, so the bookmark names a save that this file does not have yet.
     cleo.restart(PASSWORD);
@@ -680,7 +687,11 @@ fn an_organization_works_in_one_file_without_a_service() {
     let open = vault.open(section);
     assert!(vault.warnings(first).is_empty() && vault.warnings(section).is_empty());
     let item = vault.add(&open, "one");
+    vault.false_bookmark(first, section);
+    assert_eq!(vault.warnings(section), [Warning::BookmarkDoesNotMatch]);
     vault.set(&open, item, "two").unwrap();
+    assert!(vault.warnings(section).is_empty());
+    let directory = vault.open(first);
     let noted = vault.add(&directory, "for owners");
     // The person cannot change the list of sections by hand.
     let id = Id::new(bookmark_id(&section)).unwrap();
@@ -1102,4 +1113,133 @@ fn a_change_of_members_shows_which_owner_made_it() {
     let signers: Vec<_> = ana.kept_saves(section).unwrap();
     assert_eq!(signers[0].signer, cleo.id);
     assert_eq!(access.added_by(&ben.id), [rae.id]);
+}
+
+impl Vault {
+    /// Writes a bookmark of a save that does not exist, as an altered app of an owner can.
+    fn false_bookmark(&mut self, first: SectionId, section: SectionId) {
+        self.open(first);
+        self.change(|change| {
+            let open = change.seen(first)?;
+            let contents = change.contents(open.line.head()?)?;
+            let bookmark = crate::item::Bookmark {
+                vault: open.line.vault,
+                section,
+                revision: 1_000_000,
+                save: Hash([7; 32]),
+            };
+            let edit = change.bookmark_change(&contents, &bookmark)?;
+            change.save_items(first, vec![edit])
+        })
+        .unwrap();
+    }
+}
+
+impl Service {
+    fn false_bookmark(&mut self, by: &mut Person, first: SectionId, section: SectionId) {
+        self.bring(by);
+        by.false_bookmark(first, section);
+        self.sync(by);
+    }
+}
+
+#[test]
+fn a_false_bookmark_of_an_owner_closes_no_section_for_the_others() {
+    let (mut service, [mut ana, mut ben, mut cleo], first, section, item) = three_owners(1);
+    let mut ed = service.person();
+    service.enroll(&mut ana, section, &ed, EDITOR).unwrap();
+    service.false_bookmark(&mut ana, first, section);
+    service.edit(&mut ed, section, item, "by an editor");
+    for owner in [&mut ben, &mut cleo] {
+        service.bring(owner);
+        assert_eq!(owner.warnings(section), [Warning::BookmarkDoesNotMatch]);
+        assert_eq!(owner.bookmark_signer(section), Ok(Some(ana.id)));
+        assert_eq!(owner.reads(section, item), Ok("by an editor".into()));
+        owner.restart(PASSWORD);
+        assert_eq!(owner.reads(section, item), Ok("by an editor".into()));
+    }
+    // After all owners checked, the save that wrote it can be gone. A check is not its writer.
+    for owner in [&mut ana, &mut ben, &mut cleo] {
+        owner.check_and_send(&mut service, first);
+    }
+    service.bring(&mut ben);
+    assert_eq!(ben.bookmark_signer(section), Ok(None));
+    // The next save of an owner corrects it, and so does a removal.
+    service.edit(&mut cleo, section, item, "by an owner");
+    assert!(cleo.warnings(section).is_empty());
+    service.bring(&mut ben);
+    assert!(ben.warnings(section).is_empty());
+    service.false_bookmark(&mut ana, first, section);
+    service.bring(&mut ben);
+    assert_eq!(ben.warnings(section), [Warning::BookmarkDoesNotMatch]);
+    let open = ben.open(section);
+    ben.confirm_section(&open).unwrap();
+    service.sync(&mut ben);
+    service.bring(&mut cleo);
+    assert!(cleo.warnings(section).is_empty());
+    service.false_bookmark(&mut ana, first, section);
+    service.edit(&mut ed, section, item, "again");
+    service.bring(&mut ben);
+    let gone = [ana.id];
+    let waiting = service
+        .change_owners(&mut ben, first, &removal(&gone), &[])
+        .unwrap();
+    assert_eq!(waiting, [section]);
+    service.renew_all(&mut ben, waiting);
+    service.bring(&mut cleo);
+    assert!(cleo.warnings(section).is_empty());
+    assert_eq!(cleo.reads(section, item), Ok("again".into()));
+}
+
+#[test]
+fn going_back_in_the_first_section_corrects_a_false_bookmark() {
+    let (mut service, [mut ana, mut ben, mut cleo], first, section, item) = three_owners(1);
+    let mut ed = service.person();
+    service.enroll(&mut ana, section, &ed, EDITOR).unwrap();
+    service.false_bookmark(&mut ana, first, section);
+    service.edit(&mut ed, section, item, "by an editor");
+    service.bring(&mut ben);
+    let kept = ben.kept_saves(first).unwrap();
+    // One of them is before the false bookmark, and the newest one has it.
+    for (source, taker) in [(&kept[0], &mut cleo), (&kept[1], &mut ana)] {
+        let mut service = service.clone();
+        let pending = service.prepare(&mut ben, |v| v.go_back(source, &[]));
+        let pending = pending.unwrap();
+        let sent = service.send(&pending.upload, &|block| pending.block(&ben, block));
+        assert_eq!(sent, Ok(()));
+        service.bring(taker);
+        assert!(taker.warnings(section).is_empty());
+    }
+}
+
+#[test]
+fn a_false_bookmark_in_a_change_of_owners_stops_no_renewal() {
+    let (mut service, [mut ana, mut ben, mut cleo], first, section, item) = three_owners(1);
+    service.edit(&mut ana, section, item, "missed by the others");
+    service
+        .change_owners(&mut ana, first, &OwnerChange::default(), &[])
+        .unwrap();
+    service.false_bookmark(&mut ana, first, section);
+    // Nobody can tell which save was the last one under the old keys. So an owner decides.
+    let of = |taken: Taken| {
+        let mut all = taken.sections.into_iter();
+        all.find(|one| one.section == section).unwrap().change
+    };
+    let refused = of(service.give_to(&mut ben).unwrap());
+    assert_eq!(refused.err(), Some(Error::OutOfDate));
+    assert_eq!(ben.reads(section, item), Ok("first".into()));
+    let changes = Changes {
+        heads: &service.heads_of(&ben.id),
+        block: &|block| service.block(block),
+        votes: &|record| service.votes(record),
+    };
+    let taken = ben.take_unconfirmed(section, &changes).unwrap().value;
+    let expected = [Warning::NotRenewed, Warning::BookmarkDoesNotMatch];
+    assert_eq!(of(taken).unwrap().warnings, expected);
+    assert_eq!(ben.kept_saves(section).unwrap()[0].signer, ana.id);
+    service.renew_all(&mut ben, vec![section]);
+    service.sync(&mut ben);
+    service.bring(&mut cleo);
+    assert!(cleo.warnings(section).is_empty());
+    assert_eq!(cleo.reads(section, item), Ok("missed by the others".into()));
 }

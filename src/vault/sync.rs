@@ -6,8 +6,8 @@
 use super::change::{Change, Order};
 use super::{Done, Edit, Fetch, Open, Part, Section, Vault, WaysIn, stored_hash};
 use crate::contract::{
-    CountVotes, Error, Hash, HeadName, Id, MAX_BLOCK, MAX_LISTED_BLOCKS, Place, Result, SectionId,
-    Source, VaultId, VersionId, ensure,
+    CountVotes, Error, Hash, HeadName, Id, IdentityId, MAX_BLOCK, MAX_LISTED_BLOCKS, Place, Result,
+    SectionId, Source, VaultId, VersionId, ensure,
 };
 use crate::crypto::{Key, opening_public, sha256, signing_public};
 use crate::item::Bookmark;
@@ -16,8 +16,8 @@ use crate::record::{BlockList, Keyring, seal};
 use crate::store::{Store, Writer};
 use crate::tree::{CurrentRow, Pointer, changes};
 use crate::verify::{
-    Bookmarks, Contents, Head, Line, OpenFile, Reader, Session, Unlock, Warning, open_keyring,
-    organization_keyring,
+    Bookmarks, Contents, Head, Line, OpenFile, Reader, Session, Unlock, Warning, is_at,
+    open_keyring, organization_keyring,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -289,7 +289,7 @@ impl Vault {
             block: &|_| Err(Error::Missing),
             votes: &|_| Err(Error::Missing),
         };
-        self.receive(&changes, NewKeys::None, Some(upload))
+        self.receive(&changes, NewKeys::None, Some(upload), None)
     }
 
     /// Runs one command that changes keys or access, without a change of the file.
@@ -352,7 +352,7 @@ impl Vault {
             votes: &votes,
         };
         let keys = found.keys.as_ref().map_or(NewKeys::None, NewKeys::Ready);
-        self.receive(&changes, keys, Some(upload))
+        self.receive(&changes, keys, Some(upload), None)
     }
 
     /// Takes the accepted saves and joins unsent edits with them. It asks for everything that a
@@ -368,7 +368,27 @@ impl Vault {
         unlock: Option<Unlock<'_>>,
     ) -> Result<Done<Taken>> {
         let keys = unlock.map_or(NewKeys::None, NewKeys::Unlock);
-        self.receive(changes, keys, None)
+        self.receive(changes, keys, None, None)
+    }
+
+    /// Takes a section that is not renewed and whose bookmark in the first section is false or
+    /// gone. Without one, nobody can tell a last save from a later one under the old keys.
+    ///
+    /// Use it only for a section that gives out of date although everything else was taken, and
+    /// after the person agreed. Then show who signed the last saves, see [`Vault::kept_saves`],
+    /// before [`Vault::renew`] or [`Vault::go_back`].
+    pub fn take_unconfirmed(
+        &mut self,
+        section: SectionId,
+        changes: &Changes<'_>,
+    ) -> Result<Done<Taken>> {
+        self.receive(changes, NewKeys::None, None, Some(section))
+    }
+
+    /// Who wrote the bookmark of a section in the first section of its organization. `None` if
+    /// that save is not kept any more.
+    pub fn bookmark_signer(&self, section: SectionId) -> Result<Option<IdentityId>> {
+        self.look(|_, file| file.bookmark_signer(section))
     }
 
     fn receive(
@@ -376,9 +396,11 @@ impl Vault {
         changes: &Changes<'_>,
         keys: NewKeys<'_>,
         own: Option<&Upload>,
+        unconfirmed: Option<SectionId>,
     ) -> Result<Done<Taken>> {
         let moves = self.moves.clone();
         let (taken, moves, ways_in) = self.exchange(changes.block, changes.votes, |change| {
+            change.unconfirmed = unconfirmed;
             let sections = change.take_all(changes.heads, keys, own)?;
             let (in_two_places, moves) = change.finish_moves(&moves)?;
             let taken = Taken {
@@ -922,10 +944,15 @@ impl Change<'_> {
         let owner = self.file().owner(line.vault)?;
         let is_known = before.as_ref().is_some_and(|open| open.newest == newest);
         // The key change put a bookmark at the last save under the old keys.
-        let bookmarks = self.file().bookmarks_of(head)?;
+        let (noted, listed) = self.file().bookmarks_of(head)?;
         let is_last = |one: &Bookmark| (one.revision, one.save) == (head.save.revision, newest);
-        let is_last = bookmarks.iter().any(is_last);
-        let is_current = named == owner.address || (owner.follows(named) && (is_last || is_known));
+        let is_last = noted.iter().chain(&listed).any(is_last);
+        // A true bookmark shows each later save under the old keys, whatever the owner says.
+        let chain = self.reader.save_chain(newest)?;
+        let is_false = |one: &Bookmark| !is_at(&chain, one.revision, &one.save);
+        let is_agreed = self.unconfirmed == Some(section) && listed.iter().all(is_false);
+        let can_take = is_last || is_known || is_agreed;
+        let is_current = named == owner.address || (owner.follows(named) && can_take);
         ensure(is_current, Error::OutOfDate, "section not renewed")?;
         self.take_section(before, line, newest, own)
     }
@@ -1114,7 +1141,9 @@ impl Change<'_> {
         let new = line.saves().iter();
         let mut new = new.filter(|save| save.save.revision > old_revision);
         if is_mine || is_known {
-            self.confirm_accepted(section, new.any(|save| save.save.is_check))?;
+            let is_false = open.has(Warning::BookmarkDoesNotMatch);
+            let has_check = new.any(|save| save.save.is_check);
+            self.confirm_accepted(section, has_check || (is_mine && is_false))?;
         }
         let before = match (before, fate) {
             // The items of a refused draft are still in it.
