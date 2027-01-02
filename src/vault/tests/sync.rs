@@ -935,3 +935,20 @@ fn a_section_that_was_given_up_comes_back_only_with_a_new_save() {
     assert_eq!(a.vault.secret(&sa, item), Ok("still used".into()));
     assert!(a.vault.warnings(side).is_empty());
 }
+
+#[test]
+fn what_the_service_did_not_have_is_asked_for_again() {
+    let (mut service, mut a, mut b) = pair();
+    let item = a.vault.add(&a.home, "late");
+    service.send_all(&mut a.vault).unwrap();
+    let top = a.vault.head_of(a.home.id()).save.current_top;
+    let block = service.blocks.blocks.remove(&top).unwrap();
+    let change = home_of(&service.give_to(&mut b.vault).unwrap());
+    assert_eq!(change.missing, [top]);
+    assert_eq!(b.vault.items(&b.home).err(), Some(Error::Missing));
+    service.blocks.blocks.insert(top, block);
+    let change = home_of(&service.give_to(&mut b.vault).unwrap());
+    assert!(change.missing.is_empty() && change.warnings.is_empty());
+    assert_eq!(b.vault.secret(&b.home, item), Ok("late".into()));
+    assert!(b.vault.check_vault(None).unwrap().is_empty());
+}

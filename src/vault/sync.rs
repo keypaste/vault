@@ -3,7 +3,7 @@
 //! The file names the last accepted save of each section, and beside it the last unsent one.
 //! [`Vault::give`] says what to send and [`Vault::accepted`] notes what the service accepted.
 //! [`Vault::take`] takes what other devices saved and joins the unsent edits with it.
-use super::change::{Change, Order, Roots};
+use super::change::{Change, Order};
 use super::{Done, Edit, Open, Part, Section, Vault, WaysIn, stored_hash};
 use crate::contract::{
     Error, Hash, HeadName, Id, MAX_BLOCK, MAX_LISTED_BLOCKS, Place, Result, SectionId, Source,
@@ -680,8 +680,7 @@ impl Change<'_> {
         let blocks = upload.blocks.iter().filter(|block| added.contains(block));
         let blocks = blocks.map(|block| Ok((*block, self.writer.block(*block)?)));
         let blocks = blocks.collect::<Result<_>>()?;
-        let stored = self.writer.head(HeadName::Identity)?;
-        let has_new_keys = self.factor_box.is_some() && stored.is_some();
+        let has_new_keys = self.factor_box.is_some();
         let keys = has_new_keys.then(|| -> Result<_> {
             Ok(ReadyKeys {
                 keyring: self.session.keyring.clone(),
@@ -887,9 +886,13 @@ impl Change<'_> {
         let (section, head) = (line.section, line.head()?.clone());
         let old = before.as_ref().map(|open| open.accepted()).transpose()?;
         let old_revision = old.map_or(0, |old| old.save.revision);
+        // Lists that did not open can be whole now, so then everything is asked for again.
+        let is_whole =
+            |open: &Arc<Open>| open.fault.is_none() && !open.has(Warning::CannotBeCompared);
+        let known = old.filter(|_| before.as_ref().is_some_and(is_whole));
         let mut missing = Vec::new();
-        if old.is_none_or(|old| old.address != head.address) {
-            missing = self.take_blocks(old, &line)?;
+        if known.is_none_or(|known| known.address != head.address) {
+            missing = self.take_blocks(known, &line)?;
         }
         let name = HeadName::Section(section);
         let stored = self.writer.head(name)?;
@@ -984,11 +987,10 @@ impl Change<'_> {
         let rows = || {
             let new = self.contents(new)?;
             let old = old.map(|old| self.contents(old)).transpose()?;
-            let roots = |contents: &Contents<'_>| -> Roots { contents.roots() };
             let open_old =
                 |kind, pointer: &Pointer| old.as_ref().ok_or(Error::Missing)?.object(kind, pointer);
             let open_new = |kind, pointer: &Pointer| new.object(kind, pointer);
-            let before = old.as_ref().map(roots).unwrap_or_default();
+            let before = old.as_ref().map(Contents::roots).unwrap_or_default();
             changes::<CurrentRow>(&before.0, &new.roots().0, &open_old, &open_new)
         };
         let rows = rows().unwrap_or_default();
