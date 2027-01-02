@@ -952,3 +952,24 @@ fn what_the_service_did_not_have_is_asked_for_again() {
     assert_eq!(b.vault.secret(&b.home, item), Ok("late".into()));
     assert!(b.vault.check_vault(None).unwrap().is_empty());
 }
+
+#[test]
+fn one_edit_in_a_large_section_sends_and_takes_few_blocks() {
+    let (mut service, mut a, mut b) = pair();
+    let edits = (0..1_000).map(|_| Edit::add(login("many")));
+    let all = a.vault.save(&a.home, edits.collect()).unwrap().value;
+    service.send_all(&mut a.vault).unwrap();
+    service.give_to(&mut b.vault).unwrap();
+    a.vault.set(&a.home, all[0].0, "one").unwrap();
+    let given = a.vault.give(&service.heads).unwrap().remove(0);
+    assert!(given.uploads.unwrap()[0].blocks.len() < 20);
+    service.send_all(&mut a.vault).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let block = |block| {
+        asked.set(asked.get() + 1);
+        service.block(block)
+    };
+    b.vault.take(&offer(&service.heads, &block), None).unwrap();
+    assert!(asked.get() < 20);
+    assert_eq!(b.vault.secret(&b.home, all[0].0), Ok("one".into()));
+}

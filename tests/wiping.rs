@@ -9,7 +9,7 @@ use vault::crypto::{Cost, Key, SecretBytes, SecretText, random};
 use vault::item::{Field, FieldType, FieldValue, Item, ItemKind};
 use vault::record::RecoveryCode;
 use vault::tree::{Content, CurrentRow, Node, Path, Pointer, Version};
-use vault::vault::{Edit, NewLock, NewVault};
+use vault::vault::{Changes, DraftFate, Edit, NewLock, NewVault, ServiceHeads};
 use vault::wire::Factors;
 
 /// Secrets in this test repeat this byte. No other memory does.
@@ -143,6 +143,29 @@ fn use_a_vault() {
     };
     assert!(vault.change_keys(&wrong, None).is_err());
     let _ = vault.change_keys(&lock, None).unwrap();
+    // An unsent copy of the item is joined with an accepted change of the list.
+    vault.use_service();
+    let seen = vault.history(&home, item).unwrap().current[0].0;
+    let content = vault.item(&home, item, None).unwrap();
+    let edit = Edit::replace(item, vec![seen], content);
+    let _ = vault.save(&home, vec![edit]).unwrap();
+    let accepted = vault.sections().unwrap()[0]
+        .state
+        .clone()
+        .unwrap()
+        .point
+        .save;
+    let service = ServiceHeads::from([(home.id(), accepted)]);
+    let pending = vault.prepare(&service, |vault| vault.change_keys(&lock, None));
+    let pending = pending.unwrap();
+    let service = ServiceHeads::from([(home.id(), pending.upload.save)]);
+    let changes = Changes {
+        heads: &service,
+        block: &|_| Err(Error::Missing),
+    };
+    let taken = vault.finish(&pending, &changes).unwrap().value;
+    let change = taken.sections[0].change.as_ref().unwrap();
+    assert_eq!(change.draft, DraftFate::Joined);
     vault.lock().unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
     // The caller owns the password and wipes it.
