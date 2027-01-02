@@ -2,9 +2,9 @@
 
 **Version 1 · Not yet used for real data.** [Exact bytes](../FORMAT.md)
 
-A vault has one owner and one or more sections. The owner is an identity or an organization. An identity is a person, an app or a build runner, with its own keys, unlock box, recovery code and file. A person's work identity is a separate identity. A section contains items.
+A vault has one owner and one or more sections. The owner is an identity or an organization. An identity is a person, an app or a build runner, with its own keys, unlock box, recovery code and file. A section contains items.
 
-The engine has no network, clock, log, user interface or hardware access. [`vault`](../src/vault.rs) is its interface. Stage 1 is a private vault for one person on one computer. [Later stages](../FORMAT.md#vault-bytes) follow.
+The engine has no network, clock, log, user interface or hardware access. [`vault`](../src/vault.rs) is its interface. Stages 1 and 2 are built: a private vault and its devices. [Later stages](../FORMAT.md#vault-bytes) follow.
 
 ```text
 Identity keys → named copy in the section access list
@@ -16,7 +16,7 @@ Each section has its own random keys. The owner always has a copy of both. Each 
 
 ## Commands
 
-A handle is temporary access to an open vault or section. Times, key file bytes and hardware answers come from the caller. A save point is a section ID, revision and save hash. Unlock and take changes need the last known points, or an explicit first use on this device.
+A handle is temporary access to an open vault or section. A save point is a section ID, revision and save hash. Unlock and take changes need the last known points, or an explicit first use on this device.
 
 Every command can give locked, not allowed, missing, damaged, too large, busy, storage failure or needs newer app. **Damage in one place is reported and never blocks another.** Only the check and cleanup of that section wait, until an owner repairs or gives up the part. `P` means last known save needed, older than last seen or does not match last seen. `W` means out of date or maybe saved. `I` means invitation not proven or invitation expired or used.
 
@@ -51,9 +51,12 @@ The state is **not checked by owner** until a check covers the save. In an organ
 | Change history limit | Owner, section, 1 to 1,000, initially 10 | New list | W |
 | Leave a shared section **[3]** | Member, section | Removed from this file only. The app must tell the owner | W |
 | Clean up | File | Deleted block count, sections that wait | |
-| Remove device | Device public key | New keys, sections waiting for a manager or owner | W |
+| Remove device | Device public key, factors | New keys, sections to renew | W |
+| Renew | Section | New section keys | W |
+| Make a device file | Inviting record and device key, or code. Accepted saves | New file, points | P, did not open |
 | Give changes | Starting and accepted points | Signed chain and locked blocks | P, out of date |
-| Take changes | Records, blocks, points | Accepted points, revised drafts, clashes | W, P, clash, I, more owners must sign |
+| Take changes | Records, blocks, points | Accepted points, revised and refused drafts, clashes, items gone | W, P, clash, I, more owners must sign |
+| Settle a refused draft | Section, edits to keep | New versions, draft forgotten | W |
 | Compare with last seen save | Point | Match or extension | P |
 | Back up | New destination, unlock material | Verified portable file | did not open, maybe saved |
 | Mend | Opened backup | Count of damaged blocks replaced by good copies | |
@@ -78,7 +81,9 @@ With shared sections, it changes each section that the identity owns or manages.
 
 **Recovery code.** A new code waits in memory until the person types it. The command tries it against the new box. If it fails, nothing is written. An old code still works. Give and take changes never accept or return a code.
 
-**[Stage 2]** The newest identity record and its boxes accompany every exchange between devices of one identity. Before a device replaces its old box, it locks its drafts with the new keys. [Home's accepted saves](../FORMAT.md#ordering-service) decide which identity record counts. A device that syncs changes keys only when the service accepts the change.
+**[Stage 2]** [Home's accepted saves](../FORMAT.md#ordering-service) decide which identity record counts. The keyring keeps the earlier keys, so drafts still open. A draft is joined when its section has new keys.
+
+A device that syncs prepares a change of keys or access in memory. It writes the change only after the service accepts it. Then it takes every section together, because later nobody can tell an earlier save from a forged one. Invite the first computer too. Otherwise, after another device changes the keys, only the code opens them there.
 
 ## Changes
 
@@ -86,19 +91,17 @@ With shared sections, it changes each section that the identity owns or manages.
 
 Move item creates a new item ID and new object keys. One transaction saves the destination and deletes the source. Source history keeps the old value. **[Stage 2]** With a service, delete the source only after the destination save is accepted.
 
-**Offline edits.** Verify each signature on its original list. Require the same signer and continuous editing rights through the current list. Then [join the draft](../FORMAT.md#joining-a-draft). Both values of a clash stay until someone chooses. The other one stays for one more change.
+**Offline edits.** [Join the draft](../FORMAT.md#joining-a-draft). Both values of a clash stay until someone chooses. The other one stays for one more change.
 
-**Refused and undone work.** Keep refused drafts on the device. An editor can save values from them, or from undone saves, as its own edits.
+**Refused and undone work.** Keep a refused draft on the device. It is the only draft of its section, so settle it before new edits. An editor can save values from it, or from undone saves, as its own edits.
 
 **Erasing a secret.** A deletion keeps earlier values up to the history limit. To erase the last one, save more deletions until they fill the limit, then check and clean up.
 
 Give changes never includes drafts, keys or a factor box outside its device delivery.
 
-**[Stage 2]** An [ordering service](../FORMAT.md#ordering-service) accepts one successor of each save and opens nothing.
-
 ## Access
 
-Use [one exchange](../FORMAT.md#invitations) for members and devices. Keep the secret separate from the package. Save receipt and grant together. An owner invitation also needs the owner votes.
+Use [one exchange](../FORMAT.md#invitations) for members and devices. Keep the secret separate from the package. An owner invitation also needs the owner votes.
 
 A list names [identity records](../FORMAT.md#identity-keys), which prove who holds the keys. Take the record from the service, which [knows the accepted one](../FORMAT.md#ordering-service).
 
@@ -118,7 +121,7 @@ The accepted first-section save decides which owner record counts. A dishonest s
 
 ## Owner checks
 
-**One check covers everything before it, and itself.** An owner opens its copy and each save since the last check. It sees and confirms each loss, so cleanup continues. Only an older value that does not open still holds it back, until someone repairs it, the owner gives it up or it leaves the history. In an ordinary section any one owner is enough. In the first section each owner confirms its own copies. A check says nothing about a member's copy. 
+**One check covers everything before it, and itself.** An owner opens its copy and each save since the last check. It sees and confirms each loss, so cleanup continues. Only an older value that does not open still holds it back, until someone repairs it, the owner gives it up or it leaves the history. In an ordinary section any one owner is enough. A check says nothing about a member's copy. 
 
 **Going back.** The source is any kept save that the owner can open. Copy it into a new save with new section keys and version IDs. Keep today's members, except those removed, and today's bookmarks. An edit made on an undone save then appears as a clash. The next check lists each undone save with its signer and changed items.
 
@@ -132,10 +135,10 @@ Use DELETE journaling, EXTRA synchronization, secure deletion and full filesyste
 
 A backup is a new file with the factor box. Reopen it. Cleanup keeps the [keep set](../FORMAT.md#owner-check).
 
-**Restore** makes a separate file, which opens with the password or code of its time. First show what is older than the remembered value. Two continued copies cannot be joined.
+**Restore** makes a separate file, which opens with the password or code of its time. First show what is older than the remembered value.
 
 ## Limits
 
-Platform key erasure, conversion, physical cleanup, real hardware keys and power loss remain unverified. An older copy of a file opens with its older password or code. A false value with good signatures can pass. A thief with the current keys can change them before the owner does. Then only an older copy still opens for the owner. A service sees identity IDs, roles, public keys, sizes, times and which blocks are new or dropped. It can show two devices different saves, until they compare points. With a thief's help, it can give a false identity record. Signatures do not resist a quantum computer, but [a later method](../FORMAT.md#a-later-signature-method) can follow. An editor can pause a section with one bad save until an owner goes back. Someone who can change the file can add a longer record, which gives needs newer app. On first use, nothing shows whether an old key changed a section that is not renewed. A manager can give a member a false copy, as it can also remove that member. The member sees who signed it, and any manager or owner repairs it. People in a section see each other's past keys and number of devices. If no owner's copy of the organization's keys opens in any file or backup, no section can be renewed.
+Platform key erasure, conversion, physical cleanup, real hardware keys and power loss remain unverified. A false value with good signatures can pass. A thief with the current keys can change them before the owner does. A service sees identity IDs, roles, public keys, sizes, times and which blocks are new or dropped. It can show two devices different saves, until they compare points. With a thief's help, it can give a false identity record. Signatures do not resist a quantum computer, but [a later method](../FORMAT.md#a-later-signature-method) can follow. An editor can pause a section with one bad save until an owner goes back. Someone who can change the file can add a longer record, which gives needs newer app. On first use, nothing shows whether an old key changed a section that is not renewed. A manager can give a member a false copy. The member sees who signed it, and any manager or owner repairs it. People in a section see each other's past keys and number of devices. If no owner's copy of the organization's keys opens in any file or backup, no section can be renewed.
 
 Run `python3 -B model/run.py` with SQLite 3.37+ and libsodium 1.0.22. Each paired test removes one protection and shows the harm.

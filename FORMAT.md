@@ -102,7 +102,7 @@ R       = wrap(X-WingPublic(codeOpen),"recovery",P,pad(C(keyring)))
 delivery = wrap(devicePublic,"device",P,U)      [2]
 ```
 
-An absent factor is null. At least one is present and none is empty. The engine itself makes the UTF-8 NFC form of a password, because systems type the same letter differently. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32. Another method needs a new first number in the header.
+An absent factor is null. At least one is present and none is empty. The engine itself makes the UTF-8 NFC form of a password. File bytes are the whole file. Hardware bytes are the 20-byte answer of HMAC-SHA1 challenge-response to 64 bytes: the challenge, then 32 bytes of value 32. Another method needs a new first number in the header.
 
 Each salt and challenge is random, also without hardware. A new box can keep the challenge. Passes are 3–16. Memory is 65,536–1,048,576 KiB. The header is at most 1,024 bytes and `U` 65,536. The locks in `U` and `R` have at least 72 bytes: mark, nonce and tag.
 
@@ -276,15 +276,15 @@ The signer opens its own copies, for an organization also the key copy. It opens
 - for each section, all blocks that a save from the retention point through the head reaches, with its locked copies. **[3]** A holder starts at the first of these saves whose list names it. Several keyrings keep what any of them needs;
 - **[2]** for each draft, all blocks from the save on which it started.
 
-**Each section apart.** If damage, newer content or a missing or refused head hides what a section needs, nobody can tell which blocks these are. Damage in an older kept value does this too, because it can hide a file. A check that confirms this loss does not release cleanup. While a section waits, cleanup deletes only blocks that open as content of an earlier save of another section. Addresses that are only named and locked copies do not count.
+**Each section apart.** If damage, newer content or a missing or refused head hides what a section needs, nobody can tell which blocks these are. Damage in an older kept value does this too. A check that confirms this loss does not release cleanup. While a section waits, cleanup deletes only blocks that open as content of an earlier save of another section. Addresses that are only named and locked copies do not count.
 
 ### Give up
 
 An owner can drop a part that never opens, after confirming [this loss](docs/ARCHITECTURE.md#owner-checks).
 
-**Part of a section.** This is a return whose source is the predecessor, which need not open. Follow the bases from the predecessor through the kept saves. Each item takes its content from the first that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. A save that a return undid gives only bookmarks. An item that an undamaged part of a later list does not have stays out. Unnamed items, damaged history pages and earlier versions that do not open are listed and left out, so cleanup can continue. If no kept save of home or a first section opens, its next save is empty.
+**Part of a section.** This is a return whose source is the predecessor, which need not open. Follow the bases from the predecessor through the kept saves. Each item takes its content from the first that opens it, or else from the newest earlier version that opens. Otherwise it becomes a deletion. A save that a return undid gives only bookmarks. An item that an undamaged part of a later list does not have stays out. Unnamed items, damaged history pages and earlier versions that do not open are listed and left out. If no kept save of home or a first section opens, its next save is empty.
 
-**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. It can also leave a shared section that opens. The member stays listed, so the app must tell the owner. **[2]** If another device still has the section, its next save writes the bookmark again.
+**A whole section.** Use this if the section is refused or none of its kept saves opens. One transaction deletes its bookmark and its `head` rows. This deletion is the signed proof, so a remembered point of that section is not missing. Going back in home keeps it. Home and a first section cannot be given up as a whole. **[3]** A member does this only in its own file. It can also leave a shared section that opens. The member stays listed. **[2]** If another device still has the section, its next save writes the bookmark again.
 
 ## Comparison with the save before
 
@@ -323,7 +323,7 @@ A save comes with block lists. Each part is a seal with label `blocks` by the si
 
 Parts count from 1. `added` names every block that this save needs and its predecessor did not, with signed records and receipts. In a first section these include the key copies. `dropped` names only blocks needed so far. No address is in both. The parts give first all of `added`, then `dropped`, each in increasing order. Each part except the last has 60,000 addresses.
 
-- It accepts a save only with every part and needed block.
+- It accepts a save only with every part and needed block. A section can start with a later save. Then the lists also name its whole chain and all that its kept saves need.
 - Only a check can drop blocks: those outside its keep set. It never drops a signed record or receipt.
 - A new identity record replaces the boxes and deliveries of the one before.
 - **The service counts needs for each section and identity.** It deletes a block only when none needs it.
@@ -336,7 +336,7 @@ The first identity record and its boxes go with the first save of home, votes wi
 
 **[3]** A new or changed row names the identity record that counts now: the one that the accepted home save names, or the first one sent with home. Without an accepted home, only a first record can be named. A row is changed if its identity record, role or history flag differs from the preceding list. A new locked copy alone is not a change. An unchanged row can name an earlier record.
 
-**Key or access change.** Change the file only after acceptance. For a key change, send home first.
+**Key or access change.** Change the file only after acceptance. For a key change, send home first. Then take every section together.
 
 ## List tree
 
@@ -474,4 +474,4 @@ A wrong count in an edge damages the node that it points to. Damage to a list no
 
 ## Examples
 
-[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. [One script](model/make_examples.py) makes the files, [another](model/open_examples.py) opens them.
+[`model/examples`](model/examples) has six vaults and thirteen damaged copies. [`expected.json`](model/examples/expected.json) gives inputs and results. Scripts [make](model/make_examples.py) and [open](model/open_examples.py) them.

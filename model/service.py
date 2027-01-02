@@ -24,7 +24,9 @@ class Service:
 
         def get(address):
             return new.get(address) or self.blocks.get(address)
-        head = R.advance(get, vault, sid, digest, live)
+        # A section can start here with a later save. Its whole signed chain comes with it.
+        head = (R.advance(get, vault, sid, digest, live) if live else
+                R.trace(get, vault, sid, digest, R.FIRST))
         self.one_order(vault, head, live, get)
         author = R.signed(get, digest, b"save", 7)[1]
         added, dropped = self.read_lists(sid, digest, author, lists)

@@ -315,6 +315,30 @@ def broken_save_arrives():
     print("PASS a device took a broken save and went back from it")
 
 
+def late_start():
+    """A vault that was used and cleaned before it had a service starts with its newest save."""
+    b, ring, vault = new_vault()
+    head, iid = change(b, vault, vault, ring), rnd(16)
+    for n in range(12):
+        head = one(b, head, ring, iid, b"%d" % n)
+    head = one(b, checkpoint(b, head, ring), ring, iid, b"newest")
+    kept = R.reachable(b.blocks.get, head, ring, R.keep_from(head)) | R.records(b.blocks.get, head)
+    blocks = {a: b.blocks.get(a) for a in kept}  # The cleanup removed everything else.
+
+    def start(added):
+        service = Service()
+        lists = W.block_lists(head.sid, head.digest, signing(ring), added)
+        return service, service.send(vault, head.sid, head.digest, blocks, lists)
+    service, answer = start(kept)
+    assert answer == "accepted" and not R.follow(service.blocks.get, head, ring)[1]
+    assert values(service.blocks.get, head, ring, iid) == [b"newest"]
+    refuses("block list not complete", start, kept - {R.older(blocks.get, head, 1).digest})
+    device = Device(service, vault, head, ring, {})
+    device.edit(iid, b"goes on")
+    assert device.send() == "accepted"
+    print("PASS a vault with a cleaned past starts with its newest save")
+
+
 def rival_identity():
     """A stolen key signs a second successor of the identity record. Order decides."""
     b, ring, vault = new_vault()
@@ -461,5 +485,6 @@ def run():
     many_offline_edits()
     far_behind()
     broken_save_arrives()
+    late_start()
     rival_identity()
     separate_moves()
