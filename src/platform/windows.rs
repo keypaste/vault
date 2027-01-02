@@ -8,7 +8,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK,
+    GetFileInformationByHandle, GetFileType,
 };
 
 pub fn folder(path: &Path) -> io::Result<PathBuf> {
@@ -60,7 +61,8 @@ pub fn new_file() -> OpenOptions {
 pub fn single_file(path: &Path) -> Result<()> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        // Without backup semantics Windows cannot open a folder, so it would look like a storage failure.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .map_err(|error| failure(&error))?;
     let handle = file.as_raw_handle();
