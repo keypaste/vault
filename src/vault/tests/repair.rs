@@ -264,7 +264,7 @@ fn giving_up_parts_keeps_everything_that_a_kept_save_opens() {
     let edits = (0..90).map(|_| Edit::add(login("first"))).collect();
     let all: Vec<_> = mine.vault.save(&mine.home, edits).unwrap().value;
     let all: Vec<_> = all.into_iter().map(|one| one.0).collect();
-    for item in &all[..4] {
+    for item in &all[..8] {
         mine.vault.set(&mine.home, *item, "second").unwrap();
     }
     mine.vault.check(id).unwrap();
@@ -275,7 +275,7 @@ fn giving_up_parts_keeps_everything_that_a_kept_save_opens() {
         .iter()
         .filter(|item| leaf_of(&mine.vault, **item) == leaf)
         .collect();
-    let other: Vec<_> = all[1..4]
+    let other: Vec<_> = all[1..8]
         .iter()
         .filter(|item| !under.contains(item))
         .collect();
