@@ -14,7 +14,7 @@ fn a_backup_opens_elsewhere_and_restores_beside_the_newer_file() {
 
     // As the own file, an older copy is refused.
     let seen = LastSeen::Known(&known.remember);
-    let own = Vault::unlock(&copy, seen, by(PASSWORD)).err();
+    let own = Vault::unlock(&copy, seen, by(PASSWORD), AcceptedBy::ThisFile).err();
     assert_eq!(own, Some(Error::DoesNotMatchLastSeen));
 
     let elsewhere = Folder::new();
@@ -38,7 +38,9 @@ fn a_backup_opens_elsewhere_and_restores_beside_the_newer_file() {
     let here = elsewhere.path("restored.vault");
     let restored = backup.restore(&here).unwrap();
     let seen = LastSeen::Known(&restored.remember);
-    let mut old = Vault::unlock(&here, seen, by(PASSWORD)).unwrap().value;
+    let mut old = Vault::unlock(&here, seen, by(PASSWORD), AcceptedBy::ThisFile)
+        .unwrap()
+        .value;
     let old_side = old.open(side.id());
     assert_eq!(old.secret(&old_side, item), Ok("old".into()));
     assert_eq!(mine.vault.secret(&side, item), Ok("new".into()));
@@ -71,9 +73,14 @@ fn a_backup_says_what_is_damaged_and_keeps_the_rest() {
     let found = mine.vault.back_up(&copy, by(PASSWORD)).unwrap();
     assert_eq!(found.blocks, [top]);
     assert_eq!(found.sections, [(side.id(), Error::Missing)]);
-    let mut vault = Vault::unlock(&copy, LastSeen::FirstUse, by(PASSWORD))
-        .unwrap()
-        .value;
+    let mut vault = Vault::unlock(
+        &copy,
+        LastSeen::FirstUse,
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap()
+    .value;
     let home = vault.open(mine.home.id());
     assert_eq!(vault.secret(&home, item), Ok("good".into()));
 }
@@ -91,7 +98,7 @@ fn a_member_leaves_a_shared_section_in_this_file_only() {
     let folder = Folder::new();
     let path = example(&folder, "member.vault");
     let unlock = || by("example password é");
-    let opened = Vault::unlock(&path, LastSeen::FirstUse, unlock()).unwrap();
+    let opened = Vault::unlock(&path, LastSeen::FirstUse, unlock(), AcceptedBy::ThisFile).unwrap();
     let (known, mut vault) = (opened.remember, opened.value);
     let sections = vault.sections().unwrap();
     assert!(sections.iter().all(|one| one.state.is_ok()));
@@ -121,9 +128,14 @@ fn a_member_leaves_a_shared_section_in_this_file_only() {
     vault.lock().unwrap();
 
     // The remembered value from before does not call it lost.
-    let mut vault = Vault::unlock(&path, LastSeen::Known(&known), unlock())
-        .unwrap()
-        .value;
+    let mut vault = Vault::unlock(
+        &path,
+        LastSeen::Known(&known),
+        unlock(),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap()
+    .value;
     let now: Vec<_> = vault.sections().unwrap();
     assert!(
         now.iter()
@@ -144,7 +156,7 @@ fn every_command_works_on_a_vault_of_the_model() {
     let folder = Folder::new();
     let path = example(&folder, "many-items.vault");
     let password = by("example password é");
-    let mut vault = Vault::unlock(&path, LastSeen::FirstUse, password)
+    let mut vault = Vault::unlock(&path, LastSeen::FirstUse, password, AcceptedBy::ThisFile)
         .unwrap()
         .value;
     let home = vault.open(vault.home());
@@ -196,9 +208,16 @@ fn a_backup_gives_damaged_blocks_back() {
     let mut mine = made();
     let id = mine.home.id();
     let item = mine.vault.add(&mine.home, "good");
+    let aged = mine.vault.add(&mine.home, "erased later");
+    let unused = mine.vault.blocks_of(id, aged, None)[1];
     let copy = mine.folder.path("backup.vault");
     mine.vault.back_up(&copy, by(PASSWORD)).unwrap();
     let later = mine.vault.add(&mine.home, "later");
+    for at in 0..11 {
+        mine.vault.set(&mine.home, aged, &at.to_string()).unwrap();
+    }
+    mine.vault.check(id).unwrap();
+    mine.vault.clean_up().unwrap();
     let damaged = [
         mine.vault.blocks_of(id, item, None)[1],
         mine.vault.blocks_of(id, later, None)[1],
@@ -209,8 +228,9 @@ fn a_backup_gives_damaged_blocks_back() {
     }
     mine.vault.store.spoil(lost, None);
     let backup = Backup::open(&copy, by(PASSWORD)).unwrap();
-    assert_eq!(mine.vault.mend(&backup), Ok(1));
-    // Cleanup can have removed a block on purpose, so one that is not there stays away.
-    assert!(mine.vault.has(damaged[0]) && !mine.vault.has(damaged[1]) && !mine.vault.has(lost));
+    assert_eq!(mine.vault.mend(&backup), Ok(2));
+    assert!(mine.vault.has(damaged[0]) && !mine.vault.has(damaged[1]) && mine.vault.has(lost));
+    // Cleanup removed this one on purpose.
+    assert!(!mine.vault.has(unused));
     assert_eq!(mine.vault.mend(&backup), Ok(0));
 }

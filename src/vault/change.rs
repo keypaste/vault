@@ -271,22 +271,29 @@ impl<'a> Change<'a> {
         open.may_change()?;
         let head = open.line.head()?;
         let contents = self.contents(head)?;
-        let (mut rows, mut written) = (NewRows::default(), Vec::new());
-        for change in changes {
-            let (row, past) = self.replaced(&contents, change)?;
-            written.extend(
-                row.versions
-                    .iter()
-                    .map(|version| (row.item, version.clone())),
-            );
-            rows.current.push(row);
-            rows.past.extend(past);
-        }
+        let (rows, written) = self.new_rows(&contents, changes)?;
         self.save_rows(&open, &contents, rows, &written)?;
         Ok(written
             .into_iter()
             .map(|(item, version)| (item, version.id))
             .collect())
+    }
+
+    /// Makes the rows of these changes. It also gives each version that they write.
+    pub fn new_rows(
+        &self,
+        contents: &Contents<'_>,
+        changes: Vec<ItemChange<'_>>,
+    ) -> Result<(NewRows, Vec<(Id, Version)>)> {
+        let (mut rows, mut written) = (NewRows::default(), Vec::new());
+        for change in changes {
+            let (row, past) = self.replaced(contents, change)?;
+            let versions = row.versions.iter();
+            written.extend(versions.map(|version| (row.item, version.clone())));
+            rows.current.push(row);
+            rows.past.extend(past);
+        }
+        Ok((rows, written))
     }
 
     /// Signs a save with these rows in the present lists.

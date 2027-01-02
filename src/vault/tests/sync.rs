@@ -227,7 +227,7 @@ fn a_draft_survives_a_lock_and_joins_with_its_file() {
     let (path, known) = (b.file.path("b.vault"), b.vault.remembered());
     b.vault.lock().unwrap();
     let unlock = Unlock::Device(&b.key, factors(PASSWORD));
-    let mut vault = Vault::unlock(&path, LastSeen::Known(&known), unlock)
+    let mut vault = Vault::unlock(&path, LastSeen::Known(&known), unlock, AcceptedBy::ThisFile)
         .unwrap()
         .value;
     let home = vault.open(vault.home());
@@ -420,7 +420,7 @@ fn keys_change_only_after_acceptance_and_another_device_follows() {
     drop(lost);
     let (path, known) = (a.file.path("a.vault"), a.vault.remembered());
     let old = Unlock::Device(&a.key, factors(PASSWORD));
-    assert!(Vault::unlock(&path, LastSeen::Known(&known), old).is_ok());
+    assert!(Vault::unlock(&path, LastSeen::Known(&known), old, AcceptedBy::ThisFile).is_ok());
 
     // An edit made between the two steps is joined with the new keys.
     let pending = change(&mut a.vault, &service, "next").unwrap();
@@ -477,7 +477,7 @@ fn a_lost_reply_to_a_key_change_ends_with_the_new_password() {
     let (path, known) = (a.file.path("a.vault"), a.vault.remembered());
     a.vault.lock().unwrap();
     let unlock = Unlock::Device(&a.key, factors("next"));
-    assert!(Vault::unlock(&path, LastSeen::Known(&known), unlock).is_ok());
+    assert!(Vault::unlock(&path, LastSeen::Known(&known), unlock, AcceptedBy::ThisFile).is_ok());
 }
 
 #[test]
@@ -636,7 +636,7 @@ fn a_refused_draft_stays_readable_until_the_person_settles_it() {
     let edits = vec![Edit::add(kept), Edit::replace(item, chosen, login("B"))];
     let (path, known) = (b.file.path("b.vault"), b.vault.remembered());
     let unlock = Unlock::Device(&b.key, factors(PASSWORD));
-    let other = Vault::unlock(&path, LastSeen::Known(&known), unlock);
+    let other = Vault::unlock(&path, LastSeen::Known(&known), unlock, AcceptedBy::ThisFile);
     let mut other = other.unwrap().value;
     other.open(home);
     b.vault.settle_refused(home, edits).unwrap();
@@ -673,7 +673,10 @@ fn a_vault_with_a_long_past_starts_with_the_service() {
 }
 
 /// What a dishonest service offers: these heads, with the blocks of two states.
-fn offer<'a>(heads: &'a ServiceHeads, block: &'a dyn Fn(Hash) -> Result<Vec<u8>>) -> Changes<'a> {
+pub fn offer<'a>(
+    heads: &'a ServiceHeads,
+    block: &'a dyn Fn(Hash) -> Result<Vec<u8>>,
+) -> Changes<'a> {
     Changes { heads, block }
 }
 
@@ -801,7 +804,12 @@ fn a_thief_who_starts_with_the_service_first_does_not_replace_newer_keys() {
     mine.vault.spoil(top);
     let waiting = mine.vault.change_keys(&lock("next"), None).unwrap().value;
     assert_eq!(waiting, [mine.home.id()]);
-    let unlock = Vault::unlock(&copy, LastSeen::FirstUse, by(PASSWORD));
+    let unlock = Vault::unlock(
+        &copy,
+        LastSeen::FirstUse,
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    );
     let mut thief = unlock.unwrap().value;
     thief.change_keys(&lock("thief"), None).unwrap();
     thief.use_service();
@@ -860,7 +868,7 @@ fn another_process_cannot_build_on_an_older_draft() {
     let (_, mut a, _) = pair();
     let (path, known) = (a.file.path("a.vault"), a.vault.remembered());
     let unlock = Unlock::Device(&a.key, factors(PASSWORD));
-    let mut other = Vault::unlock(&path, LastSeen::Known(&known), unlock)
+    let mut other = Vault::unlock(&path, LastSeen::Known(&known), unlock, AcceptedBy::ThisFile)
         .unwrap()
         .value;
     let home = other.open(other.home());

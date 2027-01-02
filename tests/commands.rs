@@ -15,8 +15,8 @@ use vault::item::{Item, ItemKind};
 use vault::record::RecoveryCode;
 use vault::store::Store;
 use vault::vault::{
-    Backup, Changes, Edit, LastSeen, ListedSection, NewLock, NewVault, Section, ServiceHeads,
-    Unlock, Vault,
+    AcceptedBy, Backup, Changes, Edit, LastSeen, ListedSection, NewLock, NewVault, Section,
+    ServiceHeads, Unlock, Vault,
 };
 use vault::wire::{Factors, UnlockBox};
 
@@ -38,7 +38,9 @@ fn lock(password: &str) -> NewLock<'_> {
 /// The code opens without the slow function of a password.
 fn unlock(file: &Path, code: &str) -> Vault {
     let code = Unlock::Code(RecoveryCode::parse(code).unwrap());
-    Vault::unlock(file, LastSeen::FirstUse, code).unwrap().value
+    Vault::unlock(file, LastSeen::FirstUse, code, AcceptedBy::ThisFile)
+        .unwrap()
+        .value
 }
 
 fn note(text: &str) -> Item {
@@ -376,7 +378,7 @@ fn a_killed_first_vault_opens_with_its_code_or_is_no_vault() {
     let (mut step, mut finished) = (0, 0);
     while kill_at(step, "create with a", &file) {
         let unlock = Unlock::Factors(lock(PASSWORD).factors);
-        let found = Vault::unlock(&file, LastSeen::FirstUse, unlock);
+        let found = Vault::unlock(&file, LastSeen::FirstUse, unlock, AcceptedBy::ThisFile);
         if let Ok(mut done) = found {
             assert!(done.value.sections().unwrap()[0].state.is_ok());
             let _ = open_home(&mut done.value);

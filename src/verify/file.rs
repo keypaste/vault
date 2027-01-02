@@ -139,6 +139,8 @@ pub struct Session {
     pub(crate) owners: BTreeMap<VaultId, Hash>,
     pub(crate) points: BTreeMap<SectionId, SectionPoint>,
     pub(crate) bookmarks: Bookmarks,
+    /// Sections with every block that their kept saves need, as far as this unlock has seen.
+    pub(crate) whole: BTreeSet<SectionId>,
 }
 
 impl Session {
@@ -150,6 +152,7 @@ impl Session {
             owners: BTreeMap::from([(record.home.vault, owner)]),
             points: BTreeMap::new(),
             bookmarks: Bookmarks::default(),
+            whole: BTreeSet::new(),
             identity: Arc::new(Signed {
                 signer: record.signing,
                 body: record,
@@ -284,6 +287,7 @@ impl<'a> OpenFile<'a> {
                 owners,
                 points,
                 bookmarks: Bookmarks::default(),
+                whole: BTreeSet::new(),
             }),
         );
         let home = file.home();
@@ -429,6 +433,7 @@ impl<'a> OpenFile<'a> {
             warnings.push(Warning::NotRenewed);
         }
         if is_home {
+            self.reader.check_home_keys(&line)?;
             return Ok((line, warnings));
         }
         let bookmarks = self.bookmarks.by_section.get(&section);

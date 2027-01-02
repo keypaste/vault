@@ -108,7 +108,12 @@ fn a_return_keeps_bookmarks_and_lists_what_it_undoes() {
     assert_eq!(mine.vault.secret(&home, later), Err(Error::Missing));
     // The bookmark still counts after the next unlock.
     let known = mine.vault.remembered();
-    let vault = Vault::unlock(&mine.path, LastSeen::Known(&known), by(PASSWORD));
+    let vault = Vault::unlock(
+        &mine.path,
+        LastSeen::Known(&known),
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    );
     assert_eq!(vault.unwrap().value.warnings(side), Vec::new());
 }
 
@@ -232,7 +237,7 @@ fn a_section_that_never_opens_is_given_up_with_a_signed_deletion() {
 
     let sections = |known: &Remembered| -> Vec<_> {
         let seen = LastSeen::Known(known);
-        let vault = Vault::unlock(&mine.path, seen, by(PASSWORD)).unwrap();
+        let vault = Vault::unlock(&mine.path, seen, by(PASSWORD), AcceptedBy::ThisFile).unwrap();
         let all = vault.value.sections().unwrap().into_iter();
         all.map(|one| (one.section, one.state.is_ok())).collect()
     };
@@ -326,7 +331,12 @@ fn a_home_that_never_opens_starts_empty_and_finds_its_sections_again() {
     mine.vault.clean_up().unwrap();
     let top = mine.vault.head_of(id).save.current_top;
     mine.vault.spoil(top);
-    let vault = Vault::unlock(&mine.path, LastSeen::FirstUse, by(PASSWORD));
+    let vault = Vault::unlock(
+        &mine.path,
+        LastSeen::FirstUse,
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    );
     let mut vault = vault.unwrap().value;
     let done = vault.change_keys(&lock("next"), None).unwrap();
     assert_eq!(done.value, [id]);
@@ -341,7 +351,12 @@ fn a_home_that_never_opens_starts_empty_and_finds_its_sections_again() {
     vault.check(id).unwrap();
     assert!(vault.clean_up().unwrap().waiting.is_empty());
     let known = vault.remembered();
-    let found = Vault::unlock(&mine.path, LastSeen::Known(&known), by("next"));
+    let found = Vault::unlock(
+        &mine.path,
+        LastSeen::Known(&known),
+        by("next"),
+        AcceptedBy::ThisFile,
+    );
     assert_eq!(found.unwrap().value.warnings(side.id()), Vec::new());
 }
 

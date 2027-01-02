@@ -4,7 +4,7 @@ use crate::record::{RecoveryCode, open};
 use crate::verify::accepts_kit_proof;
 
 fn unlocked(path: &Path, unlock: Unlock<'_>) -> Result<Vault> {
-    Vault::unlock(path, LastSeen::FirstUse, unlock).map(|done| done.value)
+    Vault::unlock(path, LastSeen::FirstUse, unlock, AcceptedBy::ThisFile).map(|done| done.value)
 }
 
 fn with_code(code: &str) -> Unlock<'_> {
@@ -163,7 +163,7 @@ fn a_key_change_renews_each_section_and_refuses_the_older_file() {
 
     fs::write(&mine.path, older).unwrap();
     let seen = LastSeen::Known(&known.remember);
-    let refused = Vault::unlock(&mine.path, seen, by(PASSWORD)).err();
+    let refused = Vault::unlock(&mine.path, seen, by(PASSWORD), AcceptedBy::ThisFile).err();
     assert_eq!(refused, Some(Error::DoesNotMatchLastSeen));
     assert!(unlocked(&mine.path, by(PASSWORD)).unwrap().open(side).id() == side);
 }
@@ -231,9 +231,14 @@ fn a_section_that_is_not_done_is_read_only_until_the_owner_goes_back() {
     mine.vault.store.spoil(top, Some(&good));
 
     let known = done.remember;
-    let mut vault = Vault::unlock(&mine.path, LastSeen::Known(&known), by("next"))
-        .unwrap()
-        .value;
+    let mut vault = Vault::unlock(
+        &mine.path,
+        LastSeen::Known(&known),
+        by("next"),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap()
+    .value;
     assert_eq!(vault.warnings(id), [Warning::NotRenewed]);
     let side = vault.open(id);
     assert_eq!(vault.secret(&side, item), Ok("side".into()));
@@ -253,9 +258,14 @@ fn a_section_that_is_not_done_is_read_only_until_the_owner_goes_back() {
     vault.lock().unwrap();
     fs::write(&mine.path, before).unwrap();
 
-    let mut vault = Vault::unlock(&mine.path, LastSeen::Known(&known), by("next"))
-        .unwrap()
-        .value;
+    let mut vault = Vault::unlock(
+        &mine.path,
+        LastSeen::Known(&known),
+        by("next"),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap()
+    .value;
     let newest = vault.kept_saves(id).unwrap().remove(0);
     vault.go_back(&newest).unwrap();
     assert_eq!(vault.warnings(id), Vec::new());
@@ -271,7 +281,9 @@ fn replaced_keys_cannot_use_a_section_that_was_not_done() {
     let item = mine.vault.add(&side, "one");
     let known = mine.vault.remembered();
     let seen = LastSeen::Known(&known);
-    let mut other = Vault::unlock(&mine.path, seen, by(PASSWORD)).unwrap().value;
+    let mut other = Vault::unlock(&mine.path, seen, by(PASSWORD), AcceptedBy::ThisFile)
+        .unwrap()
+        .value;
 
     // This save is newer than what the other process has noted.
     mine.vault.set(&side, item, "two").unwrap();
@@ -289,7 +301,9 @@ fn replaced_keys_cannot_use_a_section_that_was_not_done() {
     assert_eq!(mine.vault.secret(&side, item), Err(Error::OutOfDate));
     assert_eq!(mine.vault.set_any(&side), Err(Error::OutOfDate));
     let seen = LastSeen::Known(&done.remember);
-    let mut vault = Vault::unlock(&mine.path, seen, by("next")).unwrap().value;
+    let mut vault = Vault::unlock(&mine.path, seen, by("next"), AcceptedBy::ThisFile)
+        .unwrap()
+        .value;
     let side = vault.open(side.id());
     assert_eq!(vault.secret(&side, item), Ok("two".into()));
 }
@@ -306,8 +320,15 @@ fn a_first_look_after_a_key_change_notes_each_section_at_its_newest_save() {
     mine.vault.change_keys(&lock("next"), None).unwrap();
     mine.vault.store.spoil(top, Some(&good));
     // Another device of the same file still has the value from before the last save.
-    let unlock =
-        |known: &Remembered| Vault::unlock(&mine.path, LastSeen::Known(known), by("next")).unwrap();
+    let unlock = |known: &Remembered| {
+        Vault::unlock(
+            &mine.path,
+            LastSeen::Known(known),
+            by("next"),
+            AcceptedBy::ThisFile,
+        )
+        .unwrap()
+    };
     let second = unlock(&known).remember;
     assert_eq!(second, mine.vault.remembered());
     assert!(unlock(&second).value.open_section(side.id()).is_ok());

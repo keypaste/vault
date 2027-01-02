@@ -7,7 +7,7 @@ fn a_key_change_repairs_either_way_in() {
     let recovery = mine.vault.session.identity.body.recovery_box;
     mine.vault.spoil(recovery);
     let code = || Unlock::Code(crate::record::RecoveryCode::parse(&mine.code).unwrap());
-    let open = |unlock| Vault::unlock(&mine.path, LastSeen::FirstUse, unlock);
+    let open = |unlock| Vault::unlock(&mine.path, LastSeen::FirstUse, unlock, AcceptedBy::ThisFile);
     let fine = WaysIn {
         factors: Ok(()),
         code: Ok(()),
@@ -42,7 +42,14 @@ fn a_damaged_bookmark_warns_and_the_next_save_writes_it_again() {
     let mark = Id::new(bookmark_id(&side.id())).unwrap();
     let [_, details] = mine.vault.blocks_of(mine.home.id(), mark, None);
     mine.vault.spoil(details);
-    let open = || Vault::unlock(&mine.path, LastSeen::FirstUse, by(PASSWORD));
+    let open = || {
+        Vault::unlock(
+            &mine.path,
+            LastSeen::FirstUse,
+            by(PASSWORD),
+            AcceptedBy::ThisFile,
+        )
+    };
     let mut vault = open().unwrap().value;
     let missing = [Warning::SectionsCanBeMissing];
     let state = |vault: &Vault| vault.sections[&vault.home()].warnings.clone();
@@ -94,7 +101,13 @@ fn a_check_of_the_vault_finds_a_damaged_database() {
     let pages = u32::try_from(bytes.len() / 4_096).unwrap();
     bytes[28..32].copy_from_slice(&pages.to_be_bytes());
     fs::write(&mine.path, bytes).unwrap();
-    let vault = Vault::unlock(&mine.path, LastSeen::FirstUse, by(PASSWORD)).unwrap();
+    let vault = Vault::unlock(
+        &mine.path,
+        LastSeen::FirstUse,
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap();
     let damaged = Some(Error::Damaged(Place::File));
     assert_eq!(vault.value.check_vault(None).err(), damaged);
     vault.value.lock().unwrap();

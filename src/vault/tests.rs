@@ -16,6 +16,7 @@ use std::path::PathBuf;
 mod copies;
 mod damage;
 mod devices;
+mod exchange;
 mod keys;
 mod random;
 mod repair;

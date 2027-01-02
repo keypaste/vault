@@ -7,6 +7,8 @@ use crate::record::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+const KEYS_ALONE: &str = "owner keys without an identity record";
+
 /// A member with the keys of the identity record that the row names.
 #[derive(Clone, Debug)]
 pub struct Member {
@@ -463,6 +465,9 @@ impl Reader<'_> {
         if let Some(address) = receipt.take_if(|_| can_be_home) {
             self.check_home_record(line, &next, address)?;
             next.identity = Some(address);
+        } else if let Some(known) = next.identity {
+            let same_keys = self.identity(known)?.body.party() == next.owner.entity;
+            need(same_keys, KEYS_ALONE)?;
         }
         if let (Some(source), Some(before)) = (next.list.source, before) {
             need(by_entity, "owner restore")?;
@@ -509,6 +514,16 @@ impl Reader<'_> {
         need(here, "identity record of another home")?;
         let same_keys = record.body.party() == next.owner.entity;
         need(same_keys, "identity record with other keys")
+    }
+
+    /// Home names its identity records from the second one on. Until then it has the keys of the
+    /// first owner record. Only a caller who knows that this is home can check that.
+    pub(crate) fn check_home_keys(&self, home: &Line) -> Result<()> {
+        let first = self.owner(home.vault, home.vault)?;
+        let saves = home.saves.iter();
+        let mut unnamed = saves.take_while(|save| save.access.identity.is_none());
+        let same_keys = unnamed.all(|save| save.access.owner.entity == first.entity);
+        need(same_keys, KEYS_ALONE)
     }
 
     fn check_new_member(

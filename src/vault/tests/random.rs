@@ -96,7 +96,7 @@ impl One {
 
 fn unlocked(path: &Path, known: &Remembered, key: &Key, password: &str) -> Vault {
     let unlock = Unlock::Device(key, factors(password));
-    let opened = Vault::unlock(path, LastSeen::Known(known), unlock);
+    let opened = Vault::unlock(path, LastSeen::Known(known), unlock, AcceptedBy::Service);
     opened.unwrap().value
 }
 

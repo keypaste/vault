@@ -25,7 +25,13 @@ fn what_is_saved_is_there_after_the_next_unlock() {
     let known = vault.remembered();
     vault.lock().unwrap();
 
-    let opened = Vault::unlock(&path, LastSeen::Known(&known), by(PASSWORD)).unwrap();
+    let opened = Vault::unlock(
+        &path,
+        LastSeen::Known(&known),
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap();
     assert_eq!(opened.remember, known);
     let mut vault = opened.value;
     let home = vault.open(vault.home());
@@ -70,9 +76,14 @@ fn a_change_that_the_person_has_not_seen_stays() {
     let mut mine = made();
     let item = mine.vault.add(&mine.home, "one");
     let known = mine.vault.remembered();
-    let mut other = Vault::unlock(&mine.path, LastSeen::Known(&known), by(PASSWORD))
-        .unwrap()
-        .value;
+    let mut other = Vault::unlock(
+        &mine.path,
+        LastSeen::Known(&known),
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    )
+    .unwrap()
+    .value;
     let theirs = other.open(other.home());
     other.set(&theirs, item, "theirs").unwrap();
 
@@ -337,7 +348,9 @@ fn two_handles_keep_the_later_point_of_each_section() {
     let older = fs::read(&mine.path).unwrap();
     let known = mine.vault.remembered();
     let seen = LastSeen::Known(&known);
-    let mut other = Vault::unlock(&mine.path, seen, by(PASSWORD)).unwrap().value;
+    let mut other = Vault::unlock(&mine.path, seen, by(PASSWORD), AcceptedBy::ThisFile)
+        .unwrap()
+        .value;
     mine.vault.set(&mine.home, item, "two").unwrap();
     let stored = mine.vault.remembered();
     let late = other.open_section(side.id()).unwrap().remember;
@@ -366,7 +379,12 @@ fn two_handles_keep_the_later_point_of_each_section() {
 
     mine.vault.lock().unwrap();
     fs::write(&mine.path, older).unwrap();
-    let vault = Vault::unlock(&mine.path, LastSeen::Known(&stored), by(PASSWORD));
+    let vault = Vault::unlock(
+        &mine.path,
+        LastSeen::Known(&stored),
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    );
     let state = vault.unwrap().value.sections().unwrap().remove(0).state;
     assert_eq!(state.err(), Some(Error::OlderThanLastSeen));
 }

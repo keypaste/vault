@@ -1,5 +1,6 @@
 //! Copies of a whole file: back up and restore. Neither replaces a file.
-use super::{Done, Vault};
+use super::change::Change;
+use super::{Done, Vault, stored_hash};
 use crate::contract::{Error, Hash, HeadName, Result, SectionId, ensure};
 use crate::platform;
 use crate::record::Keyring;
@@ -42,23 +43,51 @@ impl Vault {
 }
 
 impl Vault {
-    /// Replaces each damaged block with its good copy from a backup, and returns how many. Then
-    /// open the sections again. The address proves that the copy is the same block.
+    /// Takes the good copy of each damaged or missing block from a backup, and returns how many.
+    /// Then open the sections again. The address proves that the copy is the same block.
     pub fn mend(&mut self, backup: &Backup) -> Result<usize> {
-        let mended = self.change(|change| {
-            backup.store.read(|good| {
-                let mut count = 0_usize;
+        backup.store.read(|good| {
+            let block = |address| match good.block(address) {
+                Err(Error::Damaged(_)) => Err(Error::Missing),
+                found => found,
+            };
+            self.exchange(&block, |change| {
                 for address in change.writer.addresses()? {
-                    let is_damaged = matches!(change.writer.block(address), Err(Error::Damaged(_)));
-                    if let Some(block) = is_damaged.then(|| good.block(address).ok()).flatten() {
-                        change.writer.add_block(&block)?;
-                        count = count.saturating_add(1);
+                    match change.reader.source.block(address) {
+                        Ok(_) | Err(Error::Missing | Error::Damaged(_)) => {}
+                        Err(error) => return Err(error),
                     }
                 }
-                Ok(count)
+                change.take_boxes()?;
+                for section in change.section_names()? {
+                    change.mend_section(section)?;
+                }
+                Ok(change.writer.added().len())
             })
-        })?;
-        Ok(mended.value)
+        })
+    }
+}
+
+impl Change<'_> {
+    /// Asks for each block that the kept and the unsent saves of a section need.
+    fn mend_section(&self, section: SectionId) -> Result<()> {
+        let mend = || {
+            let stored = |name| stored_hash(&**self.writer, name);
+            let save = stored(HeadName::Section(section))?.ok_or(Error::Missing)?;
+            let vault = self.reader.vault_of(section)?;
+            let accepted = self.reader.line(vault, section, save)?;
+            self.take_blocks(None, &accepted, accepted.head()?.retention_point())?;
+            if let Some(draft) = stored(HeadName::Draft(section))? {
+                let (unsent, start) = self.reader.unsent(&accepted, draft)?;
+                self.take_blocks(None, &unsent, start)?;
+            }
+            Ok(())
+        };
+        match mend() {
+            Err(error @ (Error::Storage | Error::Busy)) => Err(error),
+            // Nobody can say what a section needs whose signed records do not open.
+            Ok(()) | Err(_) => Ok(()),
+        }
     }
 }
 

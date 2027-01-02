@@ -306,7 +306,7 @@ impl Change<'_> {
         }
     }
 
-    fn write_bookmark(&mut self, section: SectionId) -> Result<()> {
+    pub fn write_bookmark(&mut self, section: SectionId) -> Result<()> {
         let home = self.session.home().section;
         let open = self.seen(section)?;
         let point = open.accepted()?.point();
@@ -320,20 +320,7 @@ impl Change<'_> {
         let before = self.seen(home)?;
         before.may_change()?;
         let contents = self.contents(before.line.head()?)?;
-        let row = contents.row(&item)?;
-        let versions = row.iter().flat_map(|row| &row.versions);
-        let mut known = versions.filter_map(|version| contents.item(&item, version).ok());
-        // What the person added to the bookmark, such as a title, stays.
-        let mut content = match known.next() {
-            Some(known) => known,
-            None => Item::new(ItemKind::Bookmark)?,
-        };
-        content.details.imported = bookmark.values();
-        let change = ItemChange {
-            item,
-            reviewed: None,
-            content: Some(content),
-        };
+        let change = self.bookmark_change(&contents, &bookmark)?;
         self.save_items(home, vec![change])?;
         let bookmarks = &mut self.session.bookmarks;
         bookmarks.by_section.insert(section, vec![bookmark]);
@@ -343,6 +330,29 @@ impl Change<'_> {
             .retain(|warning| *warning != Warning::NotConfirmedByHome);
         self.note(section, Some(open));
         Ok(())
+    }
+
+    /// The change of home that gives a section this bookmark.
+    pub fn bookmark_change(
+        &self,
+        contents: &Contents<'_>,
+        bookmark: &Bookmark,
+    ) -> Result<ItemChange<'static>> {
+        let item = Bookmark::item(&bookmark.section)?;
+        let row = contents.row(&item)?;
+        let versions = row.iter().flat_map(|row| &row.versions);
+        let mut known = versions.filter_map(|version| contents.item(&item, version).ok());
+        // What the person added to the bookmark, such as a title, stays.
+        let mut content = match known.next() {
+            Some(known) => known,
+            None => Item::new(ItemKind::Bookmark)?,
+        };
+        content.details.imported = bookmark.values();
+        Ok(ItemChange {
+            item,
+            reviewed: None,
+            content: Some(content),
+        })
     }
 
     /// Deletes the bookmark and the heads of a section. The deletion is signed, so nobody takes

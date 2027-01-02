@@ -68,6 +68,15 @@ pub struct Vault {
     rehearsal: Option<sync::Rehearsal>,
 }
 
+/// Who chooses the next save of a section. The file does not say this, so the app keeps it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcceptedBy {
+    /// This file alone. In a file that works with a service, see [`Vault::draft_again`].
+    ThisFile,
+    /// The ordering service. Until then, a save is a draft.
+    Service,
+}
+
 /// Why a way into the file is closed, if it is. A key change repairs both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaysIn {
@@ -302,7 +311,14 @@ impl Vault {
     }
 
     /// Opens the file of this device. Home opens with it, and every other section stays closed.
-    pub fn unlock(path: &Path, last_seen: LastSeen<'_>, unlock: Unlock<'_>) -> Result<Done<Self>> {
+    ///
+    /// An identity with devices always works with the service, whatever `accepted_by` says.
+    pub fn unlock(
+        path: &Path,
+        last_seen: LastSeen<'_>,
+        unlock: Unlock<'_>,
+        accepted_by: AcceptedBy,
+    ) -> Result<Done<Self>> {
         let store = Store::open(path)?;
         let (session, home, ways_in, factor_box, syncs) = store.read(|view| {
             let reader = Reader::new(view);
@@ -337,7 +353,8 @@ impl Vault {
                 code: found.recovery_box,
             };
             let has_draft = |name: &HeadName| matches!(name, HeadName::Draft(_));
-            let syncs = !session.identity.body.devices.is_empty()
+            let syncs = accepted_by == AcceptedBy::Service
+                || !session.identity.body.devices.is_empty()
                 || view.head_names()?.iter().any(has_draft);
             let home = home.map(|home| (place.section, home));
             Ok((session, home, ways_in, found.factor_box, syncs))

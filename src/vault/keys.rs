@@ -1,14 +1,16 @@
 //! The ways into a file: the first vault, new factors, a new code and new keys.
 use super::change::{Change, NextList, Order};
-use super::{Done, Open, Vault, WaysIn};
+use super::{AcceptedBy, Done, Open, ServiceHeads, Vault, WaysIn, stored_hash};
 use crate::contract::{Error, Hash, HeadName, IdentityId, Result, SectionId, ensure};
 use crate::crypto::{self, Cost, SecretText};
+use crate::item::Bookmark;
 use crate::record::{
     CodeKeys, Device, Home, IdentityRecord, KeyPair, Keyring, KitProof, OpeningPublic, OwnerRecord,
     RecoveryCode, identity_id, open_recovery_box, seal, seal_recovery_box,
 };
 use crate::store::Store;
-use crate::verify::{LastSeen, Reader, Session, Unlock, Warning};
+use crate::tree::Pointer;
+use crate::verify::{Bookmarks, LastSeen, Reader, Session, Unlock, Warning};
 use crate::wire::{Factors, UnlockBox, seal_unlock_box};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -137,7 +139,8 @@ impl NewVault {
             writer.set_head(HeadName::UnlockBox, None, Some(unlock_box))
         })?;
         store.close()?;
-        Vault::unlock(path, LastSeen::FirstUse, Unlock::Factors(lock.factors))
+        let unlock = Unlock::Factors(lock.factors);
+        Vault::unlock(path, LastSeen::FirstUse, unlock, AcceptedBy::ThisFile)
     }
 }
 
@@ -195,9 +198,13 @@ impl Vault {
             None => (old.code.clone(), seal_recovery_box(&old.code, &ring)?),
         };
         let unlock_box = lock.seal(&ring)?;
+        let service = self.rehearsal.as_ref().map(|one| one.service.clone());
         let waiting = self.change(|change| {
             change.replace_keys(ring, code, &recovery_box, unlock_box, without)?;
-            change.renew_sections()
+            match &service {
+                Some(service) => change.renew_home(service),
+                None => change.renew_sections(),
+            }
         })?;
         self.ways_in = WaysIn {
             factors: Ok(()),
@@ -364,12 +371,7 @@ impl Change<'_> {
     /// Gives every section that opens new keys. It returns the others.
     fn renew_sections(&mut self) -> Result<Vec<SectionId>> {
         let mut waiting = Vec::new();
-        let home = self.session.home().section;
         for section in self.section_names()? {
-            if self.order == Order::Rehearsal && section != home {
-                waiting.push(section);
-                continue;
-            }
             match self.renew(section) {
                 Ok(()) => {}
                 Err(Error::Storage) => return Err(Error::Storage),
@@ -380,6 +382,51 @@ impl Change<'_> {
                 self.note(section, Some(open));
             }
         }
+        Ok(waiting)
+    }
+
+    /// Gives home new keys, and each other section a bookmark at its accepted save. So every
+    /// device can tell this save from a later one under the old keys. It returns those sections.
+    fn renew_home(&mut self, service: &ServiceHeads) -> Result<Vec<SectionId>> {
+        let home = self.session.home();
+        let open = self.seen(home.section)?;
+        open.fault.map_or(Ok(()), Err)?;
+        ensure(
+            !open.has(Warning::NeedsNewerApp),
+            Error::NeedsNewerApp,
+            "newer save",
+        )?;
+        let contents = self.contents(open.line.head()?)?;
+        // What an unsent save of home says is not there yet.
+        self.session.bookmarks = Bookmarks::of(&contents);
+        let mut changes = Vec::new();
+        for (section, newest) in service.iter().filter(|(one, _)| **one != home.section) {
+            let stored = stored_hash(&**self.writer, HeadName::Section(*section))?;
+            if stored.is_none() && self.file().is_given_up(section) {
+                continue;
+            }
+            ensure(
+                stored == Some(*newest),
+                Error::OutOfDate,
+                "take this section first",
+            )?;
+            let bookmark = Bookmark {
+                vault: self.reader.vault_of(*section)?,
+                section: *section,
+                revision: self.reader.save_chain(*newest)?.len() as u64,
+                save: *newest,
+            };
+            let known = self.session.bookmarks.by_section.get(section);
+            if known.is_none_or(|known| *known != [bookmark]) {
+                changes.push(self.bookmark_change(&contents, &bookmark)?);
+            }
+        }
+        let (rows, written) = self.new_rows(&contents, changes)?;
+        let open_node = |kind, pointer: &Pointer| contents.object(kind, pointer);
+        let roots = self.lists(&home.section, &contents.roots(), rows, &open_node)?;
+        self.new_list(&open, &roots, NextList::default(), &written)?;
+        let mut waiting = self.section_names()?;
+        waiting.retain(|section| *section != home.section);
         Ok(waiting)
     }
 

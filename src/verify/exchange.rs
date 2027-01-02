@@ -1,6 +1,6 @@
 //! What goes between devices: the blocks of each save, and unsent saves beside accepted ones.
 use super::{Access, Contents, Head, Line, Reader};
-use crate::contract::{Error, Hash, IdentityId, Result, ensure, need};
+use crate::contract::{Error, Hash, IdentityId, Place, Result, ensure, need};
 use crate::item::History;
 use crate::record::{Keyring, Role, SigningPublic};
 use crate::tree::{CurrentRow, HistoryRow, Pointer, Version, changes};
@@ -140,7 +140,11 @@ impl Reader<'_> {
         };
         let open_new = |kind, pointer: &Pointer| {
             new_nodes.borrow_mut().insert(pointer.address);
-            new.object(kind, pointer)
+            let object = new.object(kind, pointer);
+            object.map_err(|error| match error {
+                Error::Missing => Error::Damaged(Place::Block(pointer.address)),
+                other => other,
+            })
         };
         let (old_roots, new_roots) = (
             old.as_ref().map(Contents::roots).unwrap_or_default(),

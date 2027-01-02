@@ -25,7 +25,7 @@ The state is **not checked by owner** until a check covers the save. In an organ
 | Command | Necessary input | Result | Other errors |
 |---|---|---|---|
 | Create | Factors, cost, storage, then the typed code | Recovery code, then vault and home | did not open, maybe saved |
-| Unlock | File, factors and optional device key, or recovery code, points | Challenge on request, or handle, points | P, did not open |
+| Unlock | File, factors and optional device key, or recovery code, points, file or service order | Challenge on request, or handle, points | P, did not open |
 | Open section | Section ID, full unlock for owner keys | Section handle, point | did not open |
 | Lock | Handle | Keys cleared | |
 | List sections | Vault handle | Expected IDs, points, check states | P |
@@ -56,10 +56,11 @@ The state is **not checked by owner** until a check covers the save. In an organ
 | Make a device file | Inviting record and device key, or code. Accepted saves | New file, points | P, did not open |
 | Give changes | Starting and accepted points | Signed chain and locked blocks | P, out of date |
 | Take changes | Records, blocks, points | Accepted points, revised and refused drafts, clashes, items gone | W, P, clash, I, more owners must sign |
+| Make a draft again | Accepted saves, the person's consent | Sections, earlier points | P |
 | Settle a refused draft | Section, edits to keep | New versions, draft forgotten | W |
 | Compare with last seen save | Point | Match or extension | P |
 | Back up | New destination, unlock material | Verified portable file | did not open, maybe saved |
-| Mend | Opened backup | Count of damaged blocks replaced by good copies | |
+| Mend | Opened backup | Count of damaged or missing blocks replaced | |
 | Restore | Backup, new destination, its factors or code, points | Separate file, older sections | did not open |
 | Check vault | Sections | Failing places, also of the database | |
 
@@ -83,13 +84,13 @@ With shared sections, it changes each section that the identity owns or manages.
 
 **[Stage 2]** [Home's accepted saves](../FORMAT.md#ordering-service) decide which identity record counts. The keyring keeps the earlier keys, so drafts still open. A draft is joined when its section has new keys.
 
-A device that syncs prepares a change of keys or access in memory. It writes the change only after the service accepts it. Then it takes every section together, because later nobody can tell an earlier save from a forged one. Invite the first computer too. Otherwise, after another device changes the keys, only the code opens them there.
+A device that syncs prepares a change of keys or access in memory, and writes it only after the service accepts it. The home save of a key change [names the last save](../FORMAT.md#ordering-service) of each section under the old keys. The file does not say that it syncs: the app keeps this. Invite the first computer. Otherwise, after another device changes the keys, only the code opens them there.
 
 ## Changes
 
 **Nothing disappears unseen.** Each holder [compares a save with the one before it](../FORMAT.md#comparison-with-the-save-before), also on opening.
 
-Move item creates a new item ID and new object keys. One transaction saves the destination and deletes the source. Source history keeps the old value. **[Stage 2]** With a service, delete the source only after the destination save is accepted.
+Move item creates a new item ID and new object keys. One transaction saves the destination and deletes the source. **[Stage 2]** With a service, delete the source only after the destination save is accepted.
 
 **Offline edits.** [Join the draft](../FORMAT.md#joining-a-draft). Both values of a clash stay until someone chooses. The other one stays for one more change.
 
@@ -97,7 +98,7 @@ Move item creates a new item ID and new object keys. One transaction saves the d
 
 **Erasing a secret.** A deletion keeps earlier values up to the history limit. To erase the last one, save more deletions until they fill the limit, then check and clean up.
 
-Give changes never includes drafts, keys or a factor box outside its device delivery.
+Give changes never includes keys or a factor box outside its device delivery.
 
 ## Access
 
@@ -123,9 +124,9 @@ The accepted first-section save decides which owner record counts. A dishonest s
 
 **One check covers everything before it, and itself.** An owner opens its copy and each save since the last check. It sees and confirms each loss, so cleanup continues. Only an older value that does not open still holds it back, until someone repairs it, the owner gives it up or it leaves the history. In an ordinary section any one owner is enough. A check says nothing about a member's copy. 
 
-**Going back.** The source is any kept save that the owner can open. Copy it into a new save with new section keys and version IDs. Keep today's members, except those removed, and today's bookmarks. An edit made on an undone save then appears as a clash. The next check lists each undone save with its signer and changed items.
+**Going back.** The source is any kept save that the owner can open. Keep today's members, except those removed, and today's bookmarks. An edit made on an undone save then appears as a clash. The next check lists each undone save with its signer and changed items.
 
-**Giving up** keeps [everything that opens](../FORMAT.md#give-up), but nothing that going back undid. First mend from a backup. Show the number of unnamed items, each older or lost value, each lost history, each earlier version that does not open and each damaged earlier save. Nothing is written until the owner confirms this. [A section that was given up](../FORMAT.md#give-up) leaves a signed deletion.
+**Giving up** keeps [everything that opens](../FORMAT.md#give-up), but nothing that going back undid. First mend from a backup. Show the number of unnamed items, each older or lost value, each lost history, each earlier version that does not open and each damaged earlier save. Nothing is written until the owner confirms this.
 
 ## Local file
 

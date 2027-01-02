@@ -1,6 +1,6 @@
 //! A pretend ordering service. It holds no key and opens nothing.
 use super::*;
-use crate::contract::{IdentityId, VaultId, need};
+use crate::contract::{IdentityId, MAX_LISTED_BLOCKS, VaultId, need};
 use crate::record::{BlockList, SigningPublic, open};
 use crate::testing::Memory;
 use std::collections::BTreeSet;
@@ -27,6 +27,7 @@ impl Service {
         if live.is_some_and(|line| line.revision_of(upload.save).is_some()) {
             return Ok(());
         }
+        let mut is_whole = live.is_none();
         let mut blocks = self.blocks.clone();
         for address in &upload.blocks {
             if let Ok(block) = block(*address) {
@@ -38,19 +39,25 @@ impl Service {
             Some(live) => {
                 let next = open::<Save>(&reader.source.block(upload.save)?)?.body;
                 let last = live.head()?.address;
-                ensure(
-                    next.previous == Some(last),
-                    Error::OutOfDate,
-                    "another successor",
-                )?;
+                is_whole = next.previous != Some(last);
+                let continues =
+                    !is_whole || next.is_check && reader.save_chain(upload.save)?.contains(&last);
+                ensure(continues, Error::OutOfDate, "another successor")?;
                 reader.successors(live, upload.save)?
             }
             None => reader.line(reader.vault_of(section)?, section, upload.save)?,
         };
         let head = line.head()?;
         self.one_order(&line)?;
+        self.other_sections(&line, upload)?;
         let (added, dropped) = read_lists(upload, &head.signer)?;
-        let before = self.needs.get(&section).cloned().unwrap_or_default();
+        let needed = self.needs.get(&section).cloned().unwrap_or_default();
+        // Lists that name everything take the place of what the section needed.
+        let before = if is_whole {
+            BTreeSet::new()
+        } else {
+            needed.clone()
+        };
         let mut needs = &before | &added;
         let signed = reader.line_blocks(&line, &[], 1)?;
         let tops = [head.save.current_top, head.save.history_top];
@@ -63,6 +70,8 @@ impl Service {
         need(may_drop, "only a check drops blocks")?;
         need(dropped.is_subset(&before), "drops what it never added")?;
         need(dropped.is_disjoint(&signed), "signed records stay")?;
+        let keeps_tops = tops.iter().all(|top| !dropped.contains(top));
+        need(keeps_tops, "drops what it needs")?;
 
         let mut record = head.access.identity;
         if let Some(first) = upload.identity_record {
@@ -74,6 +83,17 @@ impl Service {
                 && found.body.party() == head.access.owner.entity;
             need(is_first, "first record of another home")?;
             record = Some(first);
+        }
+        let is_start = self
+            .first
+            .get(&line.vault)
+            .is_none_or(|first| *first == section);
+        if is_start && !head.access.owner.is_organization {
+            need(
+                live.is_some() || record.is_some(),
+                "a vault starts with its home",
+            )?;
+            reader.check_home_keys(&line)?;
         }
         let id = head.access.owner.entity.id;
         let mut owned = BTreeSet::new();
@@ -88,11 +108,12 @@ impl Service {
             owned.extend(body.devices.iter().map(|device| device.delivery));
         }
         let mut all = added.iter().chain(&owned);
-        let is_whole = all.all(|block| blocks.blocks.contains_key(block));
-        need(is_whole, "upload not complete")?;
+        let has_all = all.all(|block| blocks.blocks.contains_key(block));
+        need(has_all, "upload not complete")?;
 
         needs.retain(|block| !dropped.contains(block));
         let mut unused = dropped;
+        unused.extend(needed.difference(&needs));
         if let Some(record) = record {
             let old = self.owned.insert(id, owned).unwrap_or_default();
             unused.extend(old.difference(&self.owned[&id]));
@@ -132,6 +153,26 @@ impl Service {
         )
     }
 
+    /// New owner keys come with the saves of the other sections that their bookmarks name.
+    fn other_sections(&self, line: &Line, upload: &Upload) -> Result<()> {
+        let Some(live) = self.lines.get(&line.section) else {
+            return Ok(());
+        };
+        let owner = |line: &Line| -> Result<_> { Ok(line.head()?.access.owner.address) };
+        if self.first.get(&line.vault) != Some(&line.section) || owner(live)? == owner(line)? {
+            return Ok(());
+        }
+        let others = self.lines.values();
+        let mut others =
+            others.filter(|one| one.vault == line.vault && one.section != line.section);
+        let named = upload.sections.as_ref();
+        let is_same = others.all(|one| {
+            let named = named.and_then(|named| named.get(&one.section));
+            named == self.heads.get(&one.section)
+        });
+        ensure(is_same, Error::OutOfDate, "another save of a section")
+    }
+
     /// Accepts a save whose content it cannot judge, as a real service would.
     pub fn accept_broken(&mut self, vault: &Vault, section: SectionId, save: Hash) {
         let source = |block| vault.block(block);
@@ -150,6 +191,10 @@ impl Service {
         self.blocks = blocks;
         self.heads.insert(section, save);
         self.lines.insert(section, line);
+    }
+
+    pub fn owned_blocks(&self) -> BTreeSet<Hash> {
+        self.owned.values().flatten().copied().collect()
     }
 
     pub fn block(&self, address: Hash) -> Result<Vec<u8>> {
@@ -200,8 +245,12 @@ impl Service {
 }
 
 /// The save fixes both sets, so a repeat gives the same parts.
-fn read_lists(upload: &Upload, signer: &SigningPublic) -> Result<(BTreeSet<Hash>, BTreeSet<Hash>)> {
+pub fn read_lists(
+    upload: &Upload,
+    signer: &SigningPublic,
+) -> Result<(BTreeSet<Hash>, BTreeSet<Hash>)> {
     let (mut added, mut dropped) = (Vec::new(), Vec::new());
+    let count = upload.lists.len();
     for (part, list) in (1..).zip(&upload.lists) {
         let found = open::<BlockList>(list)?;
         let list = found.body;
@@ -209,6 +258,13 @@ fn read_lists(upload: &Upload, signer: &SigningPublic) -> Result<(BTreeSet<Hash>
             && found.signer == *signer
             && (list.part, list.parts) == (part, upload.lists.len() as u64);
         need(is_it, "block list")?;
+        let size = list.added.len() + list.dropped.len();
+        let is_full = size == MAX_LISTED_BLOCKS || part == count as u64 && (size > 0 || part == 1);
+        need(is_full, "block list size")?;
+        need(
+            dropped.is_empty() || list.added.is_empty(),
+            "added before dropped",
+        )?;
         added.extend(list.added);
         dropped.extend(list.dropped);
     }

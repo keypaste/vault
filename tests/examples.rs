@@ -17,7 +17,8 @@ use vault::record::RecoveryCode;
 use vault::store::Store;
 use vault::tree::Version;
 use vault::vault::{
-    Changes, DevicePlace, DraftFate, Edit, NewDevice, NewLock, NewVault, ServiceHeads, Vault,
+    AcceptedBy, Changes, DevicePlace, DraftFate, Edit, NewDevice, NewLock, NewVault, ServiceHeads,
+    Vault,
 };
 use vault::verify::{
     Contents, LastSeen, OpenFile, OpenSection, Reader, Remembered, Unlock, Warning,
@@ -400,7 +401,7 @@ fn make_vaults(folder: &Path) -> Vec<Value> {
 /// stays.
 fn sync(path: &Path, factors: Factors<'_>) -> Remembered {
     let unlock = Unlock::Factors(factors);
-    let done = Vault::unlock(path, LastSeen::FirstUse, unlock);
+    let done = Vault::unlock(path, LastSeen::FirstUse, unlock, AcceptedBy::ThisFile);
     let mut vault = done.unwrap().value;
     let mut device = NewDevice::prepare();
     let invitation = vault.invite_device(device.target(), 1, 9).unwrap();

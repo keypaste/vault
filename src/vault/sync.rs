@@ -9,7 +9,8 @@ use crate::contract::{
     Error, Hash, HeadName, Id, MAX_BLOCK, MAX_LISTED_BLOCKS, Place, Result, SectionId, Source,
     VersionId, ensure,
 };
-use crate::crypto::{opening_public, sha256, signing_public};
+use crate::crypto::{Key, opening_public, sha256, signing_public};
+use crate::item::Bookmark;
 use crate::platform;
 use crate::record::{BlockList, Keyring, seal};
 use crate::store::{Store, Writer};
@@ -35,6 +36,9 @@ pub struct Upload {
     pub blocks: Vec<Hash>,
     /// Only for the first save of home: the record of the identity, which no save names.
     pub identity_record: Option<Hash>,
+    /// Only for a change of the owner's keys: the accepted save of each other section. The service
+    /// refuses the change if it has another one, because nobody takes that one afterwards.
+    pub sections: Option<ServiceHeads>,
 }
 
 /// What one section has for the service, in the order of sending.
@@ -66,7 +70,7 @@ impl<T> Pending<T> {
 
 /// A change that is prepared for the service.
 pub(super) struct Rehearsal {
-    service: ServiceHeads,
+    pub service: ServiceHeads,
     pub found: Option<Rehearsed>,
 }
 
@@ -129,7 +133,8 @@ pub struct SectionChange {
     pub clashes: Vec<Id>,
     /// Items of the last shown save that are not in this one. Only giving up removes them.
     pub gone: Vec<Id>,
-    /// Blocks that the service does not have. What needs them is damaged here.
+    /// Blocks that the service does not have. What needs them is damaged here. The next take asks
+    /// for them again.
     pub missing: Vec<Hash>,
     pub warnings: Vec<Warning>,
 }
@@ -187,10 +192,22 @@ impl Source for Incoming<'_> {
 }
 
 impl Vault {
-    /// From now on a save is a draft until the service accepts it. A file with unsent saves, or
-    /// of an identity with devices, already works this way.
+    /// From now on a save is a draft until the service accepts it. The file does not note this,
+    /// so unlock it with [`AcceptedBy::Service`](super::AcceptedBy::Service) from now on.
     pub fn use_service(&mut self) {
         self.syncs = true;
+    }
+
+    /// Makes unsent edits of the saves that this file accepted alone, and lists their sections.
+    /// Then take the changes, which joins them.
+    ///
+    /// Use it after does not match last seen, if this file was unlocked without the service. Ask
+    /// the person first, because a dishonest service gives the same error. Put `remember` in
+    /// place of the stored value. A join would keep the later points.
+    pub fn draft_again(&mut self, changes: &Changes<'_>) -> Result<Done<Vec<SectionId>>> {
+        let drafts = self.exchange(changes.block, |change| change.draft_again(changes.heads))?;
+        self.syncs = true;
+        Ok(self.done(drafts))
     }
 
     /// Reads a stored block for the service. A block holds no open secret.
@@ -208,11 +225,15 @@ impl Vault {
         let all: Vec<_> = std::iter::once(home).chain(others).collect();
         let mut given = Vec::new();
         for section in all {
+            // A section that is not here can still come from the service.
+            let is_here = self.look(|view, _| view.head(HeadName::Section(section)))?;
+            if is_here.is_none() && service.contains_key(&section) {
+                continue;
+            }
             let uploads = self.load(section).and_then(|open| {
                 self.look(|view, file| {
                     let reader = Reader::new(view);
-                    let from = service.get(&section).copied();
-                    let uploads = uploads(&reader, file, &open.line, from)?;
+                    let uploads = uploads(&reader, file, &open.line, service)?;
                     let can_go = uploads.is_empty() || !open.has(Warning::NotRenewed);
                     ensure(can_go, Error::NotAllowed, "not renewed")?;
                     Ok(uploads)
@@ -220,8 +241,6 @@ impl Vault {
             });
             match uploads {
                 Err(Error::Storage) => return Err(Error::Storage),
-                // A section that was lost here can still come from the service.
-                Err(Error::Missing) if service.contains_key(&section) => {}
                 Ok(uploads) if uploads.is_empty() => {}
                 uploads => given.push(Given { section, uploads }),
             }
@@ -236,7 +255,7 @@ impl Vault {
             heads: &heads,
             block: &|_| Err(Error::Missing),
         };
-        self.receive(&changes, NewKeys::None, Some(upload.section))
+        self.receive(&changes, NewKeys::None, Some(upload))
     }
 
     /// Runs one command that changes keys or access, without a change of the file.
@@ -275,8 +294,8 @@ impl Vault {
 
     /// Writes a prepared change that the service has accepted. Unsent edits are joined with it.
     ///
-    /// `changes` are all accepted saves, asked for after the acceptance. A section can have a save
-    /// from just before a key change, and later nobody can tell such a save from a forged one.
+    /// `changes` are the accepted saves, asked for after the acceptance. Out of date means that
+    /// they do not have this change. Then nothing is written. Keep `pending` and ask again.
     pub fn finish<T>(
         &mut self,
         pending: &Pending<T>,
@@ -294,11 +313,12 @@ impl Vault {
             block: &block,
         };
         let keys = found.keys.as_ref().map_or(NewKeys::None, NewKeys::Ready);
-        self.receive(&changes, keys, Some(upload.section))
+        self.receive(&changes, keys, Some(upload))
     }
 
-    /// Takes the accepted saves and joins unsent edits with them. Give the heads of all sections,
-    /// because a part can leave a section behind after a key change.
+    /// Takes the accepted saves and joins unsent edits with them. It asks for everything that a
+    /// kept save needs and the file lacks. The first take of a section after an unlock opens all
+    /// its kept values for that.
     ///
     /// If another device changed the keys, this gives locked. Then call it again with the new
     /// factors or code. Not allowed means that the other device removed this one. After a code,
@@ -316,29 +336,18 @@ impl Vault {
         &mut self,
         changes: &Changes<'_>,
         keys: NewKeys<'_>,
-        own: Option<SectionId>,
+        own: Option<&Upload>,
     ) -> Result<Done<Taken>> {
-        let (session, before, moves) = (&self.session, &self.sections, &self.moves);
-        let (taken, after, moves, ways_in) = self.store.save(|writer| {
-            writer.expect_head(HeadName::Identity, Some(session.address.bytes()))?;
-            let source = Incoming {
-                writer,
-                block: changes.block,
-            };
-            let reader = Reader::new(&source);
-            let order = Order::Service;
-            let session = Session::clone(session);
-            let mut change = Change::new(writer, &reader, session, before, order);
-            let taken = change.take_all(changes.heads, keys, own)?;
-            let (in_two_places, moves) = change.finish_moves(moves)?;
+        let moves = self.moves.clone();
+        let (taken, moves, ways_in) = self.exchange(changes.block, |change| {
+            let sections = change.take_all(changes.heads, keys, own)?;
+            let (in_two_places, moves) = change.finish_moves(&moves)?;
             let taken = Taken {
-                sections: taken,
+                sections,
                 in_two_places,
             };
-            let ways_in = change.file().ways_in();
-            Ok((taken, change.finish(), moves, ways_in))
+            Ok((taken, moves, change.file().ways_in()))
         })?;
-        self.adopt(after);
         self.moves = moves;
         self.ways_in = WaysIn {
             factors: ways_in.0,
@@ -346,6 +355,26 @@ impl Vault {
         };
         self.syncs = true;
         Ok(self.done(taken))
+    }
+
+    /// Makes one change with blocks from elsewhere for what the file lacks.
+    pub(super) fn exchange<T>(
+        &mut self,
+        block: &dyn Fn(Hash) -> Result<Vec<u8>>,
+        work: impl FnOnce(&mut Change<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let (session, before) = (&self.session, &self.sections);
+        let (value, after) = self.store.save(|writer| {
+            writer.expect_head(HeadName::Identity, Some(session.address.bytes()))?;
+            let source = Incoming { writer, block };
+            let reader = Reader::new(&source);
+            let (session, order) = (Session::clone(session), Order::Service);
+            let mut change = Change::new(writer, &reader, session, before, order);
+            let value = work(&mut change)?;
+            Ok((value, change.finish()))
+        })?;
+        self.adopt(after);
+        Ok(value)
     }
 
     /// Makes the file of a new device, or of a lost one, from what the service has accepted.
@@ -438,31 +467,57 @@ fn uploads(
     reader: &Reader<'_>,
     file: &OpenFile<'_>,
     line: &Line,
-    from: Option<Hash>,
+    service: &ServiceHeads,
 ) -> Result<Vec<Upload>> {
     let head = line.head()?;
-    let ring = file.holder(head)?;
-    let Some(from) = from else {
+    let Some(from) = service.get(&line.section) else {
         // Earlier saves can be without their content, so the whole chain goes with the newest one.
-        let blocks = reader.line_blocks(line, &[&ring], head.retention_point())?;
-        let upload = upload(
-            reader,
-            file,
-            line.section,
-            None,
-            head,
-            blocks,
-            BTreeSet::new(),
-        )?;
-        return Ok(vec![upload]);
+        return Ok(vec![whole_upload(reader, file, line, None, service)?]);
     };
-    let from = line.revision_of(from);
+    let from = line.revision_of(*from);
     ensure(
         from.is_some(),
         Error::OutOfDate,
         "the service has later saves",
     )?;
     let from = line.at(from.unwrap_or(0)).ok_or(Error::Missing)?;
+    let fault = match later_uploads(reader, file, line, from, service) {
+        Err(error) if is_local(error) => error,
+        found => return found,
+    };
+    // Cleanup removes what only the saves before a check needed. Then the service goes on from
+    // the check.
+    let check = line.at(head.last_check);
+    let check = check.filter(|check| check.save.revision > from.save.revision);
+    let check = check.ok_or(fault)?;
+    let until = line.until(check.save.revision);
+    let mut all = vec![whole_upload(reader, file, &until, Some(from), service)?];
+    all.extend(later_uploads(reader, file, line, check, service)?);
+    Ok(all)
+}
+
+/// The newest save of this line, with its whole chain and all that its kept saves need.
+fn whole_upload(
+    reader: &Reader<'_>,
+    file: &OpenFile<'_>,
+    line: &Line,
+    before: Option<&Arc<Head>>,
+    service: &ServiceHeads,
+) -> Result<Upload> {
+    let head = line.head()?;
+    let blocks = reader.line_blocks(line, &[&file.holder(head)?], head.retention_point())?;
+    let nothing = BTreeSet::new();
+    upload(reader, file, service, before, head, blocks, nothing)
+}
+
+/// Each save after `from`, with the blocks that it adds.
+fn later_uploads(
+    reader: &Reader<'_>,
+    file: &OpenFile<'_>,
+    line: &Line,
+    from: &Arc<Head>,
+    service: &ServiceHeads,
+) -> Result<Vec<Upload>> {
     let mut before = from;
     let later = line.saves().iter();
     let mut all = Vec::new();
@@ -474,15 +529,9 @@ fn uploads(
         } else {
             BTreeSet::new()
         };
-        let section = line.section;
+        let before_it = Some(before);
         all.push(upload(
-            reader,
-            file,
-            section,
-            Some(before),
-            save,
-            added,
-            dropped,
+            reader, file, service, before_it, save, added, dropped,
         )?);
         before = save;
     }
@@ -514,7 +563,7 @@ fn dropped(
 fn upload(
     reader: &Reader<'_>,
     file: &OpenFile<'_>,
-    section: SectionId,
+    service: &ServiceHeads,
     before: Option<&Arc<Head>>,
     save: &Arc<Head>,
     added: BTreeSet<Hash>,
@@ -529,30 +578,8 @@ fn upload(
         "save of another person",
     )?;
     let signer = &signer.ok_or(Error::NotAllowed)?.signing;
-    let names: Vec<_> = (added.iter().map(|block| (false, *block)))
-        .chain(dropped.iter().map(|block| (true, *block)))
-        .collect();
-    let mut parts: Vec<_> = names.chunks(MAX_LISTED_BLOCKS).collect();
-    if parts.is_empty() {
-        parts.push(&[]);
-    }
-    let count = parts.len() as u64;
-    let list = |(part, names): (u64, &[(bool, Hash)])| {
-        let side = |is_dropped| {
-            let names = names.iter().filter(|name| name.0 == is_dropped);
-            names.map(|name| name.1).collect()
-        };
-        let list = BlockList {
-            section,
-            save: save.address,
-            part,
-            parts: count,
-            added: side(false),
-            dropped: side(true),
-        };
-        seal(signer, &list)
-    };
-    let lists = (1..).zip(parts).map(list).collect::<Result<_>>()?;
+    let section = save.save.section;
+    let lists = block_lists(signer, save, &added, &dropped)?;
     let is_home = section == file.home().section;
     let named = save.access.identity;
     let is_new = before.is_none_or(|before| before.access.identity != named);
@@ -567,13 +594,53 @@ fn upload(
         blocks.insert(record.body.recovery_box);
         blocks.extend(record.body.devices.iter().map(|device| device.delivery));
     }
+    let owner = |head: &Head| head.access.owner.address;
+    let has_new_owner = is_home && before.is_some_and(|before| owner(before) != owner(save));
+    let others = || {
+        let others = service.iter().filter(|(one, _)| **one != section);
+        others.map(|(one, save)| (*one, *save)).collect()
+    };
     Ok(Upload {
         section,
         save: save.address,
         lists,
         blocks: blocks.into_iter().collect(),
         identity_record: record.filter(|_| is_home && named.is_none() && before.is_none()),
+        sections: has_new_owner.then(others),
     })
+}
+
+/// Signs which blocks a save needs for the first time and which ones a check no longer needs.
+pub(super) fn block_lists(
+    signer: &Key,
+    save: &Head,
+    added: &BTreeSet<Hash>,
+    dropped: &BTreeSet<Hash>,
+) -> Result<Vec<Vec<u8>>> {
+    let names: Vec<_> = (added.iter().map(|block| (false, *block)))
+        .chain(dropped.iter().map(|block| (true, *block)))
+        .collect();
+    let mut parts: Vec<_> = names.chunks(MAX_LISTED_BLOCKS).collect();
+    if parts.is_empty() {
+        parts.push(&[]);
+    }
+    let count = parts.len() as u64;
+    let list = |(part, names): (u64, &[(bool, Hash)])| {
+        let side = |is_dropped| {
+            let names = names.iter().filter(|name| name.0 == is_dropped);
+            names.map(|name| name.1).collect()
+        };
+        let list = BlockList {
+            section: save.save.section,
+            save: save.address,
+            part,
+            parts: count,
+            added: side(false),
+            dropped: side(true),
+        };
+        seal(signer, &list)
+    };
+    (1..).zip(parts).map(list).collect()
 }
 
 /// The keys and records of an identity that has no file here.
@@ -606,7 +673,6 @@ fn first_session(
     if let Some(stored_box) = stored_box {
         set(HeadName::UnlockBox, stored_box)?;
     }
-    take_boxes(reader, &record.body)?;
     Ok((session, factor_box))
 }
 
@@ -634,18 +700,6 @@ fn new_keys(
     Ok((keyring, delivery, factor_box))
 }
 
-/// Brings the boxes of a record into the file. One that is missing closes only its way in.
-fn take_boxes(reader: &Reader<'_>, record: &crate::record::IdentityRecord) -> Result<()> {
-    let deliveries = record.devices.iter().map(|device| device.delivery);
-    for block in deliveries.chain([record.recovery_box]) {
-        match reader.source.block(block) {
-            Ok(_) | Err(Error::Missing | Error::Damaged(_)) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
 /// True for an error that says something about one section and not about the whole work.
 fn is_local(error: Error) -> bool {
     !matches!(error, Error::Storage | Error::Busy | Error::MaybeSaved)
@@ -668,12 +722,11 @@ impl Change<'_> {
         };
         let after = self.after.iter();
         let after = after.filter_map(|(section, open)| Some((section, open.as_ref()?)));
-        let changed: Vec<_> = after.filter(is_new).collect();
-        let [(section, open)] = changed.as_slice() else {
+        let changed: Vec<_> = after.filter(is_new).map(|(_, open)| open).collect();
+        let [open] = changed.as_slice() else {
             return Err(Error::InvalidInput);
         };
-        let from = wanted.service.get(*section).copied();
-        let uploads = uploads(self.reader, &self.file(), &open.line, from)?;
+        let uploads = uploads(self.reader, &self.file(), &open.line, &wanted.service)?;
         let only = <[Upload; 1]>::try_from(uploads);
         let [upload] = only.map_err(|_| Error::OutOfDate)?;
         let added = self.writer.added();
@@ -698,24 +751,26 @@ impl Change<'_> {
         })
     }
 
-    /// Takes home first, because it decides which identity and owner record count. `own` is the
-    /// section of a save that this device made.
+    /// Takes home first, because it decides which identity and owner record count. `own` is a
+    /// save of this device. It must be among the accepted ones.
     fn take_all(
         &mut self,
         heads: &ServiceHeads,
         keys: NewKeys<'_>,
-        own: Option<SectionId>,
+        own: Option<&Upload>,
     ) -> Result<Vec<TakenSection>> {
         let home = self.session.home().section;
+        let own = |section| own.filter(|own| own.section == section).map(|own| own.save);
         let mut taken = Vec::new();
-        let mut has_new_owner = self.before.is_empty();
         if let Some(newest) = heads.get(&home) {
             let (before, line) = self.received(home, *newest)?;
-            has_new_owner |= self.adopt_identity(line.head()?, keys)?;
+            self.reader.check_home_keys(&line)?;
+            self.adopt_identity(line.head()?, keys)?;
             let owner = self.file().owner(line.vault)?.address;
             let named = line.head()?.access.owner.address;
             ensure(named == owner, Error::OutOfDate, "owner change pending")?;
-            let change = self.take_section(before, line, *newest, own == Some(home))?;
+            let mut change = self.take_section(before, line, *newest, own(home))?;
+            change.missing.extend(self.take_boxes()?);
             if let Some(Some(open)) = self.after.get(&home)
                 && let Ok(contents) = self.contents(&open.shown)
             {
@@ -734,8 +789,7 @@ impl Change<'_> {
             let names = [HeadName::Section(*section), HeadName::Draft(*section)];
             let heads = [self.writer.head(names[0])?, self.writer.head(names[1])?];
             let point = self.session.points.get(section).copied();
-            let change =
-                self.take_beside_home(*section, *newest, has_new_owner, own == Some(*section));
+            let change = self.take_beside_home(*section, *newest, own(*section));
             if change.is_err() {
                 for (name, value) in names.into_iter().zip(heads) {
                     self.writer.set_head(name, self.writer.head(name)?, value)?;
@@ -746,7 +800,7 @@ impl Change<'_> {
                 };
             }
             if let Err(error) = change.as_ref().map(|_| ()).map_err(|error| *error)
-                && !is_local(error)
+                && (own(*section).is_some() || !is_local(error))
             {
                 return Err(error);
             }
@@ -772,19 +826,36 @@ impl Change<'_> {
         &mut self,
         section: SectionId,
         newest: Hash,
-        has_new_owner: bool,
-        is_own: bool,
+        own: Option<Hash>,
     ) -> Result<SectionChange> {
         let (before, line) = self.received(section, newest)?;
-        let named = line.head()?.access.owner.address;
+        let head = line.head()?;
+        let named = head.access.owner.address;
         let owner = self.file().owner(line.vault)?;
         let is_known = before.as_ref().is_some_and(|open| open.newest == newest);
-        // The service refuses old keys after a key change, so only what came before it can still
-        // name the old record.
-        let is_current =
-            named == owner.address || (owner.follows(named) && (has_new_owner || is_known));
+        // The key change put a bookmark at the last save under the old keys.
+        let bookmarks = self.session.bookmarks.by_section.get(&section);
+        let is_last = |one: &Bookmark| (one.revision, one.save) == (head.save.revision, newest);
+        let is_last = bookmarks.is_some_and(|all| all.iter().any(is_last));
+        let is_current = named == owner.address || (owner.follows(named) && (is_last || is_known));
         ensure(is_current, Error::OutOfDate, "section not renewed")?;
-        self.take_section(before, line, newest, is_own)
+        self.take_section(before, line, newest, own)
+    }
+
+    /// Asks for each box of the identity that is not here. One that is missing closes only its
+    /// way in.
+    pub(super) fn take_boxes(&self) -> Result<Vec<Hash>> {
+        let record = &self.session.identity.body;
+        let deliveries = record.devices.iter().map(|device| device.delivery);
+        let mut missing = Vec::new();
+        for block in deliveries.chain([record.recovery_box]) {
+            match self.reader.source.block(block) {
+                Ok(_) => {}
+                Err(error) if is_local(error) => missing.push(block),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(missing)
     }
 
     /// Checks the order and the signatures of received saves. It gives the state before them, and
@@ -825,14 +896,14 @@ impl Change<'_> {
         Ok((Some(before), line))
     }
 
-    /// Takes over the identity record that this save of home names. True if the keys are new.
-    fn adopt_identity(&mut self, home: &Arc<Head>, keys: NewKeys<'_>) -> Result<bool> {
+    /// Takes over the identity record that this save of home names.
+    fn adopt_identity(&mut self, home: &Arc<Head>, keys: NewKeys<'_>) -> Result<()> {
         let (writer, reader) = (self.writer, self.reader);
         let Some(address) = home.access.identity else {
-            return Ok(false);
+            return Ok(());
         };
         if address == self.session.address {
-            return Ok(false);
+            return Ok(());
         }
         let continues = reader.identity_continues(address, self.session.address)?;
         ensure(
@@ -857,7 +928,7 @@ impl Change<'_> {
         };
         let vault = home.access.owner.vault;
         // Home's list ties its owner record to the keys of this identity record.
-        let (known, owner) = (self.file().owner(vault)?.address, home.access.owner.address);
+        let owner = home.access.owner.address;
         self.note_sections()?;
         let set = |name, value| writer.set_head(name, writer.head(name)?, value);
         set(HeadName::Identity, Some(address.0.to_vec()))?;
@@ -868,11 +939,10 @@ impl Change<'_> {
             self.factor_box = factor_box;
         }
         self.remove_earlier_boxes(address)?;
-        take_boxes(reader, &identity.body)?;
         self.session.address = address;
         self.session.identity = identity;
         self.session.owners.insert(vault, owner);
-        Ok(owner != known)
+        Ok(())
     }
 
     /// Takes over received saves with their blocks. Then it settles the unsent ones.
@@ -881,19 +951,20 @@ impl Change<'_> {
         before: Option<Arc<Open>>,
         line: Line,
         newest: Hash,
-        is_own: bool,
+        own: Option<Hash>,
     ) -> Result<SectionChange> {
         let (section, head) = (line.section, line.head()?.clone());
+        let has_own = own.is_none_or(|own| line.revision_of(own).is_some());
+        ensure(has_own, Error::OutOfDate, "the accepted saves are older")?;
         let old = before.as_ref().map(|open| open.accepted()).transpose()?;
         let old_revision = old.map_or(0, |old| old.save.revision);
-        // Lists that did not open can be whole now, so then everything is asked for again.
-        let is_whole =
-            |open: &Arc<Open>| open.fault.is_none() && !open.has(Warning::CannotBeCompared);
+        // Without this, a block that the service once lacked would be lost for good.
+        let was_whole = self.session.whole.contains(&section);
+        let is_whole = |open: &Arc<Open>| {
+            was_whole && open.fault.is_none() && !open.has(Warning::CannotBeCompared)
+        };
         let known = old.filter(|_| before.as_ref().is_some_and(is_whole));
-        let mut missing = Vec::new();
-        if known.is_none_or(|known| known.address != head.address) {
-            missing = self.take_blocks(known, &line)?;
-        }
+        let missing = self.take_blocks(known, &line, head.retention_point())?;
         let name = HeadName::Section(section);
         let stored = self.writer.head(name)?;
         self.writer
@@ -922,7 +993,7 @@ impl Change<'_> {
             _ => self.note(section, Some(open.clone())),
         }
         // A draft that was accepted in part still follows the accepted save.
-        let is_mine = is_own || matches!(fate, DraftFate::Accepted | DraftFate::Unsent);
+        let is_mine = own.is_some() || matches!(fate, DraftFate::Accepted | DraftFate::Unsent);
         // If the reply to the first save was lost, home still does not know the section.
         let is_known = old.is_some_and(|old| old.address == head.address)
             && !self.file().is_given_up(&section);
@@ -938,6 +1009,11 @@ impl Change<'_> {
         };
         let (clashes, gone) = self.difference(before.as_ref(), &open.shown);
         let warnings = self.after.get(&section).and_then(Option::as_ref);
+        if missing.is_empty() {
+            self.session.whole.insert(section);
+        } else {
+            self.session.whole.remove(&section);
+        }
         Ok(SectionChange {
             draft: fate,
             clashes,
@@ -947,11 +1023,19 @@ impl Change<'_> {
         })
     }
 
-    /// Brings every block that the kept saves need into the file. It returns those that the
-    /// service does not have.
-    fn take_blocks(&self, old: Option<&Arc<Head>>, line: &Line) -> Result<Vec<Hash>> {
-        let first = line.head()?.retention_point();
+    /// Brings every block that the saves from `first` on need into the file, if `old` does not
+    /// need it too. It returns those that nobody has.
+    pub(super) fn take_blocks(
+        &self,
+        old: Option<&Arc<Head>>,
+        line: &Line,
+        first: u64,
+    ) -> Result<Vec<Hash>> {
         let (mut before, mut missing) = (old, Vec::new());
+        if old.is_some_and(|old| line.head().is_ok_and(|head| head.address == old.address)) {
+            return Ok(missing);
+        }
+        let mut stored = self.writer.addresses()?;
         let old_revision = old.map_or(0, |old| old.save.revision);
         let kept = line.saves().iter();
         for save in kept.filter(|save| save.save.revision >= first.max(old_revision)) {
@@ -968,8 +1052,13 @@ impl Change<'_> {
                 note_missing(&mut missing, error)?;
             }
             for block in blocks {
+                if stored.contains(&block) {
+                    continue;
+                }
                 match self.reader.source.block(block) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        stored.insert(block);
+                    }
                     Err(error) if is_local(error) => missing.push(block),
                     Err(error) => return Err(error),
                 }
@@ -979,6 +1068,69 @@ impl Change<'_> {
         missing.sort();
         missing.dedup();
         Ok(missing)
+    }
+
+    /// Puts the accepted saves that the service does not have beside its own last one.
+    fn draft_again(&mut self, heads: &ServiceHeads) -> Result<Vec<SectionId>> {
+        let home = self.session.home().section;
+        let mut drafts = Vec::new();
+        let others = heads.iter().filter(|(section, _)| **section != home);
+        for (section, newest) in heads.get_key_value(&home).into_iter().chain(others) {
+            let name = HeadName::Section(*section);
+            let Some(stored) = stored_hash(&**self.writer, name)? else {
+                continue;
+            };
+            let open = self.look(*section)?;
+            let chain = self.reader.save_chain(*newest)?;
+            if open.line.revision_of(*newest).is_some() || chain.contains(&stored) {
+                continue;
+            }
+            ensure(
+                open.refused.is_none(),
+                Error::NotAllowed,
+                "settle the draft",
+            )?;
+            let saves = open.line.saves();
+            let last = saves.iter().rposition(|save| chain.contains(&save.address));
+            ensure(
+                last.is_some(),
+                Error::DoesNotMatchLastSeen,
+                "no common save",
+            )?;
+            let (known, later) = saves.split_at(last.unwrap_or(0).saturating_add(1));
+            let last = known.last().ok_or(Error::Missing)?;
+            let is_edit = |save: &Arc<Head>| save.access.address == last.access.address;
+            ensure(
+                later.iter().all(is_edit),
+                Error::NotAllowed,
+                "access is not an edit",
+            )?;
+            let draft = open.draft.unwrap_or(stored);
+            let value = |save: Hash| Some(save.0.to_vec());
+            self.writer
+                .set_head(name, value(stored), value(last.address))?;
+            self.writer.set_head(
+                HeadName::Draft(*section),
+                open.draft.and_then(value),
+                value(draft),
+            )?;
+            self.session.points.insert(*section, last.point());
+            // A bookmark of a save that only this file accepted would close the section.
+            let bookmarks = &mut self.session.bookmarks.by_section;
+            let marks = bookmarks.remove(section).unwrap_or_default();
+            let is_late = |one: &Bookmark| one.revision > last.save.revision;
+            let has_late = marks.iter().any(is_late);
+            if !has_late && !marks.is_empty() {
+                bookmarks.insert(*section, marks);
+            }
+            let open = self.look(*section)?;
+            self.note(*section, Some(open));
+            if has_late {
+                self.write_bookmark(*section)?;
+            }
+            drafts.push(*section);
+        }
+        Ok(drafts)
     }
 
     /// The changed items that clash now, and the items that are gone. It is empty if one side

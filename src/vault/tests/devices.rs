@@ -24,7 +24,7 @@ fn a_second_device_opens_everything_with_its_own_key() {
     } = b;
     let (path, known) = (file.path("b.vault"), vault.remembered());
     vault.lock().unwrap();
-    let open = |unlock| Vault::unlock(&path, LastSeen::Known(&known), unlock);
+    let open = |unlock| Vault::unlock(&path, LastSeen::Known(&known), unlock, AcceptedBy::ThisFile);
     assert!(open(Unlock::Device(&key, factors(PASSWORD))).is_ok());
     let wrong = open(Unlock::Device(&key, factors("wrong"))).err();
     assert_eq!(wrong, Some(Error::DidNotOpen));
@@ -169,7 +169,7 @@ fn a_lost_device_comes_back_with_the_code() {
     });
     service.finish(&mut vault, &pending.unwrap()).unwrap();
     vault.lock().unwrap();
-    assert!(Vault::unlock(&path, LastSeen::FirstUse, by("new")).is_ok());
+    assert!(Vault::unlock(&path, LastSeen::FirstUse, by("new"), AcceptedBy::ThisFile).is_ok());
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn a_device_that_opened_with_the_code_cannot_invite() {
     let (path, known) = (a.file.path("a.vault"), a.vault.remembered());
     a.vault.lock().unwrap();
     let code = Unlock::Code(RecoveryCode::parse(&a.code).unwrap());
-    let done = Vault::unlock(&path, LastSeen::Known(&known), code);
+    let done = Vault::unlock(&path, LastSeen::Known(&known), code, AcceptedBy::ThisFile);
     let mut vault = done.unwrap().value;
     let mut device = NewDevice::prepare();
     let invitation = vault.invite_device(device.target(), 1, 9).unwrap();
