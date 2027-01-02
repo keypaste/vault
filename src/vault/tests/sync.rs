@@ -29,14 +29,19 @@ pub fn invite(service: &mut Service, vault: &mut Vault, place: DevicePlace) -> N
 /// The device that an invitation made, with its copy from the service.
 pub fn joined(service: &Service, device: &NewDevice, password: &str, code: &str) -> Device {
     let file = Folder::new();
+    let record = device.identity_record().unwrap();
+    let id = Reader::new(&service.blocks)
+        .identity(record)
+        .unwrap()
+        .body
+        .id;
     let changes = Changes {
-        heads: &service.heads,
+        heads: &service.heads_of(&id),
         block: &|block| service.block(block),
-        votes: &|_| Err(Error::Missing),
+        votes: &|record| service.votes(record),
     };
     let key = device.key().clone();
     let unlock = Unlock::Device(&key, factors(password));
-    let record = device.identity_record().unwrap();
     let done = Vault::download(&file.path("b.vault"), record, &changes, unlock).unwrap();
     let (mut vault, taken) = done.value;
     for section in taken.sections {

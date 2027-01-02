@@ -13,12 +13,12 @@ use std::process::Command;
 use vault::contract::{Error, Hash, HeadName, Id, Place, Result};
 use vault::crypto::{Cost, random, sha256, verify};
 use vault::item::{Item, ItemKind};
-use vault::record::RecoveryCode;
+use vault::record::{RecoveryCode, Role};
 use vault::store::Store;
 use vault::tree::Version;
 use vault::vault::{
-    AcceptedBy, Changes, DevicePlace, DraftFate, Edit, NewDevice, NewLock, NewVault, ServiceHeads,
-    Vault,
+    AcceptedBy, Changes, DevicePlace, DraftFate, Edit, NewDevice, NewLock, NewVault, OwnerChange,
+    Rights, ServiceHeads, Vault,
 };
 use vault::verify::{
     Contents, LastSeen, OpenFile, OpenSection, Reader, Remembered, Unlock, Warning,
@@ -384,6 +384,7 @@ fn make_vaults(folder: &Path) -> Vec<Value> {
     std::fs::copy(&path, folder.join("devices.vault")).unwrap();
     vault.lock().unwrap();
     let synced = sync(&folder.join("devices.vault"), lock(Some(key_file)).factors);
+    let [owner, member] = share(folder, &lock(None));
 
     let password = "example password \u{e9}";
     let value = |known: &Remembered| any_value(&mut Decoder::new(&known.encode().unwrap()));
@@ -393,9 +394,100 @@ fn make_vaults(folder: &Path) -> Vec<Value> {
             "code": printed.text()}),
         json!({"file": "devices.vault", "open": open, "remembered": value(&synced),
             "code": printed.text()}),
+        json!({"file": "owner.vault", "open": {"password": password},
+            "remembered": value(&owner.0), "code": owner.1}),
+        json!({"file": "other-owner.vault", "open": {"password": password},
+            "remembered": value(&member.0), "code": member.1}),
         json!({"file": "backup.vault", "open": {"password": password},
             "remembered": value(&before), "code": code}),
     ]
+}
+
+/// An organization with two owners, one shared section and one change of the owners' keys. It
+/// gives for each file what its person keeps outside, and the code.
+fn share(folder: &Path, lock: &NewLock<'_>) -> [(Remembered, String); 2] {
+    let create = |name: &str| {
+        let new = NewVault::prepare();
+        let code = new.code().print().text().to_owned();
+        let vault = new.create(&folder.join(name), &code, lock).unwrap().value;
+        (vault, code)
+    };
+    let (mut ana, ana_code) = create("owner.vault");
+    let (mut ben, ben_code) = create("other-owner.vault");
+    let first = ana.create_organization().unwrap().value;
+    let directory = ana.open_section(first).unwrap().value.0;
+    let section = ana.create_organization_section(&directory).unwrap().value;
+    let open = ana.open_section(section).unwrap().value.0;
+    let _ = ana.save(&open, vec![Edit::add(note("shared"))]).unwrap();
+
+    let times = (1, 9);
+    let ben_record = ben.remembered().identity_record;
+    let invitation = {
+        let block = |block| ben.block(block);
+        ana.invite_owner(&directory, ben_record, times, &block)
+            .unwrap()
+    };
+    let (package, secret) = (&invitation.package, &invitation.secret);
+    let proof = ben.accept_invitation(package, secret, 2, &|block| ana.block(block));
+    let proof = proof.unwrap();
+    let add = OwnerChange {
+        add: Some((&invitation, &proof, 3)),
+        ..OwnerChange::default()
+    };
+    let change = |ana: &mut Vault, ben: &Vault, next: &OwnerChange<'_>| {
+        let block = |block| ben.block(block);
+        let mut proposal = ana.propose_owners(first, next, &block).unwrap();
+        ana.vote(first, &mut proposal).unwrap();
+        for section in ana.change_owners(first, &proposal).unwrap().value {
+            let _ = ana.renew(section).unwrap();
+        }
+    };
+    change(&mut ana, &ben, &add);
+    let rights = Rights {
+        role: Role::Editor,
+        history: true,
+    };
+    let block = |block| ben.block(block);
+    let open = ana.open_section(section).unwrap().value.0;
+    let invited = ana.invite_member(&open, ben_record, rights, times, &block);
+    let invitation = invited.unwrap();
+    let (package, secret) = (&invitation.package, &invitation.secret);
+    let proof = ben.accept_invitation(package, secret, 2, &|block| ana.block(block));
+    let proof = proof.unwrap();
+    let _ = ana.add_member(&invitation, &proof, 3, &block).unwrap();
+    // New keys of one owner reach both sections through the next owner record.
+    let _ = ana.change_keys(lock, None).unwrap();
+    change(&mut ana, &ben, &OwnerChange::default());
+
+    let heads = ServiceHeads::from([first, section].map(|section| {
+        let all = ana.sections().unwrap().into_iter();
+        let mut all = all.filter(|one| one.section == section);
+        (section, all.next().unwrap().state.unwrap().point.save)
+    }));
+    let given = ana.give(&ServiceHeads::new()).unwrap().into_iter();
+    let uploads = given.flat_map(|given| given.uploads.unwrap());
+    let votes: BTreeMap<_, _> = uploads.flat_map(|upload| upload.votes).collect();
+    let changes = Changes {
+        heads: &heads,
+        block: &|block| ana.block(block),
+        votes: &|record| votes.get(&record).cloned().ok_or(Error::Missing),
+    };
+    for taken in ben.take(&changes, None).unwrap().value.sections {
+        assert!(taken.change.unwrap().missing.is_empty());
+        let open = ben.open_section(taken.section).unwrap().value.0;
+        let _ = ben.confirm_section(&open).unwrap();
+    }
+    let given = ben.give(&ServiceHeads::from([])).unwrap();
+    for upload in given.into_iter().filter_map(|given| given.uploads.ok()) {
+        for upload in upload {
+            let _ = ben.accepted(&upload).unwrap();
+        }
+    }
+    [(ana, ana_code), (ben, ben_code)].map(|(vault, code)| {
+        let known = vault.remembered();
+        vault.lock().unwrap();
+        (known, code)
+    })
 }
 
 /// Adds a device, has one draft accepted and another one joined with a new list. One more draft
@@ -431,7 +523,7 @@ fn sync(path: &Path, factors: Factors<'_>) -> Remembered {
     let service = ServiceHeads::from([(home, pending.upload.save)]);
     let changes = Changes {
         heads: &service,
-        block: &|_| Err(vault::contract::Error::Missing),
+        block: &|_| Err(Error::Missing),
         votes: &|_| Err(Error::Missing),
     };
     let taken = vault.finish(&pending, &changes).unwrap().value;

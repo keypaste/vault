@@ -534,6 +534,8 @@ fn another_owner_finishes_a_removal_that_stopped_after_the_first_section() {
     let planted = taken.into_iter().find(|one| one.section == section);
     assert_eq!(planted.unwrap().change.err(), Some(Error::OutOfDate));
 
+    // The app restarts, so the bookmark names a save that this file does not have yet.
+    cleo.restart(PASSWORD);
     service.bring(&mut cleo);
     assert_eq!(cleo.warnings(section), [Warning::NotRenewed]);
     assert_eq!(
@@ -678,6 +680,9 @@ fn a_lost_first_section_and_a_lost_section_of_an_organization_come_to_an_end() {
             .iter()
             .all(|one| one.section != lost)
     );
+    let directory = vault.open(first);
+    let listed = Id::new(bookmark_id(&lost)).unwrap();
+    assert!(vault.history(&directory, listed).unwrap().current[0].1);
     assert!(vault.clean_up().unwrap().waiting.is_empty());
 
     // The first section cannot go. It starts again without a list, and each section that an
@@ -736,4 +741,205 @@ fn a_removed_inviter_and_a_stolen_key_add_nobody() {
     let listed = service.change(&mut ana, |v| v.list_new_keys(section, id, record, &block));
     assert!(listed.is_err());
     assert_eq!(service.heads, copy.heads);
+}
+
+#[test]
+fn a_member_who_becomes_an_owner_gets_everything_that_an_owner_checks() {
+    let mut service = Service::default();
+    let (mut ana, mut rae) = (service.person(), service.person());
+    let first = service.found(&mut ana);
+    let section = service.section_of(&mut ana, first);
+    let open = ana.open(section);
+    let item = ana.add(&open, "one");
+    ana.set(&open, item, "two").unwrap();
+    let directory = ana.open(first);
+    let noted = ana.add(&directory, "for owners");
+    service.sync(&mut ana);
+    service.enroll(&mut ana, section, &rae, READER).unwrap();
+    service.bring(&mut rae);
+    let open = rae.open(section);
+    refused("history locked", rae.history(&open, item));
+
+    let waiting = service.add_owner(&mut ana, first, &rae, None, &[]).unwrap();
+    service.renew_all(&mut ana, waiting);
+    service.bring(&mut rae);
+    let open = rae.open(section);
+    let earlier = rae.history(&open, item).unwrap().earlier[0].0;
+    assert_eq!(rae.secret_of(&open, item, Some(earlier)), Ok("one".into()));
+    // The first section has saves from before. Nobody else needs them in this file.
+    assert!(rae.clean_up().unwrap().waiting.is_empty());
+    rae.check(section).unwrap();
+    service.sync(&mut rae);
+
+    // Each owner confirms each loss in the first section, also after the check of another one.
+    service.bring(&mut ana);
+    let directory = ana.open(first);
+    let seen = ana.current(&directory, noted);
+    ana.save(&directory, vec![Edit::delete(noted, seen)])
+        .unwrap();
+    service.sync(&mut ana);
+    service.bring(&mut rae);
+    assert_eq!(rae.check(first).unwrap().deleted, 1);
+    service.sync(&mut rae);
+    service.bring(&mut ana);
+    assert!(!state(&ana, first).is_checked);
+    assert_eq!(ana.check(first).unwrap().deleted, 1);
+    service.sync(&mut ana);
+    let state = state(&ana, first);
+    assert!(state.is_checked && state.last_check < state.point.revision);
+}
+
+#[test]
+fn a_refused_section_of_another_owner_changes_nothing_here() {
+    let (mut service, [mut ana, mut ben, _], first, section, item) = three_owners(1);
+    service.edit(&mut ana, section, item, "next");
+    let waiting = service.change_owners(
+        &mut ana,
+        first,
+        &OwnerChange {
+            count: Some(2),
+            ..OwnerChange::default()
+        },
+        &[&ben],
+    );
+    service.renew_all(&mut ana, waiting.unwrap());
+    let before = ben.remembered();
+    let take = |person: &mut Person, votes: Fetch<'_>, sections: &[SectionId]| {
+        let heads = sections
+            .iter()
+            .map(|one| (*one, service.heads[one]))
+            .collect();
+        let changes = Changes {
+            heads: &heads,
+            block: &|block| service.block(block),
+            votes,
+        };
+        let taken = person.take(&changes, None).unwrap().value.sections;
+        let changes = taken.into_iter().map(|one| one.change.map(|_| ()));
+        changes.collect::<Vec<_>>()
+    };
+    // Without its votes an owner record never counts, and a service can send only so much.
+    let none = |_| Err(Error::Missing);
+    let large = |_| Ok(vec![0; crate::contract::MAX_BLOCK + 1]);
+    assert_eq!(
+        take(&mut ben, &none, &[first]),
+        [Err(Error::MoreOwnersMustSign)]
+    );
+    assert_eq!(take(&mut ben, &large, &[first]), [Err(Error::TooLarge)]);
+    // A section that is refused after its owner record passed takes the record back with it.
+    let heads = ServiceHeads::from([(section, service.heads[&section])]);
+    let changes = Changes {
+        heads: &heads,
+        block: &|block| service.block(block),
+        votes: &|record| service.votes(record),
+    };
+    let mut mia = service.clone().person();
+    let taken = mia.take(&changes, None).unwrap().value.sections.remove(0);
+    refused("no copy", taken.change);
+    assert_eq!(mia.remembered().owners.len(), 1);
+    assert_eq!(ben.remembered(), before);
+    let all = take(&mut ben, &|record| service.votes(record), &[first, section]);
+    assert_eq!(all, [Ok(()), Ok(())]);
+}
+
+#[test]
+fn a_second_device_of_an_owner_follows_every_change() {
+    use super::sync::{invite, joined};
+    let (mut service, [mut ana, mut ben, _], first, section, item) = three_owners(1);
+    // This owner also has an own row in the section.
+    service.enroll(&mut ben, section, &ana, EDITOR).unwrap();
+    service.edit(&mut ana, section, item, "first");
+    invite(&mut service, &mut ana.file.vault, DevicePlace::Here);
+    let other = invite(&mut service, &mut ana.file.vault, DevicePlace::Elsewhere);
+    let code = ana.file.code.clone();
+    let mut device = joined(&service, &other, PASSWORD, &code);
+    let open = device.vault.open(section);
+    assert_eq!(device.vault.secret(&open, item), Ok("first".into()));
+    assert!(device.vault.warnings(section).is_empty());
+    device
+        .vault
+        .set(&open, item, "from the other device")
+        .unwrap();
+    service.send_all(&mut device.vault).unwrap();
+
+    // The app restarts. Then everything changes at once: the keys, an owner and the section.
+    let known = device.vault.remembered();
+    drop(device.vault);
+    let path = device.file.path("b.vault");
+    let unlock = || Unlock::Device(&device.key, factors(PASSWORD));
+    let found = Vault::unlock(
+        &path,
+        LastSeen::Known(&known),
+        unlock(),
+        AcceptedBy::Service,
+    );
+    let mut vault = found.unwrap().value;
+    let old = ana.keys();
+    service.bring(&mut ana);
+    service
+        .change(&mut ana, |v| v.change_keys(&lock("next"), None))
+        .unwrap();
+    let gone = [ben.id];
+    let waiting = service
+        .change_owners(&mut ana, first, &removal(&gone), &[])
+        .unwrap();
+    service.renew_all(&mut ana, waiting);
+    service.edit(&mut ana, section, item, "after the change");
+    refused("new keys", service.give_to(&mut vault));
+    let unlock = Unlock::Device(&device.key, factors("next"));
+    let taken = service.give_with(&mut vault, Some(unlock)).unwrap();
+    for one in taken.sections {
+        let change = one.change.unwrap();
+        assert!(
+            change.missing.is_empty() && change.warnings.is_empty(),
+            "{change:?}"
+        );
+    }
+    let open = vault.open(section);
+    assert_eq!(vault.secret(&open, item), Ok("after the change".into()));
+    vault.set(&open, item, "both work").unwrap();
+    service.send_all(&mut vault).unwrap();
+    service.bring(&mut ana);
+    assert_eq!(ana.reads(section, item), Ok("both work".into()));
+    for one in [first, section] {
+        opens_nothing(&service, one, service.revision(one), &old);
+        assert!(vault.warnings(one).is_empty());
+    }
+
+    // Without the own row, an owner still opens the section that home lists.
+    let me = ana.id;
+    service
+        .change(&mut ana, |v| v.remove_members(section, &[me]))
+        .unwrap();
+    assert_eq!(ana.reads(section, item), Ok("both work".into()));
+    service.give_to(&mut vault).unwrap();
+    let open = vault.open(section);
+    assert_eq!(vault.secret(&open, item), Ok("both work".into()));
+}
+
+#[test]
+fn lost_votes_close_the_organization_until_a_backup_gives_them_back() {
+    let mut mine = made();
+    let first = mine.vault.create_organization().unwrap().value;
+    let directory = mine.vault.open(first);
+    let item = mine.vault.add(&directory, "for owners");
+    let copy = mine.folder.path("copy.vault");
+    mine.vault.back_up(&copy, by(PASSWORD)).unwrap();
+    mine.vault.lock().unwrap();
+    let connection = rusqlite::Connection::open(&mine.path).unwrap();
+    let removed = connection.execute("DELETE FROM head WHERE substr(name, 1, 1) = x'4E'", []);
+    assert_eq!(removed, Ok(1));
+    connection.close().unwrap();
+    let unlocked = Vault::unlock(
+        &mine.path,
+        LastSeen::FirstUse,
+        by(PASSWORD),
+        AcceptedBy::ThisFile,
+    );
+    let mut vault = unlocked.unwrap().value;
+    assert!(matches!(vault.open_section(first), Err(Error::Damaged(_))));
+    let backup = Backup::open(&copy, by(PASSWORD)).unwrap();
+    vault.mend(&backup).unwrap();
+    let directory = vault.open(first);
+    assert_eq!(vault.secret(&directory, item), Ok("for owners".into()));
 }

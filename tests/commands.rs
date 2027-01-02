@@ -15,8 +15,8 @@ use vault::item::{Item, ItemKind};
 use vault::record::RecoveryCode;
 use vault::store::Store;
 use vault::vault::{
-    AcceptedBy, Backup, Changes, Edit, LastSeen, ListedSection, NewLock, NewVault, Section,
-    ServiceHeads, Unlock, Vault,
+    AcceptedBy, Backup, Changes, Edit, LastSeen, ListedSection, NewLock, NewVault, OwnerChange,
+    Section, ServiceHeads, Unlock, Vault,
 };
 use vault::wire::{Factors, UnlockBox};
 
@@ -113,6 +113,18 @@ fn command(name: &str, file: &Path, code: &str) {
         let _ = vault.leave(first).unwrap();
         return;
     }
+    // The owner record, its votes and the first section change in one step.
+    if name == "owners" {
+        let all = others(&mut vault);
+        let mut all = all.iter();
+        let first = all.find(|one| vault.who_has_access(one).unwrap().is_organization);
+        let first = first.unwrap().id();
+        let (next, none) = (OwnerChange::default(), |_| Err(Error::Missing));
+        let mut proposal = vault.propose_owners(first, &next, &none).unwrap();
+        vault.vote(first, &mut proposal).unwrap();
+        let _ = vault.change_owners(first, &proposal).unwrap();
+        return;
+    }
     let home = open_home(&mut vault);
     let large = &others(&mut vault)[1];
     let (item, version) = first_item(&vault, large);
@@ -148,6 +160,9 @@ fn command(name: &str, file: &Path, code: &str) {
             let cost = Cost::new(4, 65_536).unwrap();
             let _ = vault.raise_cost(lock(PASSWORD).factors, cost).unwrap();
         }
+        "organization" => {
+            let _ = vault.create_organization().unwrap();
+        }
         "accepted" => {
             let given = vault.give(&accepted_saves(&vault)).unwrap();
             let upload = given[0].uploads.as_ref().unwrap()[0].clone();
@@ -161,7 +176,7 @@ fn command(name: &str, file: &Path, code: &str) {
             let heads = ServiceHeads::from([(pending.upload.section, pending.upload.save)]);
             let changes = Changes {
                 heads: &heads,
-                block: &|_| Err(vault::contract::Error::Missing),
+                block: &|_| Err(Error::Missing),
                 votes: &|_| Err(Error::Missing),
             };
             let _ = vault.finish(&pending, &changes).unwrap();
@@ -247,19 +262,20 @@ fn killed_in(name: &str, folder: &Folder, file: &Path, code: &str) {
     assert!(!kill_at(u32::MAX, &task, file));
     let new = state();
     assert_ne!(old, new);
-    let (mut found, mut step) = (Vec::new(), 0);
-    loop {
+    let (mut killed_before, mut step, mut ended) = (0, 0, 0);
+    // The random addresses of the blocks change the number of steps a little from run to run.
+    while ended < 8 {
         fs::write(file, &first).unwrap();
-        if !kill_at(step, &task, file) {
-            break;
-        }
+        let is_killed = kill_at(step, &task, file);
         let state = state();
         assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
         assert!(state == old || state == new, "{name} {step}: {state:?}");
-        found.push(state == new);
+        assert!(is_killed || state == new, "{name} {step}");
+        killed_before += u32::from(is_killed && state == old);
+        ended += u32::from(!is_killed);
         step += 1;
     }
-    assert!(found.is_sorted() && found.contains(&false) && found.contains(&true));
+    assert!(killed_before > 0, "{name}");
     println!("{name}: {step} steps");
 }
 
@@ -277,6 +293,16 @@ fn a_killed_move_keeps_the_item_in_exactly_one_section() {
 fn a_killed_section_or_limit_change_is_whole_or_absent() {
     killed_at_every_step("section");
     killed_at_every_step("limit");
+}
+
+#[test]
+fn a_killed_change_of_an_organization_is_whole_or_absent() {
+    killed_at_every_step("organization");
+    killed("owners", |file, code| {
+        let mut vault = unlock(file, code);
+        let _ = vault.create_organization().unwrap();
+        vault.lock().unwrap();
+    });
 }
 
 #[test]

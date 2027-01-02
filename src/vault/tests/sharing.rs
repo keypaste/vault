@@ -413,6 +413,7 @@ fn a_member_with_new_keys_works_on_until_a_manager_lists_them() {
     let (mut mia, mut ed) = (service.person(), service.person());
     service.enroll(&mut ana, section, &mia, MANAGER).unwrap();
     service.enroll(&mut ana, section, &ed, EDITOR).unwrap();
+    let manager = mia.id;
     for person in [&mut mia, &mut ed] {
         service.bring(person);
         let open = person.open(section);
@@ -424,6 +425,13 @@ fn a_member_with_new_keys_works_on_until_a_manager_lists_them() {
         assert_eq!(person.warnings(section), [Warning::EarlierKeysListed]);
         // The earlier keys still work here, for the person and for a thief.
         service.edit(person, section, item, "with earlier keys");
+        if person.id == manager {
+            let block = |block| service.block(block);
+            let open = person.open(section);
+            let record = service.record_of(&manager);
+            let invitation = person.invite_member(&open, record, READER, (1, 9), &block);
+            refused("earlier keys are listed", invitation.map(|_| ()));
+        }
         assert!(opens_with(&service, section, &old));
     }
     // A manager lists the own keys. An editor waits for a manager or an owner.

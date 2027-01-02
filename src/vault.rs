@@ -12,6 +12,10 @@
 //! With an ordering service, edits are drafts until the service accepts them: see
 //! [`Vault::use_service`], [`Vault::give`], [`Vault::accepted`] and [`Vault::take`]. A command that
 //! changes keys or access needs [`Vault::prepare`] then.
+//!
+//! People share a section through an [`Invitation`]: [`Vault::invite_member`],
+//! [`Vault::accept_invitation`] and [`Vault::add_member`]. An organization starts with
+//! [`Vault::create_organization`], and its owners change with a [`Proposal`].
 use crate::contract::{Error, Hash, HeadName, Id, Result, SectionId, Source, VersionId, ensure};
 use crate::item::{Field, Item, Summary};
 use crate::store::{Store, View};
