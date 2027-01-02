@@ -37,7 +37,7 @@ impl Reader<'_> {
     }
 
     /// True if the first record is the second one or comes after it in the same chain.
-    pub(super) fn identity_continues(&self, later: Hash, earlier: Hash) -> Result<bool> {
+    pub(crate) fn identity_continues(&self, later: Hash, earlier: Hash) -> Result<bool> {
         Ok(later == earlier || self.identity_chain(later)?.contains(&earlier))
     }
 

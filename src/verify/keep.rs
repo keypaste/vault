@@ -109,7 +109,7 @@ pub fn removable(
 
 impl Reader<'_> {
     /// The vault of a section. The first access list has the address that is the section ID.
-    pub(super) fn vault_of(&self, section: SectionId) -> Result<VaultId> {
+    pub(crate) fn vault_of(&self, section: SectionId) -> Result<VaultId> {
         let list = open::<AccessList>(&self.source.block(section)?)
             .map_err(|error| error.at(Place::Block(section)))?;
         Ok(list.body.vault)
@@ -131,7 +131,7 @@ impl Reader<'_> {
     }
 
     /// Every record of an identity with its receipts.
-    fn identity_blocks(&self, newest: Hash) -> Result<BTreeSet<Hash>> {
+    pub(crate) fn identity_blocks(&self, newest: Hash) -> Result<BTreeSet<Hash>> {
         let chain = self.identity_chain(newest)?;
         let mut blocks: BTreeSet<_> = chain.iter().copied().collect();
         for address in chain {
@@ -141,7 +141,7 @@ impl Reader<'_> {
     }
 
     /// Every owner record with its receipts and the identity records that these name.
-    fn owner_blocks(&self, vault: VaultId, newest: Hash) -> Result<BTreeSet<Hash>> {
+    pub(super) fn owner_blocks(&self, vault: VaultId, newest: Hash) -> Result<BTreeSet<Hash>> {
         let mut blocks = BTreeSet::new();
         for address in self.owner(vault, newest)?.chain() {
             blocks.insert(address);
@@ -166,7 +166,7 @@ impl Reader<'_> {
         Ok(blocks)
     }
 
-    fn access_blocks(&self, access: &Access) -> Result<BTreeSet<Hash>> {
+    pub(super) fn access_blocks(&self, access: &Access) -> Result<BTreeSet<Hash>> {
         let mut blocks = BTreeSet::from([access.address]);
         for member in &access.members {
             blocks.extend(self.identity_blocks(member.identity_record)?);
@@ -183,19 +183,38 @@ impl Reader<'_> {
 
     /// The signed records of a whole section, and everything that the saves from a revision on
     /// reach with any of these keyrings.
-    fn line_blocks(&self, line: &Line, rings: &[&Keyring], first: u64) -> Result<BTreeSet<Hash>> {
+    pub(crate) fn line_blocks(
+        &self,
+        line: &Line,
+        rings: &[&Keyring],
+        first: u64,
+    ) -> Result<BTreeSet<Hash>> {
         let head = line.head()?;
         let mut blocks = self.owner_blocks(line.vault, head.access.owner.address)?;
         let mut last_list = None;
-        let mut visit = Visit::default();
         for save in line.saves() {
             blocks.insert(save.address);
             if last_list != Some(save.access.address) {
                 blocks.extend(self.access_blocks(&save.access)?);
                 last_list = Some(save.access.address);
             }
+        }
+        blocks.extend(self.content_blocks(line, rings, first)?);
+        Ok(blocks)
+    }
+
+    /// Everything unsigned that the saves from a revision on reach with any of these keyrings.
+    pub(crate) fn content_blocks(
+        &self,
+        line: &Line,
+        rings: &[&Keyring],
+        first: u64,
+    ) -> Result<BTreeSet<Hash>> {
+        let (mut blocks, mut visit) = (BTreeSet::new(), Visit::default());
+        let saves = line.saves().iter();
+        for save in saves.filter(|save| save.save.revision >= first) {
             for ring in rings {
-                if save.save.revision < first || !save.access.names(&ring.id) {
+                if !save.access.names(&ring.id) {
                     continue;
                 }
                 blocks.extend([save.save.current_top, save.save.history_top]);

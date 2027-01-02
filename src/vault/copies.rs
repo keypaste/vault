@@ -1,6 +1,6 @@
 //! Copies of a whole file: back up and restore. Neither replaces a file.
 use super::{Done, Vault};
-use crate::contract::{Error, Hash, HeadName, Result, SectionId};
+use crate::contract::{Error, Hash, HeadName, Result, SectionId, ensure};
 use crate::platform;
 use crate::record::Keyring;
 use crate::store::{Store, View, Writer};
@@ -20,7 +20,19 @@ impl Vault {
         // The heads and the keys are those that this vault has seen.
         self.look(|_, _| Ok(()))?;
         let known = self.remembered();
-        copy(&self.store, destination, |view| {
+        // Without this device, a copy opens only if its box has no wrap for the device.
+        let is_open = self.factor_box.is_some();
+        ensure(
+            is_open,
+            Error::NotAllowed,
+            "unlock with the factors to back up",
+        )?;
+        let unlock = match unlock {
+            Unlock::Device(_, factors) => Unlock::Factors(factors),
+            other => other,
+        };
+        let factor_box = self.factor_box.as_deref();
+        copy(&self.store, destination, factor_box, |view| {
             let reader = Reader::new(view);
             let found = OpenFile::open(&reader, LastSeen::Known(&known), unlock)?;
             sections_that_fail(view, &found.file)
@@ -96,7 +108,7 @@ impl Backup {
     /// Writes a separate file, which opens with the password or code of the backup. Changes in it
     /// and in the present file cannot be joined.
     pub fn restore(self, destination: &Path) -> Result<Done<NotCopied>> {
-        let (blocks, sections) = copy(&self.store, destination, |view| {
+        let (blocks, sections) = copy(&self.store, destination, None, |view| {
             let reader = Reader::new(view);
             let found = OpenFile::with_keyring(&reader, &self.points, self.keyring)?;
             sections_that_fail(view, &found)
@@ -114,13 +126,14 @@ impl Backup {
 pub(super) fn copy<T>(
     source: &Store,
     destination: &Path,
+    factor_box: Option<&[u8]>,
     verify: impl FnOnce(&View<'_>) -> Result<T>,
 ) -> Result<(Vec<Hash>, T)> {
     let destination = platform::local_path(destination)?;
     platform::create_new(&destination)?;
     let write = || {
         let (store, missing) = Store::create(&destination, |writer| {
-            source.read(|view| write_all(view, writer))
+            source.read(|view| write_all(view, writer, factor_box))
         })?;
         store.close()?;
         let value = Store::open_import(&destination)?.read(verify)?;
@@ -131,8 +144,8 @@ pub(super) fn copy<T>(
     })
 }
 
-/// Returns the blocks that are damaged in the source.
-fn write_all(view: &View<'_>, writer: &Writer<'_>) -> Result<Vec<Hash>> {
+/// Returns the blocks that are damaged in the source. `factor_box` replaces the unlock box.
+fn write_all(view: &View<'_>, writer: &Writer<'_>, factor_box: Option<&[u8]>) -> Result<Vec<Hash>> {
     let mut damaged = Vec::new();
     for address in view.addresses()? {
         match view.block(address) {
@@ -144,7 +157,10 @@ fn write_all(view: &View<'_>, writer: &Writer<'_>) -> Result<Vec<Hash>> {
         }
     }
     for name in view.head_names()? {
-        let value = view.head(name)?;
+        let value = match factor_box {
+            Some(factor_box) if name == HeadName::UnlockBox => Some(factor_box.to_vec()),
+            _ => view.head(name)?,
+        };
         writer.set_head(name, None, value)?;
     }
     Ok(damaged)

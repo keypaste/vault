@@ -174,6 +174,22 @@ impl Line {
         self.saves.get(index)
     }
 
+    /// The revision of a save of this line.
+    pub fn revision_of(&self, save: Hash) -> Option<u64> {
+        let found = self.saves.iter().rev().find(|head| head.address == save);
+        found.map(|head| head.save.revision)
+    }
+
+    /// The same line as it was at this revision.
+    pub fn until(&self, revision: u64) -> Self {
+        let mut line = Self::new(self.vault, self.section);
+        let saves = self.saves.iter();
+        for save in saves.take_while(|save| save.save.revision <= revision) {
+            line.push(save.clone());
+        }
+        line
+    }
+
     /// True if the section was at this point.
     pub fn has(&self, point: &SectionPoint) -> bool {
         self.at(point.revision)
@@ -262,10 +278,19 @@ impl Reader<'_> {
 
     /// Adds the saves after the head, in order. The last one must name the newest owner record.
     pub fn extend(&self, line: &Line, newest: Hash, owner_record: Hash) -> Result<Line> {
+        let owner = self.owner(line.vault, owner_record)?;
+        let named = line.head()?.access.owner.address;
+        need(owner.follows(named), "old owner record")?;
+        let line = self.successors(line, newest)?;
+        let named = line.head()?.access.owner.address == owner_record;
+        ensure(named, Error::OutOfDate, "owner change pending")?;
+        Ok(line)
+    }
+
+    /// Adds the saves after the head, in order.
+    pub(crate) fn successors(&self, line: &Line, newest: Hash) -> Result<Line> {
         let mut line = line.clone();
         let head = line.head()?.clone();
-        let owner = self.owner(line.vault, owner_record)?;
-        need(owner.follows(head.access.owner.address), "old owner record")?;
         let (mut path, mut next) = (Vec::new(), Some(newest));
         while let Some(address) = next.filter(|address| *address != head.address) {
             let save = record::open::<Save>(&self.source.block(address)?)
@@ -278,8 +303,6 @@ impl Reader<'_> {
             let head = self.next_save(&line, address)?;
             line.push(head);
         }
-        let named = line.head()?.access.owner.address == owner_record;
-        ensure(named, Error::OutOfDate, "owner change pending")?;
         Ok(line)
     }
 

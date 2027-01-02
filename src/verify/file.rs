@@ -193,6 +193,17 @@ pub struct Unlocked<'a> {
     /// Why this way in is closed, if it is.
     pub unlock_box: Result<()>,
     pub recovery_box: Result<()>,
+    /// The unlock box without the wrap of a device, if this way in opens it.
+    pub(crate) factor_box: Option<Vec<u8>>,
+}
+
+/// Unsent saves of this device.
+pub(crate) struct Draft {
+    /// The accepted saves through the start, then the unsent ones.
+    pub line: Line,
+    /// The revision of the accepted save on which they started.
+    pub start: u64,
+    pub shown: Arc<Head>,
 }
 
 impl Deref for OpenFile<'_> {
@@ -217,9 +228,14 @@ impl<'a> OpenFile<'a> {
         last_seen: LastSeen<'_>,
         unlock: Unlock<'_>,
     ) -> Result<Unlocked<'a>> {
-        Self::open_with(reader, last_seen, |identity| {
-            unlock_keyring(reader, identity, unlock)
-        })
+        let mut factor_box = None;
+        let mut opened = Self::open_with(reader, last_seen, |identity| {
+            let (keyring, found) = unlock_keyring(reader, identity, unlock)?;
+            factor_box = found;
+            Ok(keyring)
+        })?;
+        opened.factor_box = factor_box;
+        Ok(opened)
     }
 
     /// As `open`, for a caller that has unlocked another copy of this file.
@@ -291,7 +307,28 @@ impl<'a> OpenFile<'a> {
             home,
             unlock_box,
             recovery_box,
+            factor_box: None,
         })
+    }
+
+    /// Why each way into the file is closed, if it is: the factors, then the code.
+    pub(crate) fn ways_in(&self) -> (Result<()>, Result<()>) {
+        let record = &self.identity.body;
+        (
+            unlock_box(self.reader, record),
+            recovery_box(self.reader, record),
+        )
+    }
+
+    /// Checks unsent saves and compares each with the one before it.
+    pub(crate) fn draft(&self, accepted: &Line, newest: Hash) -> Result<Draft> {
+        let (line, start) = self
+            .reader
+            .unsent(accepted, newest)
+            .map_err(|error| error.stored_at(Place::Block(newest)))?;
+        let ring = self.holder(line.head()?)?;
+        let shown = follow(self.reader, &line, &ring, start)?.shown;
+        Ok(Draft { line, start, shown })
     }
 
     /// The same file again, in the state that the reader gives.
@@ -330,7 +367,7 @@ impl<'a> OpenFile<'a> {
         sections
     }
 
-    fn is_given_up(&self, section: &SectionId) -> bool {
+    pub(crate) fn is_given_up(&self, section: &SectionId) -> bool {
         Id::new(bookmark_id(section)).is_ok_and(|item| self.bookmarks.deleted.contains(&item))
     }
 
@@ -641,38 +678,45 @@ fn unlock_keyring(
     reader: &Reader<'_>,
     identity: &IdentityRecord,
     unlock: Unlock<'_>,
-) -> Result<Keyring> {
+) -> Result<(Keyring, Option<Vec<u8>>)> {
     let place = match unlock {
         Unlock::Code(_) => Place::Block(identity.recovery_box),
         _ => Place::Head(HeadName::UnlockBox),
     };
-    open_keyring(reader, identity, unlock)
-        .and_then(|keyring| identity.check_keyring(&keyring).map(|()| keyring))
-        .map_err(|error| error.at(place))
+    let stored = || stored_box(reader);
+    open_keyring(reader, identity, unlock, &stored).map_err(|error| error.at(place))
 }
 
-fn open_keyring(
+/// Opens the keyring of this record, with the unlock box that is in `stored`, or that `stored`
+/// delivers to a device. It also gives that box without the wrap of the device.
+pub(crate) fn open_keyring(
     reader: &Reader<'_>,
     identity: &IdentityRecord,
     unlock: Unlock<'_>,
-) -> Result<Keyring> {
-    let open = |unlock_box: &[u8], factors: &Factors<'_>| {
-        Keyring::decode(UnlockBox::read(unlock_box)?.open(factors)?.bytes())
+    stored: &dyn Fn() -> Result<Vec<u8>>,
+) -> Result<(Keyring, Option<Vec<u8>>)> {
+    let open = |unlock_box: Vec<u8>, factors: &Factors<'_>| -> Result<_> {
+        let keyring = Keyring::decode(UnlockBox::read(&unlock_box)?.open(factors)?.bytes())?;
+        Ok((keyring, Some(unlock_box)))
     };
-    match unlock {
-        Unlock::Factors(factors) => open(&stored_box(reader)?, &factors),
+    let (keyring, unlock_box) = match unlock {
+        Unlock::Factors(factors) => open(stored()?, &factors),
         Unlock::Device(key, factors) => {
-            let delivery = stored_box(reader)?;
+            let delivery = stored()?;
             need(is_delivery(identity, &delivery), "device delivery")?;
             let unlock_box = open_delivery(key, &identity.id, &delivery)?;
-            open(unlock_box.bytes(), &factors)
+            open(unlock_box.into_public(), &factors)
         }
         Unlock::Code(code) => {
             let id: &IdentityId = &identity.id;
             let sealed = reader.source.block(identity.recovery_box)?;
-            open_recovery_box(&code, id, &identity.code, &sealed)
+            let keyring = open_recovery_box(&code, id, &identity.code, &sealed)?;
+            let is_plain = |stored: &Vec<u8>| UnlockBox::read(stored).is_ok();
+            Ok((keyring, stored().ok().filter(is_plain)))
         }
-    }
+    }?;
+    identity.check_keyring(&keyring)?;
+    Ok((keyring, unlock_box))
 }
 
 fn stored_box(reader: &Reader<'_>) -> Result<Vec<u8>> {

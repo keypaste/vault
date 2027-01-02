@@ -1,12 +1,14 @@
 //! The ordinary changes of a section: save, move, create, leave and the history limit.
-use super::change::{Change, ItemChange, NextList};
+use super::change::{Change, ItemChange, NextList, Order};
+use super::sync::Move;
 use super::{Done, Open, Section, Vault};
 use crate::contract::{
     Error, HeadName, Id, IdentityId, MAX_HISTORY_LIMIT, PIECE, Result, SectionId, VersionId, ensure,
 };
 use crate::crypto::{self, SecretBytes};
 use crate::item::{Bookmark, FileName, Item, ItemKind};
-use crate::verify::Warning;
+use crate::tree::Pointer;
+use crate::verify::{Contents, Warning};
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read};
 use std::sync::Arc;
@@ -66,45 +68,17 @@ impl Vault {
         section: &Section,
         edits: Vec<Edit<'_>>,
     ) -> Result<Done<Vec<(Id, VersionId)>>> {
-        self.change(|change| {
-            change.seen(section.0)?;
-            let different: BTreeSet<_> = edits.iter().map(|edit| edit.item).collect();
-            let is_valid = !edits.is_empty() && different.len() == edits.len();
-            ensure(is_valid, Error::InvalidInput, "one edit for each item")?;
-            let mut items = Vec::new();
-            for edit in &edits {
-                change.refuse_bookmark(section.0, edit.item, edit.content.as_ref())?;
-            }
-            let mut reviewed = Vec::new();
-            for Edit {
-                item,
-                reviewed: seen,
-                mut content,
-                files,
-            } in edits
-            {
-                if let Some(content) = &mut content {
-                    change.add_files(&section.0, content, files)?;
-                }
-                items.push((item, content));
-                reviewed.push(seen);
-            }
-            let changes = items.into_iter().zip(&reviewed);
-            let changes = changes.map(|((item, content), reviewed)| ItemChange {
-                item,
-                reviewed: Some(reviewed),
-                content,
-            });
-            let saved = change.save_items(section.0, changes.collect())?;
-            change.confirm(section.0, false)?;
-            Ok(saved)
-        })
+        let section = section.to_change()?;
+        self.change(|change| change.save_edits(section, edits))
     }
 
     /// Moves an item with its files. The source section keeps the old value in its history.
     ///
     /// The new item has its own ID and keys. Its folder and project stay behind, because their
     /// IDs mean nothing in another section.
+    ///
+    /// With a service, the source keeps the item until the destination is accepted. If this vault
+    /// is locked before that, both stay.
     pub fn move_item(
         &mut self,
         source: &Section,
@@ -112,31 +86,25 @@ impl Vault {
         version: VersionId,
         destination: &Section,
     ) -> Result<Done<Id>> {
-        ensure(
-            source.0 != destination.0,
-            Error::InvalidInput,
-            "same section",
-        )?;
-        self.change(|change| {
-            let from = change.seen(source.0)?;
+        let (source, destination) = (source.to_change()?, destination.to_change()?);
+        ensure(source != destination, Error::InvalidInput, "same section")?;
+        let moves = |one: &Move| (one.source, one.item) == (source, item);
+        let is_moving = self.moves.iter().any(moves);
+        ensure(!is_moving, Error::NotAllowed, "this item moves already")?;
+        let syncs = self.syncs;
+        let done = self.change(|change| {
+            let from = change.seen(source)?;
             from.may_change()?;
-            change.seen(destination.0)?;
+            change.seen(destination)?;
             let contents = change.contents(from.line.head()?)?;
             let row = contents.row(&item)?.ok_or(Error::Missing)?;
             let [only] = row.versions.as_slice() else {
                 return Err(Error::Clash);
             };
             let mut content = contents.item(&item, only)?;
-            change.refuse_bookmark(source.0, item, Some(&content))?;
+            change.refuse_bookmark(source, item, Some(&content))?;
             for file in &mut content.details.files {
-                let record = contents.file_record(file)?;
-                let mut pieces = record.lengths();
-                let mut next = || {
-                    let next = pieces.next();
-                    next.map(|(piece, length)| contents.piece(piece, length))
-                        .transpose()
-                };
-                file.file = change.store_file(&destination.0, file.id, &mut next)?;
+                file.file = change.copy_file(&contents, file, &destination)?;
             }
             content.summary.folder = None;
             content.summary.project = None;
@@ -149,22 +117,42 @@ impl Vault {
                     content,
                 }]
             };
-            change.save_items(destination.0, one(moved, None, Some(content)))?;
-            change.save_items(source.0, one(item, Some(&[version]), None))?;
-            change.confirm(destination.0, false)?;
-            change.confirm(source.0, false)?;
+            change.save_items(destination, one(moved, None, Some(content)))?;
+            if syncs {
+                return Ok(moved);
+            }
+            change.save_items(source, one(item, Some(&[version]), None))?;
+            change.confirm(destination, false)?;
+            change.confirm(source, false)?;
             Ok(moved)
-        })
+        })?;
+        if syncs {
+            self.moves.push(Move {
+                source,
+                item,
+                version,
+                destination,
+                moved: done.value,
+            });
+        }
+        Ok(done)
     }
 
-    /// Makes an empty section and its bookmark in home.
+    /// Makes an empty section and its bookmark in home. With a service, home gets the bookmark
+    /// when the section is accepted.
     pub fn create_section(&mut self) -> Result<Done<SectionId>> {
         self.change(|change| {
             let home = change.session.home();
             change.seen(home.section)?.may_change()?;
             let owner = change.file().owner(home.vault)?.address;
             let section = change.first_list(home.vault, owner)?;
-            change.write_bookmark(section)?;
+            if change.order == Order::File {
+                change.write_bookmark(section)?;
+            } else {
+                let mut open = Open::clone(&*change.seen(section)?);
+                open.warnings.push(Warning::NotConfirmedByHome);
+                change.note(section, Some(open));
+            }
             Ok(section)
         })
     }
@@ -174,7 +162,7 @@ impl Vault {
         let is_valid = (1..=MAX_HISTORY_LIMIT).contains(&limit);
         ensure(is_valid, Error::InvalidInput, "history limit")?;
         self.change(|change| {
-            let open = change.seen(section.0)?;
+            let open = change.seen(section.to_change()?)?;
             open.may_change()?;
             let roots = change.contents(open.line.head()?)?.roots();
             let next = NextList {
@@ -201,6 +189,60 @@ impl Vault {
 }
 
 impl Change<'_> {
+    pub fn save_edits(
+        &mut self,
+        section: SectionId,
+        edits: Vec<Edit<'_>>,
+    ) -> Result<Vec<(Id, VersionId)>> {
+        self.seen(section)?;
+        let different: BTreeSet<_> = edits.iter().map(|edit| edit.item).collect();
+        let is_valid = !edits.is_empty() && different.len() == edits.len();
+        ensure(is_valid, Error::InvalidInput, "one edit for each item")?;
+        for edit in &edits {
+            self.refuse_bookmark(section, edit.item, edit.content.as_ref())?;
+        }
+        let (mut items, mut reviewed) = (Vec::new(), Vec::new());
+        for Edit {
+            item,
+            reviewed: seen,
+            mut content,
+            files,
+        } in edits
+        {
+            if let Some(content) = &mut content {
+                self.add_files(&section, content, files)?;
+            }
+            items.push((item, content));
+            reviewed.push(seen);
+        }
+        let changes = items.into_iter().zip(&reviewed);
+        let changes = changes.map(|((item, content), reviewed)| ItemChange {
+            item,
+            reviewed: Some(reviewed),
+            content,
+        });
+        let saved = self.save_items(section, changes.collect())?;
+        self.confirm(section, false)?;
+        Ok(saved)
+    }
+
+    /// Stores a file again in another place of this vault file, piece by piece.
+    pub fn copy_file(
+        &self,
+        contents: &Contents<'_>,
+        file: &FileName,
+        destination: &SectionId,
+    ) -> Result<Pointer> {
+        let record = contents.file_record(file)?;
+        let mut pieces = record.lengths();
+        let mut next = || {
+            let next = pieces.next();
+            next.map(|(piece, length)| contents.piece(piece, length))
+                .transpose()
+        };
+        self.store_file(destination, file.id, &mut next)
+    }
+
     /// Only the engine writes bookmarks. A false one could hide a section.
     fn refuse_bookmark(&self, section: SectionId, item: Id, content: Option<&Item>) -> Result<()> {
         let by_kind = content.is_some_and(|content| content.summary.kind == ItemKind::Bookmark);
@@ -241,7 +283,16 @@ impl Change<'_> {
     /// Writes the bookmark of a section after its save, if home has none or a check raises it.
     ///
     /// If home cannot take it, the section keeps its warning.
+    ///
+    /// With a service, this waits until the service accepts the section.
     pub fn confirm(&mut self, section: SectionId, is_check: bool) -> Result<()> {
+        if self.order != Order::File {
+            return Ok(());
+        }
+        self.confirm_accepted(section, is_check)
+    }
+
+    pub fn confirm_accepted(&mut self, section: SectionId, is_check: bool) -> Result<()> {
         if section == self.session.home().section {
             return Ok(());
         }
@@ -258,7 +309,7 @@ impl Change<'_> {
     fn write_bookmark(&mut self, section: SectionId) -> Result<()> {
         let home = self.session.home().section;
         let open = self.seen(section)?;
-        let point = open.line.head()?.point();
+        let point = open.accepted()?.point();
         let bookmark = Bookmark {
             vault: open.line.vault,
             section,

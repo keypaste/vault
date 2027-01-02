@@ -1,16 +1,16 @@
 //! The ways into a file: the first vault, new factors, a new code and new keys.
-use super::change::{Change, NextList};
+use super::change::{Change, NextList, Order};
 use super::{Done, Open, Vault, WaysIn};
 use crate::contract::{Error, Hash, HeadName, IdentityId, Result, SectionId, ensure};
 use crate::crypto::{self, Cost, SecretText};
 use crate::record::{
-    CodeKeys, Home, IdentityRecord, KeyPair, Keyring, KitProof, OwnerRecord, RecoveryCode,
-    identity_id, open_recovery_box, seal, seal_recovery_box,
+    CodeKeys, Device, Home, IdentityRecord, KeyPair, Keyring, KitProof, OpeningPublic, OwnerRecord,
+    RecoveryCode, identity_id, open_recovery_box, seal, seal_recovery_box,
 };
 use crate::store::Store;
 use crate::verify::{LastSeen, Reader, Session, Unlock, Warning};
 use crate::wire::{Factors, UnlockBox, seal_unlock_box};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -129,7 +129,7 @@ impl NewVault {
             let reader = Reader::new(&**writer);
             let (before, body) = (BTreeMap::new(), record.clone());
             let session = Session::first(&self.ring, body, vault);
-            let mut change = Change::new(writer, &reader, session, &before);
+            let mut change = Change::new(writer, &reader, session, &before, Order::File);
             record.home.section = change.first_list(vault, vault)?;
             let record = writer.add_block(&seal(signer, &record)?)?;
             reader.identity(record)?;
@@ -165,17 +165,24 @@ impl Vault {
     ///
     /// The sections in the result are not done. They can only be read until the owner goes back
     /// there. Older copies of the file still open with the old factors and code.
+    ///
+    /// With a service, use it in [`Vault::prepare`]. It then changes only home. After
+    /// [`Vault::finish`], do the same with [`Vault::renew`] for each section in the result.
     pub fn change_keys(
         &mut self,
         lock: &NewLock<'_>,
         code: Option<(&NewCode, &str)>,
     ) -> Result<Done<Vec<SectionId>>> {
+        self.replace_locks(lock, code, None)
+    }
+
+    pub(super) fn replace_locks(
+        &mut self,
+        lock: &NewLock<'_>,
+        code: Option<(&NewCode, &str)>,
+        without: Option<&OpeningPublic>,
+    ) -> Result<Done<Vec<SectionId>>> {
         let old = &self.session.identity.body;
-        ensure(
-            old.devices.is_empty(),
-            Error::NeedsNewerApp,
-            "synced devices",
-        )?;
         let ring = &self.session.keyring;
         let earlier = std::iter::once(&ring.current).chain(&ring.earlier);
         let ring = Keyring {
@@ -189,7 +196,7 @@ impl Vault {
         };
         let unlock_box = lock.seal(&ring)?;
         let waiting = self.change(|change| {
-            change.replace_keys(ring, code, &recovery_box, unlock_box)?;
+            change.replace_keys(ring, code, &recovery_box, unlock_box, without)?;
             change.renew_sections()
         })?;
         self.ways_in = WaysIn {
@@ -203,6 +210,13 @@ impl Vault {
     pub fn raise_cost(&mut self, factors: Factors<'_>, cost: Cost) -> Result<Done<()>> {
         let stored = self.look(|view, _| view.head(HeadName::UnlockBox))?;
         let stored = stored.ok_or(Error::Missing)?;
+        let is_delivery = |device: &Device| device.delivery == crypto::sha256(&[&stored]);
+        let is_delivered = self.session.identity.body.devices.iter().any(is_delivery);
+        ensure(
+            !is_delivered,
+            Error::NotAllowed,
+            "only new keys change a delivery",
+        )?;
         let present = UnlockBox::read(&stored)?;
         let (old, challenge) = (present.cost(), *present.challenge());
         let is_higher = cost.passes() >= old.passes() && cost.memory_kib() >= old.memory_kib();
@@ -217,6 +231,7 @@ impl Vault {
         let unlock_box = lock.seal(&ring)?;
         self.change(|change| {
             let name = HeadName::UnlockBox;
+            change.factor_box = Some(unlock_box.clone());
             change.writer.set_head(name, Some(stored), Some(unlock_box))
         })
     }
@@ -267,11 +282,15 @@ impl Change<'_> {
         code: CodeKeys,
         recovery_box: &[u8],
         unlock_box: Vec<u8>,
+        without: Option<&OpeningPublic>,
     ) -> Result<()> {
+        self.may_change_access()?;
         let (writer, old) = (self.writer, self.session.clone());
         let (signer, me) = (&old.keyring.current.signing, ring.party());
         let vault = old.home().vault;
         let recovery_box = writer.add_block(recovery_box)?;
+        let mine = writer.head(HeadName::UnlockBox)?.unwrap_or_default();
+        let (devices, delivery) = self.deliver(&unlock_box, &mine, without)?;
         let record = IdentityRecord {
             id: me.id,
             previous: Some(old.address),
@@ -280,7 +299,7 @@ impl Change<'_> {
             code,
             recovery_box,
             keyring: ring.commitment()?,
-            devices: Vec::new(),
+            devices,
             home: old.home(),
             device_receipt: None,
         };
@@ -291,26 +310,45 @@ impl Change<'_> {
         self.reader.owner(vault, owner)?;
         let set = |name, value: Vec<u8>| writer.set_head(name, writer.head(name)?, Some(value));
         set(HeadName::Identity, record.0.to_vec())?;
-        set(HeadName::UnlockBox, unlock_box)?;
+        set(
+            HeadName::UnlockBox,
+            delivery.unwrap_or_else(|| unlock_box.clone()),
+        )?;
         set(HeadName::Owner(vault), owner.0.to_vec())?;
-        for earlier in self.reader.identity_chain(record)? {
-            let earlier = self.reader.identity_record(earlier)?.body.recovery_box;
-            if earlier != recovery_box {
-                writer.remove_block(earlier)?;
-            }
-        }
-        // Each section is noted at its newest save before the new owner record counts as seen.
-        let sections = self.section_names()?;
-        for section in sections {
-            if let Ok(open) = self.look(section) {
-                self.session.note(open.line.head()?.point());
-                self.note(section, Some(open));
-            }
-        }
+        self.factor_box = Some(unlock_box);
+        self.remove_earlier_boxes(record)?;
+        self.note_sections()?;
         self.session.address = record;
         self.session.identity = identity;
         self.session.keyring = ring;
         self.session.owners.insert(vault, owner);
+        Ok(())
+    }
+
+    /// Removes the boxes of the records before this one.
+    pub(super) fn remove_earlier_boxes(&self, newest: Hash) -> Result<()> {
+        let boxes = |address| -> Result<BTreeSet<_>> {
+            let record = self.reader.identity_record(address)?;
+            let deliveries = record.body.devices.iter().map(|device| device.delivery);
+            Ok(deliveries.chain([record.body.recovery_box]).collect())
+        };
+        let kept = boxes(newest)?;
+        for earlier in self.reader.identity_chain(newest)? {
+            for block in boxes(earlier)?.difference(&kept) {
+                self.writer.remove_block(*block)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes each section at its newest save before a new owner record counts as seen.
+    pub(super) fn note_sections(&mut self) -> Result<()> {
+        for section in self.section_names()? {
+            if let Ok(open) = self.look(section) {
+                self.session.note(open.accepted()?.point());
+                self.note(section, Some(open));
+            }
+        }
         Ok(())
     }
 
@@ -326,7 +364,12 @@ impl Change<'_> {
     /// Gives every section that opens new keys. It returns the others.
     fn renew_sections(&mut self) -> Result<Vec<SectionId>> {
         let mut waiting = Vec::new();
+        let home = self.session.home().section;
         for section in self.section_names()? {
+            if self.order == Order::Rehearsal && section != home {
+                waiting.push(section);
+                continue;
+            }
             match self.renew(section) {
                 Ok(()) => {}
                 Err(Error::Storage) => return Err(Error::Storage),
@@ -340,12 +383,13 @@ impl Change<'_> {
         Ok(waiting)
     }
 
-    fn renew(&mut self, section: SectionId) -> Result<()> {
+    pub(super) fn renew(&mut self, section: SectionId) -> Result<()> {
         let open: Arc<Open> = self.seen(section)?;
         let is_known = !open.has(Warning::NeedsNewerApp);
         ensure(is_known, Error::NeedsNewerApp, "newer save")?;
         open.fault.map_or(Ok(()), Err)?;
         let roots = self.contents(open.line.head()?)?.roots();
-        self.new_list(&open, &roots, NextList::default(), &[])
+        self.new_list(&open, &roots, NextList::default(), &[])?;
+        self.confirm(section, false)
     }
 }

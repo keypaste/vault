@@ -1,0 +1,222 @@
+//! A pretend ordering service. It holds no key and opens nothing.
+use super::*;
+use crate::contract::{IdentityId, VaultId, need};
+use crate::record::{BlockList, SigningPublic, open};
+use crate::testing::Memory;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Default)]
+pub struct Service {
+    pub blocks: Memory,
+    pub heads: ServiceHeads,
+    lines: BTreeMap<SectionId, Line>,
+    pub needs: BTreeMap<SectionId, BTreeSet<Hash>>,
+    /// The section that was accepted first. It orders the owner records.
+    first: BTreeMap<VaultId, SectionId>,
+    /// The identity record that the accepted home names.
+    records: BTreeMap<IdentityId, Hash>,
+    /// The signed records of each identity, with the boxes of the newest one.
+    owned: BTreeMap<IdentityId, BTreeSet<Hash>>,
+}
+
+impl Service {
+    /// Accepts one successor, or says again that this save was accepted.
+    pub fn send(&mut self, upload: &Upload, block: &dyn Fn(Hash) -> Result<Vec<u8>>) -> Result<()> {
+        let section = upload.section;
+        let live = self.lines.get(&section);
+        if live.is_some_and(|line| line.revision_of(upload.save).is_some()) {
+            return Ok(());
+        }
+        let mut blocks = self.blocks.clone();
+        for address in &upload.blocks {
+            if let Ok(block) = block(*address) {
+                assert_eq!(blocks.add(block), *address);
+            }
+        }
+        let reader = Reader::new(&blocks);
+        let line = match live {
+            Some(live) => {
+                let next = open::<Save>(&reader.source.block(upload.save)?)?.body;
+                let last = live.head()?.address;
+                ensure(
+                    next.previous == Some(last),
+                    Error::OutOfDate,
+                    "another successor",
+                )?;
+                reader.successors(live, upload.save)?
+            }
+            None => reader.line(reader.vault_of(section)?, section, upload.save)?,
+        };
+        let head = line.head()?;
+        self.one_order(&line)?;
+        let (added, dropped) = read_lists(upload, &head.signer)?;
+        let before = self.needs.get(&section).cloned().unwrap_or_default();
+        let mut needs = &before | &added;
+        let signed = reader.line_blocks(&line, &[], 1)?;
+        let tops = [head.save.current_top, head.save.history_top];
+        let is_listed = signed
+            .iter()
+            .chain(&tops)
+            .all(|block| needs.contains(block));
+        need(is_listed, "block list not complete")?;
+        let may_drop = dropped.is_empty() || head.save.is_check && live.is_some();
+        need(may_drop, "only a check drops blocks")?;
+        need(dropped.is_subset(&before), "drops what it never added")?;
+        need(dropped.is_disjoint(&signed), "signed records stay")?;
+
+        let mut record = head.access.identity;
+        if let Some(first) = upload.identity_record {
+            let found = reader.identity(first)?;
+            let home = found.body.home;
+            let is_first = found.body.previous.is_none()
+                && live.is_none()
+                && (home.vault, home.section) == (line.vault, section)
+                && found.body.party() == head.access.owner.entity;
+            need(is_first, "first record of another home")?;
+            record = Some(first);
+        }
+        let id = head.access.owner.entity.id;
+        let mut owned = BTreeSet::new();
+        if let Some(record) = record {
+            if let Some(known) = self.records.get(&id) {
+                let home = reader.identity(*known)?.body.home.section;
+                need(home == section, "another home of this identity")?;
+            }
+            owned = reader.identity_blocks(record)?;
+            let body = &reader.identity_record(record)?.body;
+            owned.insert(body.recovery_box);
+            owned.extend(body.devices.iter().map(|device| device.delivery));
+        }
+        let mut all = added.iter().chain(&owned);
+        let is_whole = all.all(|block| blocks.blocks.contains_key(block));
+        need(is_whole, "upload not complete")?;
+
+        needs.retain(|block| !dropped.contains(block));
+        let mut unused = dropped;
+        if let Some(record) = record {
+            let old = self.owned.insert(id, owned).unwrap_or_default();
+            unused.extend(old.difference(&self.owned[&id]));
+            self.records.insert(id, record);
+        }
+        self.first.entry(line.vault).or_insert(section);
+        self.needs.insert(section, needs);
+        self.heads.insert(section, upload.save);
+        self.lines.insert(section, line);
+        blocks.reads.take();
+        self.blocks = blocks;
+        // One section or identity never decides for another one.
+        for block in unused {
+            let mut all = self.needs.values().chain(self.owned.values());
+            if !all.any(|needs| needs.contains(&block)) {
+                self.blocks.blocks.remove(&block);
+            }
+        }
+        Ok(())
+    }
+
+    /// An owner record counts only through the first section.
+    fn one_order(&self, line: &Line) -> Result<()> {
+        let Some(first) = self
+            .first
+            .get(&line.vault)
+            .filter(|one| **one != line.section)
+        else {
+            return Ok(());
+        };
+        let named = line.head()?.access.owner.address;
+        let counts = self.lines[first].head()?.access.owner.address;
+        ensure(
+            named == counts,
+            Error::OutOfDate,
+            "owner record behind the first section",
+        )
+    }
+
+    /// Accepts a save whose content it cannot judge, as a real service would.
+    pub fn accept_broken(&mut self, vault: &Vault, section: SectionId, save: Hash) {
+        let source = |block| vault.block(block);
+        let (mut blocks, line) = (self.blocks.clone(), &self.lines[&section]);
+        blocks.add(source(save).unwrap());
+        let reader = Reader::new(&blocks);
+        let line = reader.successors(line, save).unwrap();
+        let head = line.head().unwrap().clone();
+        for top in [head.save.current_top, head.save.history_top] {
+            if let Ok(block) = source(top) {
+                blocks.add(block);
+            }
+            self.needs.get_mut(&section).unwrap().insert(top);
+        }
+        self.needs.get_mut(&section).unwrap().insert(save);
+        self.blocks = blocks;
+        self.heads.insert(section, save);
+        self.lines.insert(section, line);
+    }
+
+    pub fn block(&self, address: Hash) -> Result<Vec<u8>> {
+        self.blocks
+            .blocks
+            .get(&address)
+            .cloned()
+            .ok_or(Error::Missing)
+    }
+
+    /// Sends everything that a device has. It stops at the first refusal.
+    pub fn send_all(&mut self, vault: &mut Vault) -> Result<()> {
+        // An accepted check, section or move brings new saves.
+        loop {
+            let all = vault.give(&self.heads)?;
+            if all.is_empty() {
+                return Ok(());
+            }
+            for given in all {
+                for upload in given.uploads? {
+                    self.send(&upload, &|block| vault.block(block))?;
+                    vault.accepted(&upload)?;
+                }
+            }
+        }
+    }
+
+    pub fn finish<T>(&mut self, vault: &mut Vault, pending: &Pending<T>) -> Result<Taken> {
+        self.send(&pending.upload, &|block| pending.block(vault, block))?;
+        let changes = Changes {
+            heads: &self.heads,
+            block: &|block| self.block(block),
+        };
+        Ok(vault.finish(pending, &changes)?.value)
+    }
+
+    pub fn give_to(&self, vault: &mut Vault) -> Result<Taken> {
+        self.give_with(vault, None)
+    }
+
+    pub fn give_with(&self, vault: &mut Vault, unlock: Option<Unlock<'_>>) -> Result<Taken> {
+        let changes = Changes {
+            heads: &self.heads,
+            block: &|block| self.block(block),
+        };
+        Ok(vault.take(&changes, unlock)?.value)
+    }
+}
+
+/// The save fixes both sets, so a repeat gives the same parts.
+fn read_lists(upload: &Upload, signer: &SigningPublic) -> Result<(BTreeSet<Hash>, BTreeSet<Hash>)> {
+    let (mut added, mut dropped) = (Vec::new(), Vec::new());
+    for (part, list) in (1..).zip(&upload.lists) {
+        let found = open::<BlockList>(list)?;
+        let list = found.body;
+        let is_it = (list.section, list.save) == (upload.section, upload.save)
+            && found.signer == *signer
+            && (list.part, list.parts) == (part, upload.lists.len() as u64);
+        need(is_it, "block list")?;
+        added.extend(list.added);
+        dropped.extend(list.dropped);
+    }
+    let in_order = [&added, &dropped]
+        .iter()
+        .all(|all| all.is_sorted_by(|a, b| a < b));
+    need(in_order, "block order")?;
+    let (added, dropped) = (BTreeSet::from_iter(added), BTreeSet::from_iter(dropped));
+    need(added.is_disjoint(&dropped), "block added and dropped")?;
+    Ok((added, dropped))
+}

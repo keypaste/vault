@@ -208,6 +208,7 @@ struct HeadChange {
 pub struct Writer<'a> {
     view: View<'a>,
     heads: RefCell<Vec<HeadChange>>,
+    added: RefCell<BTreeSet<Hash>>,
 }
 
 impl<'a> Writer<'a> {
@@ -215,6 +216,7 @@ impl<'a> Writer<'a> {
         Ok(Self {
             view: View::new(connection)?,
             heads: RefCell::default(),
+            added: RefCell::default(),
         })
     }
 
@@ -239,8 +241,14 @@ impl<'a> Writer<'a> {
                 &[&address.0, data],
             )?;
             self.block(address)?;
+            self.added.borrow_mut().insert(address);
         }
         Ok(address)
+    }
+
+    /// The addresses of the blocks that this save brought.
+    pub fn added(&self) -> BTreeSet<Hash> {
+        self.added.borrow().clone()
     }
 
     pub fn remove_block(&self, address: Hash) -> Result<()> {
@@ -404,6 +412,17 @@ impl Store {
     /// After `MaybeSaved`, open the file again and compare its heads.
     pub fn save<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
         self.save_after(write, |_| Ok(()))
+    }
+
+    /// As `save`, but the file stays as it was. The result shows what a save would write.
+    pub fn rehearse<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(in_file)?;
+        let value = write(&Writer::new(&transaction)?)?;
+        transaction.rollback().map_err(in_file)?;
+        Ok(value)
     }
 
     fn save_after<T>(

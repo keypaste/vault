@@ -11,6 +11,7 @@ use std::sync::Arc;
 mod audit;
 mod compare;
 mod content;
+mod exchange;
 mod file;
 mod identity;
 mod keep;
@@ -22,7 +23,7 @@ mod tests;
 pub use audit::{Audit, Fault, Undone, audit, faults, undone};
 pub use compare::{Comparison, Followed, GivenUp, Losses, compare, follow};
 pub use content::{Contents, open_keys};
-pub(crate) use file::Bookmarks;
+pub(crate) use file::{Bookmarks, open_keyring};
 pub use file::{
     LastSeen, OpenFile, OpenSection, Remembered, SectionPoint, Session, Unlock, Unlocked, Warning,
 };

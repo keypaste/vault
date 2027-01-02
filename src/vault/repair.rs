@@ -100,6 +100,12 @@ impl Vault {
         })
     }
 
+    /// Gives a section that is not renewed new keys under the newest owner record.
+    pub fn renew(&mut self, section: SectionId) -> Result<Done<()>> {
+        self.load(section)?;
+        self.change(|change| change.renew(section))
+    }
+
     fn still_at(&self, stored: Option<Hash>, open: &Open) -> Result<()> {
         ensure(
             stored == Some(open.newest),
@@ -121,7 +127,7 @@ impl Vault {
 
     /// The saves that an owner can go back to, newest first.
     pub fn kept_saves(&mut self, section: SectionId) -> Result<Vec<KeptSave>> {
-        let open = self.load(section)?;
+        let open = self.load(section)?.without_draft()?;
         let first = open.line.head()?.retention_point();
         self.look(|_, file| {
             let saves = open.line.saves().iter().rev();
@@ -160,11 +166,11 @@ impl Vault {
         let home = self.home();
         let is_known = self.sections()?.iter().any(|one| one.section == section);
         ensure(is_known, Error::Missing, "no such section")?;
-        let open = self.load(section);
+        let open = self.load(section).and_then(|open| open.without_draft());
         self.look(|view, file| {
             let reader = Reader::new(view);
             let contents = |head: &Arc<Head>| Contents::open(&reader, head, &file.holder(head)?);
-            Ok(salvage(section, section == home, open.as_deref(), &contents)?.0)
+            Ok(salvage(section, section == home, open.as_ref(), &contents)?.0)
         })
     }
 
@@ -178,7 +184,7 @@ impl Vault {
         let loaded = self.load(section);
         self.change(|change| {
             let open = match &loaded {
-                Ok(_) => Ok(change.seen(section)?),
+                Ok(_) => Ok(Arc::new(change.seen(section)?.without_draft()?)),
                 Err(error) => Err(*error),
             };
             let contents = |head: &Arc<Head>| change.contents(head);

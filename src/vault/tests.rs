@@ -15,10 +15,13 @@ use std::path::PathBuf;
 
 mod copies;
 mod damage;
+mod devices;
 mod keys;
 mod repair;
 mod saves;
+mod service;
 mod size;
+mod sync;
 
 const PASSWORD: &str = "invented password";
 
@@ -59,7 +62,7 @@ fn made() -> Mine {
     let mut mine = Mine {
         folder,
         path,
-        home: Section(vault.home()),
+        home: Section(vault.home(), Part::Newest),
         vault,
         code,
     };

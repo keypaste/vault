@@ -1,5 +1,5 @@
 //! One change of a file: what it writes, and the check of each new save before it counts.
-use super::{Done, Open, Vault, section_head};
+use super::{Done, Open, Vault};
 use crate::contract::{Error, Hash, HeadName, Id, PIECE, Result, SectionId, VersionId, ensure};
 use crate::crypto::{self, Key, SecretBytes};
 use crate::item::{FileRecord, History, Item};
@@ -25,9 +25,22 @@ pub(super) struct Change<'a> {
     pub writer: &'a Writer<'a>,
     pub reader: &'a Reader<'a>,
     pub session: Session,
-    before: &'a BTreeMap<SectionId, Arc<Open>>,
+    pub(super) order: Order,
+    /// The new unlock box without the wrap for this device, after a key change.
+    pub factor_box: Option<Vec<u8>>,
+    pub(super) before: &'a BTreeMap<SectionId, Arc<Open>>,
     /// The new state of each section. `None` is a section that left the file.
-    after: BTreeMap<SectionId, Option<Arc<Open>>>,
+    pub(super) after: BTreeMap<SectionId, Option<Arc<Open>>>,
+}
+
+/// Who chooses the next save of a section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Order {
+    File,
+    /// The ordering service. Until then a save is a draft.
+    Service,
+    /// As `File`, but nothing stays. The service gets the result first.
+    Rehearsal,
 }
 
 impl Vault {
@@ -36,23 +49,59 @@ impl Vault {
         &mut self,
         work: impl FnOnce(&mut Change<'_>) -> Result<T>,
     ) -> Result<Done<T>> {
-        let (session, before) = (&self.session, &self.sections);
-        let (value, session, after) = self.store.save(|writer| {
+        let order = self.order();
+        let (session, before, rehearsal) = (&self.session, &self.sections, &self.rehearsal);
+        let work = |writer: &Writer<'_>| {
             writer.expect_head(HeadName::Identity, Some(session.address.bytes()))?;
             let reader = Reader::new(&**writer);
-            let mut change = Change::new(writer, &reader, Session::clone(session), before);
+            let mut change = Change::new(writer, &reader, Session::clone(session), before, order);
             let value = work(&mut change)?;
-            Ok((value, change.session, change.after))
-        })?;
+            let rehearsed = rehearsal.as_ref().map(|wanted| change.rehearsed(wanted));
+            Ok((value, rehearsed.transpose()?, change.finish()))
+        };
+        let (value, rehearsed, after) = match order {
+            Order::Rehearsal => self.store.rehearse(work),
+            _ => self.store.save(work),
+        }?;
+        if let (Some(rehearsal), Some(rehearsed)) = (&mut self.rehearsal, rehearsed) {
+            rehearsal.found = Some(rehearsed);
+        }
+        self.adopt(after);
+        Ok(self.done(value))
+    }
+
+    fn order(&self) -> Order {
+        match (&self.rehearsal, self.syncs) {
+            (Some(_), _) => Order::Rehearsal,
+            (None, true) => Order::Service,
+            (None, false) => Order::File,
+        }
+    }
+
+    /// Takes over the state after a change that the file has kept.
+    pub(super) fn adopt(&mut self, after: After) {
+        let After {
+            session,
+            factor_box,
+            sections,
+        } = after;
+        self.factor_box = factor_box.or(self.factor_box.take());
+        self.syncs |= !session.identity.body.devices.is_empty();
         self.session = Arc::new(session);
-        for (section, open) in after {
+        for (section, open) in sections {
             match open {
                 Some(open) => self.sections.insert(section, open),
                 None => self.sections.remove(&section),
             };
         }
-        Ok(self.done(value))
     }
+}
+
+/// What a change leaves for the vault.
+pub(super) struct After {
+    session: Session,
+    factor_box: Option<Vec<u8>>,
+    sections: BTreeMap<SectionId, Option<Arc<Open>>>,
 }
 
 /// New rows of one section, before they are in its lists.
@@ -77,14 +126,35 @@ impl<'a> Change<'a> {
         reader: &'a Reader<'a>,
         session: Session,
         before: &'a BTreeMap<SectionId, Arc<Open>>,
+        order: Order,
     ) -> Self {
         Self {
             writer,
             reader,
             session,
+            order,
+            factor_box: None,
             before,
             after: BTreeMap::new(),
         }
+    }
+
+    pub fn finish(self) -> After {
+        After {
+            session: self.session,
+            factor_box: self.factor_box,
+            sections: self.after,
+        }
+    }
+
+    /// A draft never changes keys or access, because two such changes cannot be joined.
+    pub fn may_change_access(&self) -> Result<()> {
+        let can_be_final = self.order != Order::Service;
+        ensure(
+            can_be_final,
+            Error::NotAllowed,
+            "prepare this for the service",
+        )
     }
 
     pub fn file(&self) -> OpenFile<'a> {
@@ -100,13 +170,20 @@ impl<'a> Change<'a> {
         let open = open.ok_or(Error::Locked)?;
         self.writer
             .expect_head(HeadName::Section(section), Some(open.newest.bytes()))?;
+        if self.order != Order::Rehearsal {
+            let draft = open.draft.as_ref().map(Hash::bytes);
+            self.writer.expect_head(HeadName::Draft(section), draft)?;
+        }
         Ok(open.clone())
     }
 
     /// Reads a section as an opening does.
     pub fn look(&self, section: SectionId) -> Result<Open> {
-        let newest = section_head(&**self.writer, section)?.ok_or(Error::Missing)?;
-        Open::new(&self.file().section(section), newest)
+        let open = Open::of(&**self.writer, &self.file(), section)?;
+        match self.order {
+            Order::Rehearsal => open.without_draft(),
+            _ => Ok(open),
+        }
     }
 
     pub fn note(&mut self, section: SectionId, open: Option<Open>) {
@@ -135,12 +212,17 @@ impl<'a> Change<'a> {
         step: u64,
         content: Option<Item>,
     ) -> Result<Version> {
-        let random: [u8; 16] = crypto::random();
-        let mut id = [0; 24];
-        let (front, back) = id.split_at_mut(8);
-        front.copy_from_slice(&step.to_be_bytes());
-        back.copy_from_slice(&random);
-        let id = VersionId::new(id)?;
+        self.stored_version(section, item, new_version_id(step)?, content)
+    }
+
+    /// Stores the content of a version that has its ID already.
+    pub fn stored_version(
+        &self,
+        section: &SectionId,
+        item: Id,
+        id: VersionId,
+        content: Option<Item>,
+    ) -> Result<Version> {
         let Some(mut content) = content else {
             return Ok(Version { id, content: None });
         };
@@ -200,15 +282,27 @@ impl<'a> Change<'a> {
             rows.current.push(row);
             rows.past.extend(past);
         }
-        let open_node = |kind, pointer: &Pointer| contents.object(kind, pointer);
-        let roots = self.lists(&section, &contents.roots(), rows, &open_node)?;
-        let keys = open_keys(self.reader, head, &self.file().holder(head)?)?;
-        let save = self.save_record(Some(head), section, head.save.list, &keys, &roots)?;
-        self.accept(section, Some(&open), save, &written)?;
+        self.save_rows(&open, &contents, rows, &written)?;
         Ok(written
             .into_iter()
             .map(|(item, version)| (item, version.id))
             .collect())
+    }
+
+    /// Signs a save with these rows in the present lists.
+    pub fn save_rows(
+        &mut self,
+        open: &Arc<Open>,
+        contents: &Contents<'_>,
+        rows: NewRows,
+        written: &[(Id, Version)],
+    ) -> Result<()> {
+        let (head, section) = (open.line.head()?, open.line.section);
+        let open_node = |kind, pointer: &Pointer| contents.object(kind, pointer);
+        let roots = self.lists(&section, &contents.roots(), rows, &open_node)?;
+        let keys = open_keys(self.reader, head, &self.file().holder(head)?)?;
+        let save = self.save_record(Some(head), section, head.save.list, &keys, &roots)?;
+        self.accept(section, Some(open), save, written)
     }
 
     fn replaced(
@@ -300,6 +394,7 @@ impl<'a> Change<'a> {
         next: NextList,
         written: &[(Id, Version)],
     ) -> Result<()> {
+        self.may_change_access()?;
         let head = open.line.head()?;
         let old = &head.access;
         let is_mine = old.owner.entity.id == self.session.identity.body.id;
@@ -420,18 +515,26 @@ impl<'a> Change<'a> {
                 contents.item(item, version)?;
             }
         }
-        self.writer.set_head(
-            HeadName::Section(section),
-            before.map(|open| open.newest.0.to_vec()),
-            Some(save.0.to_vec()),
-        )?;
-        self.session.note(head.point());
+        let value = |save: Hash| save.0.to_vec();
+        // Nobody else can know a section before its first save, so that save needs no order.
+        let draft_on = before.filter(|_| self.order == Order::Service);
+        let (name, expected) = match draft_on {
+            Some(open) => (HeadName::Draft(section), open.draft),
+            None => (HeadName::Section(section), before.map(|open| open.newest)),
+        };
+        self.writer
+            .set_head(name, expected.map(value), Some(value(save)))?;
+        if draft_on.is_none() {
+            self.session.note(head.point());
+        }
         let mut warnings = before.map_or(Vec::new(), |open| open.warnings.clone());
         warnings.retain(|warning| *warning != Warning::NotRenewed);
         let open = Open {
             line,
             shown: head,
-            newest: save,
+            newest: draft_on.map_or(save, |open| open.newest),
+            draft: draft_on.map(|_| save),
+            refused: None,
             fault: None,
             warnings,
         };
@@ -462,4 +565,13 @@ pub(super) fn next_step(current: &[Version], history: &History) -> Result<u64> {
         .map(|version| &version.id);
     let last = all.chain(&history.erased).map(VersionId::step).max();
     last.unwrap_or(0).checked_add(1).ok_or(Error::TooLarge)
+}
+
+fn new_version_id(step: u64) -> Result<VersionId> {
+    let random: [u8; 16] = crypto::random();
+    let mut id = [0; 24];
+    let (front, back) = id.split_at_mut(8);
+    front.copy_from_slice(&step.to_be_bytes());
+    back.copy_from_slice(&random);
+    VersionId::new(id)
 }

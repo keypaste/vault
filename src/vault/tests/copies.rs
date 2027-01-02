@@ -180,7 +180,7 @@ fn two_copies_to_one_path_at_the_same_time_leave_the_good_one() {
         let copy = || {
             let store = Store::open(&mine.path).unwrap();
             start.wait();
-            super::super::copies::copy(&store, &path, |_| Ok(())).map(|_| ())
+            super::super::copies::copy(&store, &path, None, |_| Ok(())).map(|_| ())
         };
         let found = std::thread::scope(|scope| {
             [scope.spawn(copy), scope.spawn(copy)].map(|one| one.join().unwrap())

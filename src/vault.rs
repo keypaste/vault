@@ -8,11 +8,15 @@
 //! Each save since the last owner check makes an opening slower and the file larger. So look at
 //! [`SectionState::saves_since_check`], and from time to time check and clean up: [`Vault::review`],
 //! [`Vault::sign_check`], [`Vault::clean_up`].
+//!
+//! With an ordering service, edits are drafts until the service accepts them: see
+//! [`Vault::use_service`], [`Vault::give`], [`Vault::accepted`] and [`Vault::take`]. A command that
+//! changes keys or access needs [`Vault::prepare`] then.
 use crate::contract::{Error, Hash, HeadName, Id, Result, SectionId, Source, VersionId, ensure};
 use crate::item::{Field, Item, Summary};
 use crate::store::{Store, View};
 use crate::tree::{CurrentRow, Path as ListPath, Version};
-use crate::verify::{Contents, Head, Line, OpenFile, OpenSection, Reader, Session};
+use crate::verify::{Bookmarks, Contents, Head, Line, OpenFile, OpenSection, Reader, Session};
 use crate::wire::UnlockBox;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,9 +24,12 @@ use std::sync::Arc;
 
 mod change;
 mod copies;
+mod devices;
 mod edit;
+mod join;
 mod keys;
 mod repair;
+mod sync;
 #[cfg(test)]
 mod tests;
 
@@ -30,9 +37,13 @@ pub use crate::verify::{
     Audit, GivenUp, LastSeen, Remembered, SectionPoint, Undone, Unlock, Warning,
 };
 pub use copies::{Backup, NotCopied};
+pub use devices::{DevicePlace, Invitation, NewDevice};
 pub use edit::{Edit, MustTellOwner};
 pub use keys::{NewCode, NewLock, NewVault, change_locks};
 pub use repair::{Cleaned, KeptSave, Loss, PartsLost, Review, SectionFaults};
+pub use sync::{
+    Changes, DraftFate, Given, Pending, SectionChange, ServiceHeads, Taken, TakenSection, Upload,
+};
 
 /// A result with the points that the caller must keep outside the file.
 #[must_use = "keep `remember` outside the file"]
@@ -48,6 +59,13 @@ pub struct Vault {
     session: Arc<Session>,
     sections: BTreeMap<SectionId, Arc<Open>>,
     ways_in: WaysIn,
+    /// The unlock box without the wrap for this device, if this unlock could open it.
+    factor_box: Option<Vec<u8>>,
+    /// A save is a draft until the ordering service accepts it.
+    syncs: bool,
+    /// Moves whose destination is not accepted yet.
+    moves: Vec<sync::Move>,
+    rehearsal: Option<sync::Rehearsal>,
 }
 
 /// Why a way into the file is closed, if it is. A key change repairs both.
@@ -57,23 +75,41 @@ pub struct WaysIn {
     pub code: Result<()>,
 }
 
-/// An open section. Only [`Vault::open_section`] makes one.
+/// An open section. Only [`Vault::open_section`] and [`Vault::open_refused`] make one.
 #[derive(Debug)]
-pub struct Section(SectionId);
+pub struct Section(SectionId, Part);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Part {
+    Newest,
+    /// The draft that could not be joined. It can only be read.
+    Refused,
+}
 
 impl Section {
     pub fn id(&self) -> SectionId {
         self.0
+    }
+
+    fn to_change(&self) -> Result<SectionId> {
+        ensure(self.1 == Part::Newest, Error::NotAllowed, "refused draft")?;
+        Ok(self.0)
     }
 }
 
 /// The state of a section that the person has seen.
 #[derive(Clone)]
 struct Open {
+    /// The accepted saves, then the unsent ones.
     line: Line,
     shown: Arc<Head>,
-    /// The save that the file names. Only a newer app understands it if the line ends before it.
+    /// The accepted save that the file names. Only a newer app understands it if the line ends
+    /// before it.
     newest: Hash,
+    /// The last unsent save that the file names.
+    draft: Option<Hash>,
+    /// That save, if it does not follow the accepted one, or why it does not open.
+    refused: Option<Result<Arc<Head>>>,
     fault: Option<Error>,
     warnings: Vec<Warning>,
 }
@@ -91,8 +127,61 @@ impl Open {
             line,
             shown,
             newest,
+            draft: None,
+            refused: None,
             fault,
             warnings: section.warnings.clone(),
+        })
+    }
+
+    /// Reads the present state of a section, with the unsent saves on it.
+    fn of(source: &dyn Source, file: &OpenFile<'_>, section: SectionId) -> Result<Self> {
+        let newest = section_head(source, section)?.ok_or(Error::Missing)?;
+        let mut open = Self::new(&file.section(section), newest)?;
+        open.add_draft(source, file)?;
+        Ok(open)
+    }
+
+    fn add_draft(&mut self, source: &dyn Source, file: &OpenFile<'_>) -> Result<()> {
+        self.draft = stored_hash(source, HeadName::Draft(self.line.section))?;
+        let Some(newest) = self.draft else {
+            return Ok(());
+        };
+        match file.draft(&self.line, newest) {
+            Ok(draft) if draft.start == self.line.head()?.save.revision => {
+                self.line = draft.line;
+                self.shown = draft.shown;
+            }
+            Ok(draft) => self.refused = Some(draft.line.head().cloned()),
+            Err(Error::Storage) => return Err(Error::Storage),
+            Err(error) => self.refused = Some(Err(error)),
+        }
+        Ok(())
+    }
+
+    /// The newest accepted save that this app understands.
+    fn accepted(&self) -> Result<&Arc<Head>> {
+        let at = self.line.revision_of(self.newest);
+        match at.and_then(|revision| self.line.at(revision)) {
+            Some(head) => Ok(head),
+            None => self.line.head(),
+        }
+    }
+
+    /// The same section without its unsent saves.
+    fn without_draft(&self) -> Result<Self> {
+        let accepted = self.accepted()?.clone();
+        let is_live = self.draft.is_some() && self.refused.is_none();
+        Ok(Self {
+            line: self.line.until(accepted.save.revision),
+            shown: if is_live {
+                accepted
+            } else {
+                self.shown.clone()
+            },
+            draft: None,
+            refused: None,
+            ..self.clone()
         })
     }
 
@@ -100,8 +189,14 @@ impl Open {
         self.warnings.contains(&warning)
     }
 
-    /// A section that is not renewed, or not fully understood, can only be read.
+    /// A section that is not renewed, or not fully understood, can only be read. A refused draft
+    /// has the only place for unsent saves.
     fn may_change(&self) -> Result<()> {
+        ensure(
+            self.refused.is_none(),
+            Error::NotAllowed,
+            "settle the draft",
+        )?;
         ensure(
             !self.has(Warning::NeedsNewerApp),
             Error::NeedsNewerApp,
@@ -136,6 +231,8 @@ pub struct SectionState {
     /// The revision of the last owner check, or zero.
     pub last_check: u64,
     pub warnings: Vec<Warning>,
+    /// The file has saves that the ordering service has not accepted.
+    pub has_draft: bool,
 }
 
 impl SectionState {
@@ -207,7 +304,7 @@ impl Vault {
     /// Opens the file of this device. Home opens with it, and every other section stays closed.
     pub fn unlock(path: &Path, last_seen: LastSeen<'_>, unlock: Unlock<'_>) -> Result<Done<Self>> {
         let store = Store::open(path)?;
-        let (session, home, ways_in) = store.read(|view| {
+        let (session, home, ways_in, factor_box, syncs) = store.read(|view| {
             let reader = Reader::new(view);
             let found = OpenFile::open(&reader, last_seen, unlock)?;
             let place = found.home();
@@ -227,15 +324,23 @@ impl Vault {
                 session.points = points.map(|point| (point.section, point)).collect();
             }
             let newest = section_head(view, place.section)?;
-            let home = newest.and_then(|newest| Open::new(&found.home, newest).ok());
-            if let Some(home) = &home {
+            let mut home = newest.and_then(|newest| Open::new(&found.home, newest).ok());
+            if let Some(home) = &mut home {
                 session.note(home.line.head()?.point());
+                home.add_draft(view, &found.file)?;
+                if let (Some(_), Ok(contents)) = (home.draft, found.contents_of(&home.shown)) {
+                    session.bookmarks = Bookmarks::of(&contents);
+                }
             }
             let ways_in = WaysIn {
                 factors: found.unlock_box,
                 code: found.recovery_box,
             };
-            Ok((session, home.map(|home| (place.section, home)), ways_in))
+            let has_draft = |name: &HeadName| matches!(name, HeadName::Draft(_));
+            let syncs = !session.identity.body.devices.is_empty()
+                || view.head_names()?.iter().any(has_draft);
+            let home = home.map(|home| (place.section, home));
+            Ok((session, home, ways_in, found.factor_box, syncs))
         })?;
         let remember = session.remembered();
         let vault = Self {
@@ -246,6 +351,10 @@ impl Vault {
                 .map(|(id, home)| (id, home.into()))
                 .collect(),
             ways_in,
+            factor_box,
+            syncs,
+            moves: Vec::new(),
+            rehearsal: None,
         };
         Ok(Done {
             value: vault,
@@ -309,6 +418,7 @@ impl Vault {
                     point: head.point(),
                     last_check: head.last_check,
                     warnings,
+                    has_draft: view.head(HeadName::Draft(section))?.is_some(),
                 })
             };
             Ok(sections
@@ -325,16 +435,17 @@ impl Vault {
     pub fn open_section(&mut self, section: SectionId) -> Result<Done<(Section, Vec<Warning>)>> {
         let open = self.load(section)?;
         open.fault.map_or(Ok(()), Err)?;
-        Ok(self.done((Section(section), open.warnings.clone())))
+        Ok(self.done((Section(section, Part::Newest), open.warnings.clone())))
     }
 
     /// Reads the state of a section again. Repairs need it also if the content does not open.
     fn load(&mut self, section: SectionId) -> Result<Arc<Open>> {
-        let open = self.look(|view, file| {
-            let newest = section_head(view, section)?.ok_or(Error::Missing)?;
-            Open::new(&file.section(section), newest).map(Arc::new)
-        })?;
-        Arc::make_mut(&mut self.session).note(open.line.head()?.point());
+        let mut open = self.look(|view, file| Open::of(view, file, section))?;
+        if self.rehearsal.is_some() {
+            open = open.without_draft()?;
+        }
+        let open = Arc::new(open);
+        Arc::make_mut(&mut self.session).note(open.accepted()?.point());
         self.sections.insert(section, open.clone());
         Ok(open)
     }
@@ -372,9 +483,22 @@ impl Vault {
     ) -> Result<T> {
         let open = self.sections.get(&section.0).ok_or(Error::Locked)?;
         self.look(|view, file| {
-            let is_same = section_head(view, section.0)? == Some(open.newest);
+            let heads = (
+                section_head(view, section.0)?,
+                stored_hash(view, HeadName::Draft(section.0))?,
+            );
+            let is_same = heads == (Some(open.newest), open.draft);
             ensure(is_same, Error::OutOfDate, "section changed")?;
-            read(&file.contents_of(&open.shown)?)
+            let head = match section.1 {
+                Part::Newest => &open.shown,
+                Part::Refused => open
+                    .refused
+                    .as_ref()
+                    .ok_or(Error::Missing)?
+                    .as_ref()
+                    .map_err(|error| *error)?,
+            };
+            read(&file.contents_of(head)?)
         })
     }
 
@@ -456,10 +580,10 @@ impl Vault {
         })
     }
 
-    /// Requires that the open section is at this point or extends it.
+    /// Requires that the accepted saves of the open section are at this point or extend it.
     pub fn compare(&self, section: &Section, seen: &SectionPoint) -> Result<Seen> {
         let open = self.sections.get(&section.0).ok_or(Error::Locked)?;
-        let head = open.line.head()?;
+        let head = open.accepted()?;
         let is_reached = seen.revision <= head.save.revision;
         ensure(is_reached, Error::OlderThanLastSeen, "older than last seen")?;
         ensure(
@@ -476,7 +600,10 @@ impl Vault {
 }
 
 fn section_head(source: &dyn Source, section: SectionId) -> Result<Option<Hash>> {
-    let name = HeadName::Section(section);
+    stored_hash(source, HeadName::Section(section))
+}
+
+fn stored_hash(source: &dyn Source, name: HeadName) -> Result<Option<Hash>> {
     let damaged = Error::Damaged(crate::contract::Place::Head(name));
     let value = source.head(name)?;
     value
